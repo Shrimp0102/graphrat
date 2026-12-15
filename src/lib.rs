@@ -1,15 +1,20 @@
-//! Core library for graphrat: viewport math, app state, and rendering.
+//! Core library for graphrat: viewport math, expression parsing, app state,
+//! and rendering.
 //!
 //! The binary (`src/main.rs`) is a thin TUI wrapper; everything testable
 //! lives here so CI can exercise rendering headlessly (TestBackend) without
 //! a terminal.
+
+pub mod parser;
+
+use parser::Expr;
 
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Constraint, Layout, Rect},
     style::{Color, Stylize},
     symbols::Marker,
-    text::Line,
+    text::{Line, Span},
     widgets::{
         canvas::{Canvas, Line as CanvasLine},
         Block, Paragraph,
@@ -24,8 +29,10 @@ pub enum Action {
     Quit,
 }
 
-/// Axis-aligned view window into the world coordinate plane.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// World-space viewport: the visible rectangle in math coordinates.
+///
+/// Pure math — no rendering dependencies — so pan/zoom can be unit tested.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Viewport {
     pub x_min: f64,
     pub x_max: f64,
@@ -33,25 +40,14 @@ pub struct Viewport {
     pub y_max: f64,
 }
 
-impl Default for Viewport {
-    fn default() -> Self {
+impl Viewport {
+    /// Default view: roughly `[-10, 10]` on both axes.
+    pub fn default() -> Self {
         Self {
             x_min: -10.0,
             x_max: 10.0,
-            y_min: -6.0,
-            y_max: 6.0,
-        }
-    }
-}
-
-impl Viewport {
-    /// Build a viewport centered at (`x_center`, `y_center`) with the given spans.
-    pub fn new(x_center: f64, y_center: f64, x_span: f64, y_span: f64) -> Self {
-        Self {
-            x_min: x_center - x_span / 2.0,
-            x_max: x_center + x_span / 2.0,
-            y_min: y_center - y_span / 2.0,
-            y_max: y_center + y_span / 2.0,
+            y_min: -10.0,
+            y_max: 10.0,
         }
     }
 
@@ -63,192 +59,351 @@ impl Viewport {
         self.y_max - self.y_min
     }
 
-    pub fn x_center(&self) -> f64 {
-        (self.x_min + self.x_max) / 2.0
+    /// Map world x to a cell column within `area` (cell centers align with
+    /// the world grid; result clamped to the area).
+    pub fn world_to_cell_x(&self, area: Rect, x: f64) -> u16 {
+        let frac = (x - self.x_min) / self.x_span();
+        let col = frac * f64::from(area.width) - 0.5;
+        col.clamp(0.0, f64::from(area.width.saturating_sub(1))) as u16
     }
 
-    pub fn y_center(&self) -> f64 {
-        (self.y_min + self.y_max) / 2.0
+    /// Map world y to a cell row within `area` (row 0 is the top).
+    pub fn world_to_cell_y(&self, area: Rect, y: f64) -> u16 {
+        let frac = (self.y_max - y) / self.y_span();
+        let row = frac * f64::from(area.height) - 0.5;
+        row.clamp(0.0, f64::from(area.height.saturating_sub(1))) as u16
     }
 
-    /// World -> cell coordinates relative to `area`. `None` if the point lies
-    /// outside the area.
-    pub fn world_to_cell(&self, x: f64, y: f64, area: Rect) -> Option<(u16, u16)> {
-        let (w, h) = (f64::from(area.width), f64::from(area.height));
-        if w <= 0.0 || h <= 0.0 {
-            return None;
-        }
-        let fx = (x - self.x_min) / self.x_span() * w;
-        let fy = (self.y_max - y) / self.y_span() * h;
-        if !(0.0..=w).contains(&fx) || !(0.0..=h).contains(&fy) {
-            return None;
-        }
-        Some((fx as u16, fy as u16))
-    }
-
-    /// Cell coordinates (relative to `area`) -> world.
-    pub fn cell_to_world(&self, cx: u16, cy: u16, area: Rect) -> (f64, f64) {
-        let w = f64::from(area.width.max(1));
-        let h = f64::from(area.height.max(1));
-        let x = self.x_min + f64::from(cx) / w * self.x_span();
-        let y = self.y_max - f64::from(cy) / h * self.y_span();
+    /// Map a cell position back to world coordinates (cell centers).
+    pub fn cell_to_world(&self, area: Rect, col: u16, row: u16) -> (f64, f64) {
+        let x = self.x_min + (f64::from(col) + 0.5) / f64::from(area.width) * self.x_span();
+        let y = self.y_max - (f64::from(row) + 0.5) / f64::from(area.height) * self.y_span();
         (x, y)
     }
 
-    /// Scale both spans around the center. `factor > 1` zooms out.
-    pub fn zoom(&mut self, factor: f64) {
-        if !factor.is_finite() || factor <= 0.0 {
-            return;
-        }
-        let (cx, cy) = (self.x_center(), self.y_center());
-        *self = Self::new(cx, cy, self.x_span() * factor, self.y_span() * factor);
-    }
-
-    /// Shift the window by world-unit deltas (positive `dy` moves the view up).
-    pub fn pan(&mut self, dx: f64, dy: f64) {
+    /// Pan by a fraction of the visible span (both axes).
+    pub fn pan(&mut self, dx_frac: f64, dy_frac: f64) {
+        let dx = self.x_span() * dx_frac;
+        let dy = self.y_span() * dy_frac;
         self.x_min += dx;
         self.x_max += dx;
         self.y_min += dy;
         self.y_max += dy;
     }
 
-    /// Tick spacing: the 1/2/5 x 10^n value such that `span / step <= max_ticks`.
-    pub fn nice_step(span: f64, max_ticks: u16) -> f64 {
-        let raw = span / f64::from(max_ticks.max(1));
-        if !raw.is_finite() || raw <= 0.0 {
-            return 1.0;
-        }
-        let mag = 10f64.powf(raw.log10().floor());
-        let norm = raw / mag;
-        let mult = if norm <= 1.0 {
-            1.0
-        } else if norm <= 2.0 {
-            2.0
-        } else if norm <= 5.0 {
-            5.0
-        } else {
-            10.0
-        };
-        mag * mult
+    /// Zoom around the viewport center. `factor > 1` zooms out,
+    /// `factor < 1` zooms in.
+    pub fn zoom(&mut self, factor: f64) {
+        let cx = (self.x_min + self.x_max) / 2.0;
+        let cy = (self.y_min + self.y_max) / 2.0;
+        let half_w = self.x_span() / 2.0 * factor;
+        let half_h = self.y_span() / 2.0 * factor;
+        self.x_min = cx - half_w;
+        self.x_max = cx + half_w;
+        self.y_min = cy - half_h;
+        self.y_max = cy + half_h;
+    }
+
+    /// Restore the default view.
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
+/// A plotted expression.
+#[derive(Debug, Clone)]
+pub struct Curve {
+    pub input: String,
+    pub expr: Expr,
+    pub color: Color,
+    pub visible: bool,
+}
+
+/// Per-expression color cycle.
+pub const CURVE_COLORS: [Color; 6] = [
+    Color::Cyan,
+    Color::Green,
+    Color::Yellow,
+    Color::Magenta,
+    Color::Red,
+    Color::Blue,
+];
+
 /// Top-level application state.
-///
-/// Research stage (M0): the plot area renders a hard-coded demo curve;
-/// expression input, parsing, and real curves land in M1.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct App {
     pub viewport: Viewport,
     pub help_visible: bool,
+    pub curves: Vec<Curve>,
+    /// True while the user is typing an expression in the status bar.
+    pub input_mode: bool,
+    pub input_buffer: String,
+    /// Parse error from the last committed expression, if any.
+    pub last_error: Option<String>,
 }
 
-/// Pan step as a fraction of the visible span.
+impl Default for App {
+    fn default() -> Self {
+        let mut app = Self {
+            viewport: Viewport::default(),
+            help_visible: false,
+            curves: Vec::new(),
+            input_mode: false,
+            input_buffer: String::new(),
+            last_error: None,
+        };
+        // Seed with the demo curve so first launch shows something.
+        let _ = app.add_expression("sin(x)");
+        app
+    }
+}
+
+/// Pan step as a fraction of the visible span per keypress.
 const PAN_FRACTION: f64 = 0.1;
-/// Zoom factor per keypress.
-const ZOOM_STEP: f64 = 1.3;
-/// Demo curve label shown in the sidebar until M1.
-pub const DEMO_LABEL: &str = "y = sin(x)";
+/// Zoom factor per keypress (multiplicative).
+const ZOOM_STEP: f64 = 1.2;
 
 impl App {
-    /// Handle one key press.
+    /// Parse `input` and add it as a new curve. Returns the parse error
+    /// message on failure (state unchanged).
+    pub fn add_expression(&mut self, input: &str) -> Result<(), String> {
+        let expr = parser::parse(input).map_err(|e| e.to_string())?;
+        let color = CURVE_COLORS[self.curves.len() % CURVE_COLORS.len()];
+        self.curves.push(Curve {
+            input: input.to_string(),
+            expr,
+            color,
+            visible: true,
+        });
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Remove the most recently added curve.
+    pub fn delete_last(&mut self) -> Option<Curve> {
+        self.curves.pop()
+    }
+
+    /// Pure key handling: mutate state, report whether to quit.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        // Ctrl+C always quits, even mid-input.
+        if (key.modifiers, key.code) == (KeyModifiers::CONTROL, KeyCode::Char('c')) {
+            return Action::Quit;
+        }
+        if self.input_mode {
+            return self.handle_input_key(key);
+        }
         match (key.modifiers, key.code) {
-            (KeyModifiers::CONTROL, KeyCode::Char('c'))
-            | (KeyModifiers::NONE, KeyCode::Char('q'))
-            | (KeyModifiers::NONE, KeyCode::Esc) => Action::Quit,
-            (KeyModifiers::NONE, KeyCode::Char('h')) | (KeyModifiers::NONE, KeyCode::Char('?')) => {
+            (KeyModifiers::NONE, KeyCode::Char('q')) | (KeyModifiers::NONE, KeyCode::Esc) => {
+                Action::Quit
+            }
+            (KeyModifiers::NONE, KeyCode::Char('i')) => {
+                self.input_mode = true;
+                self.input_buffer.clear();
+                self.last_error = None;
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('d')) => {
+                self.delete_last();
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('h')) => {
                 self.help_visible = !self.help_visible;
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('g')) => {
-                self.viewport = Viewport::default();
-                Action::Continue
-            }
-            (KeyModifiers::NONE, KeyCode::Char('+'))
-            | (KeyModifiers::SHIFT, KeyCode::Char('=')) => {
-                self.viewport.zoom(1.0 / ZOOM_STEP);
-                Action::Continue
-            }
-            (KeyModifiers::NONE, KeyCode::Char('-')) | (KeyModifiers::NONE, KeyCode::Char('_')) => {
-                self.viewport.zoom(ZOOM_STEP);
-                Action::Continue
-            }
-            (KeyModifiers::NONE, KeyCode::Left) => {
-                self.viewport
-                    .pan(-self.viewport.x_span() * PAN_FRACTION, 0.0);
-                Action::Continue
-            }
-            (KeyModifiers::NONE, KeyCode::Right) => {
-                self.viewport
-                    .pan(self.viewport.x_span() * PAN_FRACTION, 0.0);
+                self.viewport.reset();
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Up) => {
-                self.viewport
-                    .pan(0.0, self.viewport.y_span() * PAN_FRACTION);
+                self.viewport.pan(0.0, PAN_FRACTION);
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Down) => {
-                self.viewport
-                    .pan(0.0, -self.viewport.y_span() * PAN_FRACTION);
+                self.viewport.pan(0.0, -PAN_FRACTION);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Left) => {
+                self.viewport.pan(-PAN_FRACTION, 0.0);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Right) => {
+                self.viewport.pan(PAN_FRACTION, 0.0);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('+')) | (KeyModifiers::NONE, KeyCode::Char('=')) => {
+                self.viewport.zoom(1.0 / ZOOM_STEP);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('-')) => {
+                self.viewport.zoom(ZOOM_STEP);
                 Action::Continue
             }
             _ => Action::Continue,
         }
     }
+
+    /// Key handling while typing an expression.
+    fn handle_input_key(&mut self, key: KeyEvent) -> Action {
+        match key.code {
+            KeyCode::Esc => {
+                self.input_mode = false;
+                self.input_buffer.clear();
+                self.last_error = None;
+            }
+            KeyCode::Enter => {
+                let input = self.input_buffer.trim().to_string();
+                if !input.is_empty() {
+                    match self.add_expression(&input) {
+                        Ok(()) => {
+                            // Stay in input mode for rapid entry (Desmos-style).
+                            self.input_buffer.clear();
+                        }
+                        Err(e) => {
+                            // Keep the buffer so the user can fix it.
+                            self.last_error = Some(e);
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                self.input_buffer.pop();
+                if self.last_error.take().is_some() {
+                    // Error clears as soon as the user edits.
+                }
+            }
+            KeyCode::Char(c) => {
+                self.input_buffer.push(c);
+                self.last_error = None;
+            }
+            _ => {}
+        }
+        Action::Continue
+    }
 }
 
-/// Draw one frame: sidebar + plot canvas + status bar, plus the help overlay.
+/// Render the whole UI: sidebar, plot area, and status bar.
 pub fn render(app: &App, frame: &mut Frame) {
-    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(frame.area());
-    let main = rows[0];
-    let status = rows[1];
-    let cols = Layout::horizontal([Constraint::Length(26), Constraint::Min(20)]).split(main);
-    let sidebar = cols[0];
-    let plot = cols[1];
+    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)])
+        .split(frame.area());
+    let body = Layout::horizontal([Constraint::Length(26), Constraint::Min(0)])
+        .split(chunks[1]);
 
-    render_sidebar(frame, sidebar);
-    render_plot(app, frame, plot);
-    render_status(app, frame, status);
+    render_sidebar(frame, body[0], app);
+    render_plot(frame, body[1], app);
+    render_status(app, frame, chunks[0]);
+
     if app.help_visible {
         render_help(frame);
     }
 }
 
-fn render_sidebar(frame: &mut Frame, area: Rect) {
-    let text = vec![
-        Line::from("graphrat".bold()),
-        Line::from(""),
-        Line::from("research stage (M0)"),
-        Line::from(""),
-        Line::from("expressions:"),
-        Line::from(format!("  {}  [demo]", DEMO_LABEL)),
-        Line::from(""),
-        Line::from("h  help"),
-        Line::from("q  quit"),
-        Line::from("arrows  pan"),
-        Line::from("+/−  zoom"),
-        Line::from("g  reset view"),
-    ];
-    frame.render_widget(
-        Paragraph::new(text).block(Block::bordered().title(" expressions ")),
-        area,
-    );
+/// Truncate `s` to at most `max` chars, marking truncation with an ellipsis.
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
 }
 
-fn render_plot(app: &App, frame: &mut Frame, area: Rect) {
-    let vp = app.viewport;
+fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::bordered().title(" expressions ");
+    let mut lines = vec![
+        Line::from("graphrat".bold()),
+        Line::from(""),
+        Line::from("expressions:"),
+    ];
+    if app.curves.is_empty() {
+        lines.push(Line::from("  (none — press i)"));
+    }
+    for (i, curve) in app.curves.iter().enumerate() {
+        let label = format!("{}. {}", i + 1, truncate_chars(&curve.input, 20));
+        let suffix = if curve.visible { "" } else { " (hidden)" };
+        lines.push(Line::from(Span::styled(
+            format!("  {label}{suffix}"),
+            curve.color,
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("keys:"));
+    lines.push(Line::from("  i  add expression"));
+    lines.push(Line::from("  d  delete last"));
+    lines.push(Line::from("  h  help"));
+    lines.push(Line::from("  q  quit"));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// Clip a world-space segment to the viewport rectangle (Liang–Barsky).
+/// Returns the clipped endpoints, or `None` if the segment is fully outside.
+fn clip_segment(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    // (p, q) pairs for the four clip edges: p*t <= q form.
+    for (p, q) in [
+        (-dx, x1 - x_min),
+        (dx, x_max - x1),
+        (-dy, y1 - y_min),
+        (dy, y_max - y1),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None; // parallel and outside this edge
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy))
+}
+
+fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
+    let vp = &app.viewport;
     let canvas = Canvas::default()
         .block(Block::bordered().title(" plot "))
+        .marker(Marker::Braille)
         .x_bounds([vp.x_min, vp.x_max])
         .y_bounds([vp.y_min, vp.y_max])
-        .marker(Marker::Braille)
-        .paint(|ctx| {
-            // Grid at 1/2/5 x 10^n spacing.
-            let xstep = Viewport::nice_step(vp.x_span(), (area.width / 8).max(4));
-            let ystep = Viewport::nice_step(vp.y_span(), (area.height / 4).max(4));
-            let mut gx = (vp.x_min / xstep).ceil() * xstep;
+        .paint(move |ctx| {
+            // Light grid: one line per unit step, clamped to avoid dense
+            // grids when zoomed far out.
+            let step_x = {
+                let span = vp.x_span();
+                let mut s = 1.0;
+                while span / s > 40.0 {
+                    s *= 2.0;
+                }
+                s
+            };
+            let step_y = {
+                let span = vp.y_span();
+                let mut s = 1.0;
+                while span / s > 40.0 {
+                    s *= 2.0;
+                }
+                s
+            };
+            let mut gx = (vp.x_min / step_x).ceil() * step_x;
             while gx <= vp.x_max {
                 ctx.draw(&CanvasLine {
                     x1: gx,
@@ -257,9 +412,9 @@ fn render_plot(app: &App, frame: &mut Frame, area: Rect) {
                     y2: vp.y_max,
                     color: Color::DarkGray,
                 });
-                gx += xstep;
+                gx += step_x;
             }
-            let mut gy = (vp.y_min / ystep).ceil() * ystep;
+            let mut gy = (vp.y_min / step_y).ceil() * step_y;
             while gy <= vp.y_max {
                 ctx.draw(&CanvasLine {
                     x1: vp.x_min,
@@ -268,9 +423,9 @@ fn render_plot(app: &App, frame: &mut Frame, area: Rect) {
                     y2: gy,
                     color: Color::DarkGray,
                 });
-                gy += ystep;
+                gy += step_y;
             }
-            // Axes through the origin when visible.
+            // Axes at x=0 / y=0 when visible.
             if vp.x_min <= 0.0 && 0.0 <= vp.x_max {
                 ctx.draw(&CanvasLine {
                     x1: 0.0,
@@ -289,26 +444,40 @@ fn render_plot(app: &App, frame: &mut Frame, area: Rect) {
                     color: Color::Gray,
                 });
             }
-            // Demo curve y = sin(x): two samples per cell, segments broken
-            // across jumps larger than one viewport height (asymptote guard).
+            // Curves: sample densely, break on NaN/Inf (undefined) or on
+            // jumps larger than the visible span (asymptotes, e.g. 1/x),
+            // and clip each segment to the viewport so extreme values never
+            // reach the canvas mapper.
             let samples = usize::from(area.width) * 2;
-            let jump = vp.y_span();
-            let mut prev: Option<(f64, f64)> = None;
-            for i in 0..=samples {
-                let x = vp.x_min + vp.x_span() * i as f64 / samples as f64;
-                let y = x.sin();
-                if let Some((px, py)) = prev {
-                    if (y - py).abs() < jump {
-                        ctx.draw(&CanvasLine {
-                            x1: px,
-                            y1: py,
-                            x2: x,
-                            y2: y,
-                            color: Color::Cyan,
-                        });
+            let jump_limit = vp.y_span();
+            for curve in app.curves.iter().filter(|c| c.visible) {
+                let mut prev: Option<(f64, f64)> = None;
+                for i in 0..=samples {
+                    let x = vp.x_min + vp.x_span() * (i as f64) / (samples as f64);
+                    let y = parser::eval(&curve.expr, x);
+                    if let Some((px, py)) = prev {
+                        let clipped = if y.is_finite()
+                            && py.is_finite()
+                            && (y - py).abs() < jump_limit
+                        {
+                            clip_segment(
+                                px, py, x, y, vp.x_min, vp.x_max, vp.y_min, vp.y_max,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some((cx1, cy1, cx2, cy2)) = clipped {
+                            ctx.draw(&CanvasLine {
+                                x1: cx1,
+                                y1: cy1,
+                                x2: cx2,
+                                y2: cy2,
+                                color: curve.color,
+                            });
+                        }
                     }
+                    prev = Some((x, y));
                 }
-                prev = Some((x, y));
             }
         });
     frame.render_widget(canvas, area);
@@ -316,37 +485,42 @@ fn render_plot(app: &App, frame: &mut Frame, area: Rect) {
 
 fn render_status(app: &App, frame: &mut Frame, area: Rect) {
     let vp = &app.viewport;
-    let text = format!(
-        " x [{:.3}, {:.3}]  y [{:.3}, {:.3}]   graphrat M0 — press h for help",
-        vp.x_min, vp.x_max, vp.y_min, vp.y_max
-    );
-    frame.render_widget(Paragraph::new(text).style(Color::DarkGray), area);
+    let text = if app.input_mode {
+        let mut spans = vec![Span::raw(" > "), Span::raw(app.input_buffer.clone())];
+        match &app.last_error {
+            Some(err) => spans.push(Span::styled(format!("   ERR: {err}"), Color::Red)),
+            None => spans.push(Span::styled("   (Enter commits · Esc cancels)", Color::DarkGray)),
+        }
+        Line::from(spans)
+    } else {
+        Line::from(format!(
+            " x [{:.3}, {:.3}]  y [{:.3}, {:.3}]   graphrat M1 — i add · d delete · h help",
+            vp.x_min, vp.x_max, vp.y_min, vp.y_max
+        ))
+    };
+    frame.render_widget(Paragraph::new(text), area);
 }
 
 fn render_help(frame: &mut Frame) {
-    let full = frame.area();
-    let w = (u64::from(full.width) * 64 / 100).max(1) as u16;
-    let h = (u64::from(full.height) * 60 / 100).max(1) as u16;
-    let area = Rect::new(
-        full.x + (full.width - w) / 2,
-        full.y + (full.height - h) / 2,
-        w,
-        h,
-    );
+    let area = Rect {
+        x: frame.area().width / 5,
+        y: frame.area().height / 5,
+        width: frame.area().width * 3 / 5,
+        height: frame.area().height * 3 / 5,
+    };
     let text = vec![
-        Line::from("graphrat — help".bold()),
+        Line::from("graphrat help".bold()),
         Line::from(""),
         Line::from("Navigation"),
-        Line::from("  arrows    pan the view"),
-        Line::from("  + / -     zoom in / out"),
-        Line::from("  g         reset to default view"),
-        Line::from("  q / Esc   quit"),
+        Line::from("  arrows pan · +- zoom · g reset · h help"),
+        Line::from("  i add expression · Enter commit · d delete last"),
+        Line::from("  Esc cancel input · q / Ctrl+C quit"),
         Line::from(""),
-        Line::from("Status"),
-        Line::from("  Research stage (M0): the plot renders axes, grid, and"),
-        Line::from("  a demo curve (y = sin(x)) on a braille canvas to prove"),
-        Line::from("  the stack. Expression input and real plotting land in"),
-        Line::from("  M1 — see docs/FEATURES.md for the full plan."),
+        Line::from("Expressions (M1)"),
+        Line::from("  f(x) in x:  x^2, sin(x), 2x+1, 1/(x-2)"),
+        Line::from("  funcs: sin cos tan exp ln log sqrt abs floor ceil asin acos atan"),
+        Line::from("  consts: pi e · implicit mul: 2x, 3(x+1), (x+1)(x-1)"),
+        Line::from("  -x^2 = -(x^2) · 2^3^2 = 2^(3^2) (^ right-assoc)"),
     ];
     frame.render_widget(
         Paragraph::new(text).block(Block::bordered().title(" help ")),
@@ -357,94 +531,257 @@ fn render_help(frame: &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{
+        backend::TestBackend,
+        buffer::Buffer,
+    };
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Render into a TestBackend buffer and return it (headless, CI-safe).
+    fn render_to_buffer(app: &mut App, width: u16, height: u16) -> Buffer {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height))
+            .expect("test backend");
+        terminal.draw(|frame| render(app, frame)).expect("draw");
+        terminal.backend().buffer().clone()
+    }
 
     #[test]
-    fn world_to_cell_roundtrips() {
+    fn default_viewport_is_ten_by_ten() {
         let vp = Viewport::default();
-        let area = Rect::new(0, 0, 80, 24);
-        let (cx, cy) = vp.world_to_cell(1.0, 2.0, area).expect("point in range");
-        let (x, y) = vp.cell_to_world(cx, cy, area);
-        assert!((x - 1.0).abs() < 0.3, "x roundtrip: {x}");
-        assert!((y - 2.0).abs() < 0.3, "y roundtrip: {y}");
+        assert_eq!((vp.x_min, vp.x_max), (-10.0, 10.0));
+        assert_eq!((vp.y_min, vp.y_max), (-10.0, 10.0));
+        assert_eq!(vp.x_span(), 20.0);
+        assert_eq!(vp.y_span(), 20.0);
     }
 
     #[test]
-    fn world_to_cell_rejects_out_of_range() {
-        let vp = Viewport::default();
-        let area = Rect::new(0, 0, 80, 24);
-        assert!(vp.world_to_cell(100.0, 0.0, area).is_none());
-        assert!(vp.world_to_cell(0.0, 100.0, area).is_none());
-    }
-
-    #[test]
-    fn zoom_preserves_center_and_scales_spans() {
-        let mut vp = Viewport::new(1.0, 2.0, 4.0, 8.0);
-        vp.zoom(2.0);
-        assert!((vp.x_center() - 1.0).abs() < 1e-9);
-        assert!((vp.y_center() - 2.0).abs() < 1e-9);
-        assert!((vp.x_span() - 8.0).abs() < 1e-9);
-        assert!((vp.y_span() - 16.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn pan_shifts_window() {
+    fn pan_moves_viewport_without_changing_size() {
         let mut vp = Viewport::default();
-        vp.pan(2.0, -1.0);
-        assert!((vp.x_min + 8.0).abs() < 1e-9);
+        vp.pan(0.1, 0.0); // +10% of span in x
+        assert!((vp.x_min - -8.0).abs() < 1e-9);
         assert!((vp.x_max - 12.0).abs() < 1e-9);
-        assert!((vp.y_min + 7.0).abs() < 1e-9);
-        assert!((vp.y_max - 5.0).abs() < 1e-9);
+        assert_eq!(vp.x_span(), 20.0); // span preserved
+        assert_eq!((vp.y_min, vp.y_max), (-10.0, 10.0)); // y untouched
     }
 
     #[test]
-    fn nice_step_picks_one_two_five() {
-        assert_eq!(Viewport::nice_step(10.0, 10), 1.0);
-        assert_eq!(Viewport::nice_step(1.0, 10), 0.1);
-        assert_eq!(Viewport::nice_step(100.0, 10), 10.0);
-        assert_eq!(Viewport::nice_step(7.0, 4), 2.0);
-        assert_eq!(Viewport::nice_step(0.0, 10), 1.0);
+    fn zoom_scales_around_center() {
+        let mut vp = Viewport::default();
+        vp.zoom(2.0); // zoom out 2x
+        assert!((vp.x_min - -20.0).abs() < 1e-9);
+        assert!((vp.x_max - 20.0).abs() < 1e-9);
+        assert!((vp.y_min - -20.0).abs() < 1e-9);
+        assert!((vp.y_max - 20.0).abs() < 1e-9);
+        vp.zoom(0.5); // zoom back in 2x
+        assert!((vp.x_min - -10.0).abs() < 1e-9);
+        assert!((vp.x_max - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn world_to_cell_maps_edges() {
+        let vp = Viewport::default();
+        let area = Rect::new(0, 0, 21, 11);
+        // x_min -> column 0, x_max -> last column.
+        assert_eq!(vp.world_to_cell_x(area, vp.x_min), 0);
+        assert_eq!(vp.world_to_cell_x(area, vp.x_max), 20);
+        // y_max is the TOP row (row 0), y_min the bottom row.
+        assert_eq!(vp.world_to_cell_y(area, vp.y_max), 0);
+        assert_eq!(vp.world_to_cell_y(area, vp.y_min), 10);
+        // Center maps to the middle.
+        assert_eq!(vp.world_to_cell_x(area, 0.0), 10);
+        assert_eq!(vp.world_to_cell_y(area, 0.0), 5);
+    }
+
+    #[test]
+    fn cell_to_world_roundtrips() {
+        let vp = Viewport::default();
+        let area = Rect::new(0, 0, 21, 11);
+        let (x, y) = vp.cell_to_world(area, 10, 5);
+        assert!(x.abs() < 1e-9);
+        assert!(y.abs() < 1e-9);
     }
 
     #[test]
     fn handle_key_quit_and_view_controls() {
         let mut app = App::default();
         assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Action::Quit);
+        let mut app = App::default();
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
 
         let mut app = App::default();
-        let before = app.viewport;
-        app.handle_key(key(KeyCode::Right));
-        assert_ne!(app.viewport, before);
+        assert_eq!(app.handle_key(key(KeyCode::Right)), Action::Continue);
+        assert!(app.viewport.x_min > -10.0); // panned right
+
+        let mut app = App::default();
         app.handle_key(key(KeyCode::Char('+')));
+        assert!(app.viewport.x_span() < 20.0); // zoomed in
+        app.handle_key(key(KeyCode::Char('-')));
+        assert!(app.viewport.x_span() > 19.9); // zoomed back out
+
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Char('g')));
-        assert_eq!(app.viewport, Viewport::default());
+        assert_eq!(app.viewport, Viewport::default()); // reset
+
+        let mut app = App::default();
+        assert!(!app.help_visible);
         app.handle_key(key(KeyCode::Char('h')));
         assert!(app.help_visible);
-    }
-
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(!app.help_visible);
     }
 
     #[test]
     fn renders_grid_axes_and_demo_curve() {
-        let app = App::default();
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("test backend");
-        terminal.draw(|frame| render(&app, frame)).expect("draw");
-        let symbols: String = terminal
-            .backend()
-            .buffer()
+        let mut app = App::default();
+        let buf = render_to_buffer(&mut app, 60, 20);
+        let text: String = buf
             .content()
             .iter()
-            .map(ratatui::buffer::Cell::symbol)
+            .map(|cell| cell.symbol())
             .collect();
+        // Braille dots from the demo curve/grid must appear somewhere.
         assert!(
-            symbols
-                .chars()
-                .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
-            "expected braille glyphs from plotted content"
+            text.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
+            "expected braille curve content"
         );
-        assert!(symbols.contains('│'), "expected block borders");
+        // Bordered blocks (sidebar + plot) must be present.
+        assert!(text.contains('┌') || text.contains('╭'), "expected block borders");
+    }
+
+    #[test]
+    fn input_mode_lifecycle() {
+        let mut app = App::default();
+        assert_eq!(app.curves.len(), 1, "App::default seeds sin(x)");
+        assert_eq!(app.handle_key(key(KeyCode::Char('i'))), Action::Continue);
+        assert!(app.input_mode);
+        for c in "x^2".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.input_buffer, "x^2");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.curves.len(), 2);
+        assert_eq!(app.curves[1].input, "x^2");
+        assert!(app.input_mode, "stays in input mode for rapid entry");
+        assert!(app.input_buffer.is_empty());
+        assert!(app.last_error.is_none());
+    }
+
+    #[test]
+    fn invalid_expression_reports_error_and_keeps_buffer() {
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Char('i')));
+        for c in "2+".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.curves.len(), 1, "invalid expression not added");
+        assert!(app.last_error.is_some());
+        assert!(app.input_mode, "stays in input mode to fix the input");
+        assert_eq!(app.input_buffer, "2+", "buffer preserved for editing");
+        // Editing clears the error.
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.last_error.is_none());
+        // Esc cancels input mode entirely.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.input_mode);
+        assert!(app.input_buffer.is_empty());
+        assert!(app.last_error.is_none());
+    }
+
+    #[test]
+    fn delete_last_expression() {
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.curves.is_empty());
+        app.handle_key(key(KeyCode::Char('d'))); // no-op on empty list
+        assert!(app.curves.is_empty());
+    }
+
+    #[test]
+    fn typing_in_input_mode_does_not_trigger_global_keys() {
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.handle_key(key(KeyCode::Char('q'))), Action::Continue);
+        assert_eq!(app.handle_key(key(KeyCode::Char('h'))), Action::Continue);
+        assert_eq!(app.handle_key(key(KeyCode::Char('g'))), Action::Continue);
+        assert_eq!(app.input_buffer, "qhg");
+        assert!(!app.help_visible);
+        assert_eq!(app.viewport, Viewport::default(), "view untouched while typing");
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_input_mode() {
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Char('i')));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.handle_key(ctrl_c), Action::Quit);
+    }
+
+    #[test]
+    fn committed_curves_evaluate_and_cycle_colors() {
+        let mut app = App::default();
+        app.add_expression("2x").expect("valid");
+        let curve = app.curves.last().expect("curve");
+        let y = parser::eval(&curve.expr, 3.0);
+        assert!((y - 6.0).abs() < 1e-9);
+        // Color cycle wraps after 6 curves.
+        let mut app2 = App::default();
+        for input in ["cos(x)", "x^2", "1/x", "sqrt(x)", "abs(x)", "floor(x)", "tan(x)"] {
+            app2.add_expression(input).expect("valid");
+        }
+        assert_eq!(app2.curves.len(), 8);
+        assert_eq!(app2.curves[6].color, app2.curves[0].color, "colors cycle mod 6");
+        assert_eq!(app2.curves[7].color, app2.curves[1].color);
+    }
+
+    #[test]
+    fn reciprocal_has_no_asymptote_connector() {
+        let mut app = App::default();
+        app.curves.clear();
+        app.add_expression("1/x").unwrap();
+        app.viewport = Viewport {
+            x_min: -0.5,
+            x_max: 0.5,
+            y_min: -10.0,
+            y_max: 10.0,
+        };
+        let buf = render_to_buffer(&mut app, 100, 24);
+        // Collect plot-area columns (x >= 27: 26-col sidebar + border)
+        // containing cyan (curve-colored) pixels.
+        let mut cols: Vec<u16> = (27..100)
+            .filter(|x| (0..24).any(|y| buf.content()[(y * 100 + x) as usize].fg == Color::Cyan))
+            .collect();
+        assert!(!cols.is_empty(), "curve should render");
+        cols.sort();
+        let mut max_gap = 0u16;
+        for w in cols.windows(2) {
+            max_gap = max_gap.max(w[1] - w[0]);
+        }
+        // The two branches must be separated by a clear vertical strip at
+        // the asymptote (x=0): branches start at |x| >= 0.1 here, ~14 cols
+        // apart. A drawn connector would collapse the gap to <= 1.
+        assert!(
+            max_gap >= 10,
+            "asymptote gap too small (max_gap={max_gap}) — connector suspected"
+        );
+    }
+
+    #[test]
+    fn clip_segment_clips_to_view() {
+        // Steep segment crossing the view vertically: clip at y bounds.
+        let clipped = clip_segment(-1.0, -20.0, 1.0, 20.0, -10.0, 10.0, -10.0, 10.0)
+            .expect("segment crosses view");
+        assert!((clipped.1 - -10.0).abs() < 1e-9);
+        assert!((clipped.3 - 10.0).abs() < 1e-9);
+        // Fully outside: None.
+        assert!(clip_segment(0.0, 20.0, 1.0, 30.0, -10.0, 10.0, -10.0, 10.0).is_none());
+        // Fully inside: unchanged.
+        let inside = clip_segment(0.0, 0.0, 1.0, 1.0, -10.0, 10.0, -10.0, 10.0)
+            .expect("inside segment");
+        assert!((inside.0 - 0.0).abs() < 1e-9 && (inside.2 - 1.0).abs() < 1e-9);
     }
 }
