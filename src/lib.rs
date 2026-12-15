@@ -122,10 +122,13 @@ pub struct Curve {
     pub visible: bool,
 }
 
+/// UI accent — Mocha blue; also the first color in the curve cycle.
+const ACCENT_COLOR: Color = Color::Rgb(137, 180, 250); // blue #89b4fa
+
 /// Per-expression color cycle — Catppuccin Mocha accents, matching the
 /// desktop palette (see the desktop-theming skill for the full chart).
 pub const CURVE_COLORS: [Color; 6] = [
-    Color::Rgb(137, 180, 250), // blue   #89b4fa
+    ACCENT_COLOR,              // blue   #89b4fa
     Color::Rgb(243, 139, 168), // red    #f38ba8
     Color::Rgb(166, 227, 161), // green  #a6e3a1
     Color::Rgb(203, 166, 247), // mauve  #cba6f7
@@ -137,11 +140,11 @@ pub const CURVE_COLORS: [Color; 6] = [
 const GRID_COLOR: Color = Color::Rgb(49, 50, 68); // surface0 #313244
 const AXIS_COLOR: Color = Color::Rgb(108, 112, 134); // overlay0  #6c7086
 const LABEL_COLOR: Color = Color::Rgb(166, 173, 200); // subtext0  #a6adc8
-const BORDER_COLOR: Color = Color::Rgb(88, 91, 112); // surface2  #585b70
+const BORDER_COLOR: Color = Color::Rgb(69, 71, 90); // surface1  #45475a
 const TRACE_LABEL_COLOR: Color = Color::Rgb(205, 214, 244); // text  #cdd6f4
 const ERROR_COLOR: Color = Color::Rgb(243, 139, 168); // red       #f38ba8
 const TEXT_COLOR: Color = Color::Rgb(205, 214, 244); // text      #cdd6f4
-const DIM_TEXT: Color = Color::Rgb(127, 132, 156); // overlay1  #7f849c
+const DIM_TEXT: Color = Color::Rgb(108, 112, 134); // overlay0  #6c7086
 
 /// Layered Catppuccin Mocha theme (btop-style depth), painted only when
 /// transparency is off: plot canvas deepest (crust), panels one step up
@@ -1348,14 +1351,16 @@ fn render_help(app: &App, frame: &mut Frame) {
         Line::from(Span::styled(
             title.to_string(),
             Style::default()
-                .fg(LABEL_COLOR)
+                .fg(ACCENT_COLOR)
                 .add_modifier(Modifier::BOLD),
         ))
     };
+    // Help body is full-brightness text — this is the one overlay that must
+    // be easy to read.
     let item = |text: &str| {
         Line::from(Span::styled(
             text.to_string(),
-            Style::default().fg(DIM_TEXT),
+            Style::default().fg(TEXT_COLOR),
         ))
     };
     let text = vec![
@@ -1376,7 +1381,10 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  consts pi e · implicit mul: 2x, 3(x+1)"),
         item("  2^3^2 = 2^(3^2)  (^ right-assoc)"),
         Line::from(""),
-        item(" Press h or Esc to close"),
+        Line::from(Span::styled(
+            " Press h or Esc to close",
+            Style::default().fg(DIM_TEXT),
+        )),
     ];
     frame.render_widget(Paragraph::new(text).block(block), card);
 }
