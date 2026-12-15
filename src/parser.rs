@@ -59,6 +59,19 @@ pub enum Expr {
     /// M6 derivative `d/dx f` or postfix `f'`: central differences of
     /// `body` with respect to `var` at its current value.
     Deriv { var: String, body: Box<Expr> },
+    /// Desmos-style product operator: `prod(k=1..n, f(k))`.
+    Prod {
+        var: String,
+        from: Box<Expr>,
+        to: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// Postfix factorial `n!` — integers 0..=170, NaN otherwise.
+    Fact(Box<Expr>),
+    /// Postfix percent `x%` = x/100 (Desmos-style).
+    Percent(Box<Expr>),
+    /// Literal list for list functions: `mean([1, 2, 3])`.
+    ListLit(Vec<Expr>),
 }
 
 /// What a top-level expression describes (M3). The curve model keys
@@ -149,22 +162,135 @@ impl std::error::Error for ParseError {}
 /// Single-argument math function pointer.
 type MathFn = fn(f64) -> f64;
 
-/// Single-argument functions available to expressions.
-const FUNCTIONS: [(&str, MathFn); 13] = [
+/// Single-argument functions available to expressions. Multi-argument and
+/// list functions live in [`NARY`].
+const FUNCTIONS: [(&str, MathFn); 29] = [
     ("sin", f64::sin),
     ("cos", f64::cos),
     ("tan", f64::tan),
+    ("sec", |v| 1.0 / v.cos()),
+    ("csc", |v| 1.0 / v.sin()),
+    ("cot", |v| v.cos() / v.sin()),
+    ("sinh", f64::sinh),
+    ("cosh", f64::cosh),
+    ("tanh", f64::tanh),
+    ("csch", |v| 1.0 / v.sinh()),
+    ("sech", |v| 1.0 / v.cosh()),
+    ("coth", |v| v.cosh() / v.sinh()),
     ("exp", f64::exp),
     ("ln", f64::ln),
-    ("log", f64::log10),
     ("sqrt", f64::sqrt),
+    ("cbrt", f64::cbrt),
     ("abs", f64::abs),
     ("floor", f64::floor),
     ("ceil", f64::ceil),
     ("asin", f64::asin),
     ("acos", f64::acos),
     ("atan", f64::atan),
+    ("arcsin", f64::asin),
+    ("arccos", f64::acos),
+    ("arctan", f64::atan),
+    ("arcsec", |v| (1.0 / v).acos()),
+    ("arccsc", |v| (1.0 / v).asin()),
+    ("arccot", |v| {
+        let r = (1.0 / v).atan();
+        if v >= 0.0 {
+            r
+        } else {
+            r + std::f64::consts::PI
+        }
+    }),
+    ("sign", |v| {
+        if v > 0.0 {
+            1.0
+        } else if v < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
+    }),
 ];
+
+/// Functions with two or more (or flexible) argument shapes: (name, min,
+/// max) with `max == 0` meaning unbounded. Validation happens in
+/// `parse_call`; evaluation in `eval_call`.
+const NARY: &[(&str, usize, usize)] = &[
+    // Number theory and rounding (Desmos argument order).
+    ("log", 1, 2),     // log(x) = log10(x); log(base, x) = log_base(x)
+    ("mod", 2, 2),     // floored remainder: mod(-17, 5) == 3
+    ("round", 1, 2),   // round(x) / round(x, places)
+    ("gcd", 2, 0),     // greatest common divisor of 2+ integers
+    ("lcm", 2, 0),     // least common multiple of 2+ integers
+    ("nthroot", 2, 2), // nthroot(index, value): nthroot(4, 16) == 2
+    ("nCr", 2, 2),
+    ("nPr", 2, 2),
+    ("min", 1, 0),     // variadic numbers, or a single list
+    ("max", 1, 0),
+    // List statistics (argument must be a literal list).
+    ("mean", 1, 1),
+    ("median", 1, 1),
+    ("total", 1, 1),
+    ("count", 1, 1),
+    ("stdev", 1, 1),   // sample standard deviation (n - 1)
+    ("stdevp", 1, 1),  // population standard deviation (n)
+    ("var", 1, 1),     // sample variance (n - 1)
+    ("mad", 1, 1),     // mean absolute deviation (Desmos description)
+    ("quartile", 2, 2), // quartile(list, q), q in [0, 4]
+    ("quantile", 2, 2), // quantile(list, q), q in [0, 1]
+    ("cov", 2, 2),     // sample covariance
+    ("covp", 2, 2),    // population covariance
+    ("corr", 2, 2),    // Pearson correlation
+    ("spearman", 2, 2), // Spearman rank correlation
+];
+
+/// Functions whose arguments may be literal lists (min/max also accept
+/// plain variadic numbers).
+const LIST_FNS: &[&str] = &[
+    "mean", "median", "total", "count", "stdev", "stdevp", "var", "mad",
+    "quartile", "quantile", "cov", "covp", "corr", "spearman", "min", "max",
+];
+
+/// Greek-letter variable names (slider-eligible, Desmos-style). `pi` and
+/// `tau` are constants; `theta`/`phi` stay the polar variable.
+const GREEK_VARS: &[&str] = &[
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "iota",
+    "kappa", "lambda", "mu", "nu", "xi", "rho", "sigma", "upsilon", "chi",
+    "psi", "omega",
+];
+
+/// Trig names that support the Desmos `sin^-1(x)` inverse syntax.
+fn inverse_trig_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "sin" => "asin",
+        "cos" => "acos",
+        "tan" => "atan",
+        "sec" => "arcsec",
+        "csc" => "arccsc",
+        "cot" => "arccot",
+        _ => return None,
+    })
+}
+
+/// Map a Unicode Greek letter to its identifier name. Σ and Π are the
+/// sum/product operator keywords; φ and Φ are theta aliases (Desmos-style
+/// alternative). Returns `None` for anything not mapped.
+fn greek_ident(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "α" => "alpha", "β" => "beta", "γ" => "gamma", "δ" => "delta",
+        "ε" => "epsilon", "ζ" => "zeta", "η" => "eta", "ι" => "iota",
+        "κ" => "kappa", "λ" => "lambda", "μ" => "mu", "ν" => "nu",
+        "ξ" => "xi", "ρ" => "rho", "σ" => "sigma", "τ" => "tau",
+        "υ" => "upsilon", "φ" => "theta", "χ" => "chi", "ψ" => "psi",
+        "ω" => "omega",
+        "Α" => "alpha", "Β" => "beta", "Γ" => "gamma", "Δ" => "delta",
+        "Ε" => "epsilon", "Ζ" => "zeta", "Η" => "eta", "Ι" => "iota",
+        "Κ" => "kappa", "Λ" => "lambda", "Μ" => "mu", "Ν" => "nu",
+        "Ξ" => "xi", "Ρ" => "rho", "Σ" => "sum", "Τ" => "tau",
+        "Υ" => "upsilon", "Φ" => "theta", "Χ" => "chi", "Ψ" => "psi",
+        "Ω" => "omega", "Π" => "prod",
+        _ => return None,
+    })
+}
 
 // Binding powers: (left, right). `^` is right-associative (right < left).
 fn binding_power(kind: &TokenKind) -> Option<(u8, u8)> {
@@ -209,6 +335,14 @@ enum TokenKind {
     DotDot,
     /// `'` — postfix derivative (`x^2'`, M6).
     Prime,
+    /// `!` — postfix factorial (`5!`), Desmos number theory.
+    Bang,
+    /// `%` — postfix percent (`50%` = 0.5), Desmos-style.
+    Percent,
+    /// `|` — absolute-value bars (`|-5|`).
+    Pipe,
+    /// `:` — piecewise branch separator (`{x < 0: -x, 1}`).
+    Colon,
 }
 
 impl TokenKind {
@@ -305,12 +439,18 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     break;
                 }
             }
-            // Unicode aliases: π means pi, θ means theta (paste-friendly —
-            // the TUI displays the symbol forms for the words).
-            let s = match s.as_str() {
-                "π" => "pi".to_string(),
-                "θ" => "theta".to_string(),
-                other => other.to_string(),
+            // Unicode aliases (paste-friendly — the TUI displays the
+            // symbol forms for the words): Greek letters map to their
+            // names (Σ/Π are the sum/product keywords, φ/Φ are theta
+            // aliases), and the word `phi` means theta.
+            let s = match greek_ident(&s) {
+                Some(name) => name.to_string(),
+                None => match s.as_str() {
+                    "π" => "pi".to_string(),
+                    "θ" => "theta".to_string(),
+                    "phi" => "theta".to_string(),
+                    other => other.to_string(),
+                },
             };
             tokens.push(Token {
                 kind: TokenKind::Ident(s),
@@ -342,9 +482,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     pos: i,
                 });
             } else {
-                return Err(ParseError {
-                    message: "use '!=' for not-equal".into(),
-                    position: i,
+                // Lone `!` is the postfix factorial (Desmos number theory).
+                tokens.push(Token {
+                    kind: TokenKind::Bang,
+                    pos: i,
                 });
             }
             continue;
@@ -365,6 +506,15 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             '{' => TokenKind::LBrace,
             '}' => TokenKind::RBrace,
             '\'' => TokenKind::Prime,
+            '|' => TokenKind::Pipe,
+            '%' => TokenKind::Percent,
+            ':' => TokenKind::Colon,
+            // Desmos-style paste-friendly operators.
+            '·' | '×' => TokenKind::Star,
+            '−' => TokenKind::Minus,
+            '≤' => TokenKind::Le,
+            '≥' => TokenKind::Ge,
+            '≠' => TokenKind::Ne,
             _ => {
                 return Err(ParseError {
                     message: format!("unexpected character '{c}'"),
@@ -384,30 +534,41 @@ fn with_implicit_multiplication(tokens: Vec<Token>) -> Vec<Token> {
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len() * 2);
     let mut prev_ends_value = false;
     for tok in tokens {
+        // Note: Pipe (absolute-value bars) is deliberately excluded —
+        // treating it as a value atom would insert a Star before the
+        // closing bar of `|-5|`.
         let starts_value = matches!(
             tok.kind,
             TokenKind::Number(_) | TokenKind::Ident(_) | TokenKind::LParen
         );
         let ends_value = matches!(
             tok.kind,
-            TokenKind::Number(_) | TokenKind::Ident(_) | TokenKind::RParen
+            TokenKind::Number(_)
+                | TokenKind::Ident(_)
+                | TokenKind::RParen
+                | TokenKind::Bang
+                | TokenKind::Percent
         );
         if prev_ends_value && starts_value {
-            // `ident(` is call syntax only for known function names; for
-            // variables/constants (`x(x+1)`, `pi(x)`) it is multiplication.
-            let prev_is_known_fn = match out.last() {
+            // `ident(` is call syntax unless the identifier is a curve
+            // variable or constant (`x(x+1)`, `pi(x)`); those read as
+            // multiplication. Single-letter names (`a(x+1)`) and unknown
+            // names (`f(x)`) become Call nodes: the editor rewrites
+            // single-letter/Greek calls to multiplication when they name a
+            // slider, and reports unknown multi-letter names as
+            // undefined-function errors.
+            let prev_is_mult = match out.last() {
                 Some(Token {
                     kind: TokenKind::Ident(name),
                     ..
-                }) => {
-                    FUNCTIONS.iter().any(|(n, _)| *n == name.as_str())
-                        // M6: sum/int have dedicated grammars but the same
-                        // `name(` call syntax.
-                        || matches!(name.as_str(), "sum" | "int")
-                }
+                }) => matches!(
+                    name.as_str(),
+                    "x" | "y" | "pi" | "e" | "tau" | "theta"
+                ),
                 _ => false,
             };
-            let is_call = prev_is_known_fn && matches!(tok.kind, TokenKind::LParen);
+            let prev_is_ident = matches!(out.last().map(|t| &t.kind), Some(TokenKind::Ident(_)));
+            let is_call = prev_is_ident && !prev_is_mult && matches!(tok.kind, TokenKind::LParen);
             if !is_call {
                 out.push(Token {
                     kind: TokenKind::Star,
@@ -463,6 +624,21 @@ impl Parser {
             // `+`/`-`/`*`/`/` (so `x + 2'` is `x + (2')`) but looser than
             // `^` (so `x^2'` differentiates the whole `x^2`, not just the
             // exponent).
+            // Desmos postfix operators: `!` factorial and `%` percent bind
+            // tighter than `^` (lbp 32 vs 31), so `2^3!` is `2^(3!)`.
+            if matches!(current.kind, TokenKind::Bang | TokenKind::Percent) {
+                const POSTFIX_LBP: u8 = 32;
+                if POSTFIX_LBP < min_prec {
+                    break;
+                }
+                self.pos += 1;
+                lhs = if current.kind == TokenKind::Bang {
+                    Expr::Fact(Box::new(lhs))
+                } else {
+                    Expr::Percent(Box::new(lhs))
+                };
+                continue;
+            }
             if current.kind == TokenKind::Prime {
                 const PRIME_LBP: u8 = 25;
                 if PRIME_LBP < min_prec {
@@ -483,8 +659,15 @@ impl Parser {
                 break;
             }
             let kind = current.kind;
+            let op_pos = current.pos;
             self.pos += 1;
             let rhs = self.parse_expr(rbp)?;
+            if matches!(lhs, Expr::ListLit(_)) || matches!(rhs, Expr::ListLit(_)) {
+                return Err(ParseError {
+                    message: "lists can only be used with list functions".into(),
+                    position: op_pos,
+                });
+            }
             lhs = match kind {
                 TokenKind::Plus => Expr::Add(Box::new(lhs), Box::new(rhs)),
                 TokenKind::Minus => Expr::Sub(Box::new(lhs), Box::new(rhs)),
@@ -517,6 +700,7 @@ impl Parser {
                     // is a single-argument function call.
                     return match name.as_str() {
                         "sum" => self.parse_sum(),
+                        "prod" => self.parse_prod(),
                         "int" => self.parse_int(),
                         _ => self.parse_call(name, tok.pos),
                     };
@@ -559,8 +743,30 @@ impl Parser {
                         body: Box::new(body),
                     });
                 }
+                // Desmos inverse-trig syntax: `sin^-1(x)` (also `cos^-1`
+                // etc.). Checked before the constant/parameter branches.
+                if let Some(inv) = inverse_trig_name(&name) {
+                    let tk = |o: usize| self.tokens.get(self.pos + o).map(|t| t.kind.clone());
+                    // `sin^-1(x)` tokenizes with an implicit-multiplication
+                    // Star between the `1` and the `(`, so allow either.
+                    let lparen_ahead = tk(3) == Some(TokenKind::LParen)
+                        || (tk(3) == Some(TokenKind::Star)
+                            && tk(4) == Some(TokenKind::LParen));
+                    let is_inv = tk(0) == Some(TokenKind::Caret)
+                        && tk(1) == Some(TokenKind::Minus)
+                        && matches!(tk(2), Some(TokenKind::Number(n)) if (n - 1.0).abs() < f64::EPSILON)
+                        && lparen_ahead;
+                    if is_inv {
+                        self.pos += 3; // leave pos at the '(' (or its Star)
+                        if self.peek().is_some_and(|t| t.kind == TokenKind::Star) {
+                            self.pos += 1;
+                        }
+                        let args = self.parse_call_args(tok.pos)?;
+                        return Ok(Expr::Call(inv.to_string(), args));
+                    }
+                }
                 {
-                    if name == "x" || name == "pi" || name == "e" {
+                    if name == "x" || name == "pi" || name == "e" || name == "tau" {
                         return Ok(Expr::Var(name));
                     }
                     // M4 parameters: any single lowercase letter is a slider
@@ -573,10 +779,14 @@ impl Parser {
                     if name.len() == 1 && name.as_bytes()[0].is_ascii_lowercase() && name != "y" {
                         return Ok(Expr::Var(name));
                     }
+                    // Desmos-style Greek-letter variables (sliders).
+                    if GREEK_VARS.contains(&name.as_str()) {
+                        return Ok(Expr::Var(name));
+                    }
                     if self.allowed.contains(&name.as_str()) {
                         return Ok(Expr::Var(name));
                     }
-                    let mut available = "x, pi, e".to_string();
+                    let mut available = "x, pi, e, tau".to_string();
                     if !self.allowed.is_empty() {
                         available.push_str(", ");
                         available.push_str(&self.allowed.join(", "));
@@ -610,6 +820,39 @@ impl Parser {
                 // Unary plus is the identity.
                 self.parse_expr(UNARY_MIN_PREC)
             }
+            TokenKind::Pipe => {
+                // Desmos absolute-value bars: |expr| -> abs(expr).
+                self.pos += 1;
+                let inner = self.parse_expr(0)?;
+                self.expect(TokenKind::Pipe, "expected closing '|'")?;
+                Ok(Expr::Call("abs".to_string(), vec![inner]))
+            }
+            TokenKind::LBracket => {
+                // Literal list for list functions: [1, 2, 3].
+                self.pos += 1;
+                let mut elems = Vec::new();
+                if !self.peek().is_some_and(|t| t.kind == TokenKind::RBracket) {
+                    loop {
+                        elems.push(self.parse_expr(0)?);
+                        match self.peek().map(|t| t.kind.clone()) {
+                            Some(TokenKind::Comma) => {
+                                self.pos += 1;
+                            }
+                            Some(TokenKind::RBracket) => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => {
+                                return Err(ParseError {
+                                    message: "expected ',' or ']' in list".into(),
+                                    position: self.peek_pos(),
+                                })
+                            }
+                        }
+                    }
+                }
+                Ok(Expr::ListLit(elems))
+            }
             _ => Err(ParseError {
                 message: format!("unexpected token at position {}", tok.pos),
                 position: tok.pos,
@@ -618,21 +861,78 @@ impl Parser {
     }
 
     fn parse_call(&mut self, name: String, call_pos: usize) -> Result<Expr, ParseError> {
-        let known = FUNCTIONS
+        let args = self.parse_call_args(call_pos)?;
+        // Arity validation: NARY functions first, then single-arg
+        // built-ins. Unknown names pass through — the editor resolves
+        // user-defined functions and rewrites slider-name calls.
+        if let Some((min, max)) = NARY
             .iter()
-            .any(|(n, _)| *n == name.as_str())
-            .then_some(name.clone())
-            .ok_or_else(|| ParseError {
-                message: format!("unknown function '{name}'"),
-                position: call_pos,
-            })?;
+            .find(|(n, _, _)| *n == name.as_str())
+            .map(|(_, mi, ma)| (*mi, *ma))
+        {
+            let ok = args.len() >= min && (max == 0 || args.len() <= max);
+            if !ok {
+                let shape = if max == 0 {
+                    format!("{min} or more")
+                } else if min == max {
+                    format!("exactly {min}")
+                } else {
+                    format!("{min}..{max}")
+                };
+                return Err(ParseError {
+                    message: format!("function '{name}' takes {shape} arguments"),
+                    position: call_pos,
+                });
+            }
+        } else if FUNCTIONS.iter().any(|(n, _)| *n == name.as_str()) {
+            if args.len() != 1 {
+                return Err(ParseError {
+                    message: format!("function '{name}' takes exactly 1 argument"),
+                    position: call_pos,
+                });
+            }
+        }
+        // List-literal rules: lists only inside list functions, and the
+        // strict list functions require their list argument(s).
+        if LIST_FNS.contains(&name.as_str()) && name != "min" && name != "max" {
+            let pair = matches!(name.as_str(), "cov" | "covp" | "corr" | "spearman");
+            if !matches!(args.first(), Some(Expr::ListLit(_))) {
+                return Err(ParseError {
+                    message: format!(
+                        "'{name}' needs a list argument, e.g. {name}([1, 2, 3])"
+                    ),
+                    position: call_pos,
+                });
+            }
+            if pair && !matches!(args.get(1), Some(Expr::ListLit(_))) {
+                return Err(ParseError {
+                    message: format!("'{name}' needs two list arguments"),
+                    position: call_pos,
+                });
+            }
+        }
+        for a in &args {
+            if expr_has_list_lit(a) && !LIST_FNS.contains(&name.as_str()) {
+                return Err(ParseError {
+                    message: format!(
+                        "lists are only allowed inside list functions ({})",
+                        LIST_FNS.join(", ")
+                    ),
+                    position: call_pos,
+                });
+            }
+        }
+        Ok(Expr::Call(name, args))
+    }
+
+    /// Parse `( arg, arg, ... )` — shared by built-in calls, the `sin^-1`
+    /// inverse syntax, and user-function calls. Expects `pos` at the `(`.
+    fn parse_call_args(&mut self, _call_pos: usize) -> Result<Vec<Expr>, ParseError> {
         self.pos += 1; // '('
         let mut args = Vec::new();
         if self.peek().is_some_and(|t| t.kind == TokenKind::RParen) {
-            return Err(ParseError {
-                message: format!("function '{known}' needs 1 argument"),
-                position: call_pos,
-            });
+            self.pos += 1;
+            return Ok(args); // zero-argument call (e.g. a constant function)
         }
         loop {
             args.push(self.parse_expr(0)?);
@@ -646,19 +946,13 @@ impl Parser {
                 }
                 _ => {
                     return Err(ParseError {
-                        message: format!("expected ',' or ')' in call to '{known}'"),
+                        message: "expected ',' or ')' in call".into(),
                         position: self.peek_pos(),
                     })
                 }
             }
         }
-        if args.len() != 1 {
-            return Err(ParseError {
-                message: format!("function '{known}' takes exactly 1 argument"),
-                position: call_pos,
-            });
-        }
-        Ok(Expr::Call(known, args))
+        Ok(args)
     }
 
     /// M6: `sum(` var `=` from `..` to `,` body `)`. The index variable is
@@ -690,6 +984,42 @@ impl Parser {
         let body = self.parse_expr(0)?;
         self.expect(TokenKind::RParen, "sum: expected ')'")?;
         Ok(Expr::Sum {
+            var,
+            from: Box::new(from),
+            to: Box::new(to),
+            body: Box::new(body),
+        })
+    }
+
+    /// Desmos-style product: `prod(` var `=` from `..` to `,` body `)`.
+    /// Same grammar and index locality as [`Parser::parse_sum`].
+    fn parse_prod(&mut self) -> Result<Expr, ParseError> {
+        self.pos += 1; // '('
+        let var = match self.peek() {
+            Some(Token {
+                kind: TokenKind::Ident(v),
+                ..
+            })
+            if !v.is_empty() =>
+            {
+                v.clone()
+            }
+            _ => {
+                return Err(ParseError {
+                    message: "prod needs an index variable: prod(k=1..n, f(k))".into(),
+                    position: self.peek_pos(),
+                })
+            }
+        };
+        self.pos += 1;
+        self.expect(TokenKind::Eq, "prod: expected '=' after the index variable")?;
+        let from = self.parse_expr(0)?;
+        self.expect(TokenKind::DotDot, "prod: expected '..' between the bounds")?;
+        let to = self.parse_expr(0)?;
+        self.expect(TokenKind::Comma, "prod: expected ',' after the upper bound")?;
+        let body = self.parse_expr(0)?;
+        self.expect(TokenKind::RParen, "prod: expected ')'")?;
+        Ok(Expr::Prod {
             var,
             from: Box::new(from),
             to: Box::new(to),
@@ -1215,6 +1545,17 @@ fn collect_vars(expr: &Expr, out: &mut Vec<String>) {
             collect_vars(body, out);
         }
         Expr::Deriv { body, .. } => collect_vars(body, out),
+        Expr::Prod { from, to, body, .. } => {
+            collect_vars(from, out);
+            collect_vars(to, out);
+            collect_vars(body, out);
+        }
+        Expr::Fact(a) | Expr::Percent(a) => collect_vars(a, out),
+        Expr::ListLit(elems) => {
+            for e in elems {
+                collect_vars(e, out);
+            }
+        }
     }
 }
 
@@ -1258,6 +1599,19 @@ fn collect_param_vars(expr: &Expr, bound: &[&str], out: &mut Vec<String>) {
             nb.push(var.as_str());
             collect_param_vars(body, &nb, out);
         }
+        Expr::Prod { var, from, to, body } => {
+            collect_param_vars(from, bound, out);
+            collect_param_vars(to, bound, out);
+            let mut nb: Vec<&str> = bound.to_vec();
+            nb.push(var.as_str());
+            collect_param_vars(body, &nb, out);
+        }
+        Expr::Fact(a) | Expr::Percent(a) => collect_param_vars(a, bound, out),
+        Expr::ListLit(elems) => {
+            for e in elems {
+                collect_param_vars(e, bound, out);
+            }
+        }
     }
 }
 
@@ -1280,6 +1634,8 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
                 std::f64::consts::PI
             } else if n == "e" {
                 std::f64::consts::E
+            } else if n == "tau" {
+                2.0 * std::f64::consts::PI
             } else {
                 f64::NAN // unreachable: validated at parse time
             }
@@ -1290,13 +1646,45 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
         Expr::Mul(a, b) => eval_bind(a, binds) * eval_bind(b, binds),
         Expr::Div(a, b) => eval_bind(a, binds) / eval_bind(b, binds),
         Expr::Pow(a, b) => eval_bind(a, binds).powf(eval_bind(b, binds)),
-        Expr::Call(fname, args) => {
-            let v = eval_bind(&args[0], binds);
-            FUNCTIONS
-                .iter()
-                .find(|(n, _)| *n == fname.as_str())
-                .map(|(_, f)| f(v))
-                .unwrap_or(f64::NAN)
+        Expr::Call(fname, args) => eval_call(fname, args, binds),
+        Expr::Fact(a) => {
+            let v = eval_bind(a, binds);
+            if v.fract() == 0.0 && (0.0..=170.0).contains(&v) {
+                let mut acc = 1.0;
+                for i in 1..=v as u32 {
+                    acc *= i as f64;
+                }
+                acc
+            } else {
+                f64::NAN
+            }
+        }
+        Expr::Percent(a) => eval_bind(a, binds) / 100.0,
+        Expr::ListLit(_) => f64::NAN, // validated away at parse time
+        Expr::Prod { var, from, to, body } => {
+            let a = eval_bind(from, binds);
+            let b = eval_bind(to, binds);
+            if !a.is_finite() || !b.is_finite() {
+                return f64::NAN;
+            }
+            let (lo, hi) = (a.ceil() as i64, b.floor() as i64);
+            if hi < lo {
+                return 1.0; // empty product
+            }
+            if hi - lo + 1 > SUM_MAX_TERMS {
+                return f64::NAN;
+            }
+            let mut total = 1.0;
+            for k in lo..=hi {
+                let mut nb: Vec<(&str, f64)> = binds.to_vec();
+                nb.push((var.as_str(), k as f64));
+                let term = eval_bind(body, &nb);
+                if term.is_nan() {
+                    return f64::NAN;
+                }
+                total *= term;
+            }
+            total
         }
         Expr::Sum { var, from, to, body } => {
             let a = eval_bind(from, binds);
@@ -1349,6 +1737,315 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
             fm.push((var.as_str(), v - h));
             (eval_bind(body, &fp) - eval_bind(body, &fm)) / (2.0 * h)
         }
+    }
+}
+
+/// Evaluate a multi-argument or list function (Desmos semantics).
+/// Single-argument built-ins fall through to [`FUNCTIONS`]; unknown names
+/// (user functions the editor has not defined yet) evaluate to NaN.
+fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
+    let ev = |i: usize| eval_bind(&args[i], binds);
+    match fname {
+        "log" if args.len() == 1 => ev(0).log10(),
+        "log" if args.len() == 2 => {
+            let (b, v) = (ev(0), ev(1));
+            if b <= 0.0 || (b - 1.0).abs() < f64::EPSILON {
+                f64::NAN
+            } else {
+                v.ln() / b.ln()
+            }
+        }
+        "mod" => {
+            let (a, b) = (ev(0), ev(1));
+            if !a.is_finite() || !b.is_finite() || b == 0.0 {
+                f64::NAN
+            } else {
+                a.rem_euclid(b)
+            }
+        }
+        "round" if args.len() == 1 => ev(0).round(),
+        "round" if args.len() == 2 => {
+            let (v, p) = (ev(0), ev(1));
+            if !v.is_finite() || !p.is_finite() || p < 0.0 || p > 15.0 {
+                f64::NAN
+            } else {
+                let m = 10f64.powi(p as i32);
+                (v * m).round() / m
+            }
+        }
+        "gcd" | "lcm" => {
+            let mut vals: Vec<i64> = Vec::with_capacity(args.len());
+            for a in args {
+                let v = eval_bind(a, binds);
+                if !v.is_finite() || v.fract() != 0.0 || v.abs() > 9e15 {
+                    return f64::NAN;
+                }
+                vals.push(v as i64);
+            }
+            if fname == "gcd" {
+                let mut g = vals[0].abs();
+                for v in &vals[1..] {
+                    g = gcd_i64(g, v.abs());
+                }
+                g as f64
+            } else {
+                let mut l = vals[0].abs().max(1);
+                for v in &vals[1..] {
+                    let v = v.abs();
+                    l = match l.checked_mul(v / gcd_i64(l, v)) {
+                        Some(x) => x,
+                        None => return f64::NAN,
+                    };
+                }
+                l as f64
+            }
+        }
+        "nthroot" => {
+            let (n, x) = (ev(0), ev(1));
+            if !n.is_finite() || !x.is_finite() || n < 1.0 || n.fract() != 0.0 || n > 64.0 {
+                f64::NAN
+            } else if x < 0.0 {
+                // Real odd roots only.
+                if (n as i64) % 2 == 1 {
+                    -((-x).powf(1.0 / n))
+                } else {
+                    f64::NAN
+                }
+            } else {
+                x.powf(1.0 / n)
+            }
+        }
+        "nCr" | "nPr" => {
+            let (n, r) = (ev(0), ev(1));
+            if !n.is_finite()
+                || !r.is_finite()
+                || n.fract() != 0.0
+                || r.fract() != 0.0
+                || n < 0.0
+                || r < 0.0
+                || r > n
+                || n > 170.0
+            {
+                return f64::NAN;
+            }
+            let (n, r) = (n as u32, r as u32);
+            // nCr via the symmetry trick (r minimized), nPr = nCr * r!.
+            let mut acc = 1.0;
+            for i in 0..r.min(n - r) {
+                acc = acc * (n - i) as f64 / (i + 1) as f64;
+            }
+            if fname == "nPr" {
+                for i in 1..=r {
+                    acc *= i as f64;
+                }
+            }
+            acc
+        }
+        "min" | "max" => {
+            // One list argument, or variadic numbers.
+            let vals: Vec<f64> = if args.len() == 1 {
+                match eval_list(&args[0], binds) {
+                    Some(v) => v,
+                    None => return f64::NAN,
+                }
+            } else {
+                args.iter().map(|a| eval_bind(a, binds)).collect()
+            };
+            if vals.is_empty() {
+                return f64::NAN;
+            }
+            if fname == "min" {
+                vals.iter().copied().fold(f64::INFINITY, f64::min)
+            } else {
+                vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            }
+        }
+        "mean" | "median" | "total" | "count" | "stdev" | "stdevp" | "var" | "mad" => {
+            let v = match eval_list(&args[0], binds) {
+                Some(v) if !v.is_empty() => v,
+                _ => return f64::NAN,
+            };
+            match fname {
+                "mean" => mean_of(&v),
+                "total" => v.iter().sum(),
+                "count" => v.len() as f64,
+                "median" => {
+                    let mut s = v.clone();
+                    s.sort_by(cmp_f64);
+                    median_sorted(&s)
+                }
+                "stdev" | "stdevp" | "var" => {
+                    let n = v.len() as f64;
+                    let m = mean_of(&v);
+                    let ss: f64 = v.iter().map(|x| (x - m) * (x - m)).sum();
+                    match fname {
+                        "var" => {
+                            if v.len() < 2 { f64::NAN } else { ss / (n - 1.0) }
+                        }
+                        "stdev" => {
+                            if v.len() < 2 { f64::NAN } else { (ss / (n - 1.0)).sqrt() }
+                        }
+                        _ => (ss / n).sqrt(),
+                    }
+                }
+                _ => {
+                    // mad: mean absolute deviation from the mean (the
+                    // Desmos description of mad).
+                    let m = mean_of(&v);
+                    v.iter().map(|x| (x - m).abs()).sum::<f64>() / v.len() as f64
+                }
+            }
+        }
+        "quartile" | "quantile" => {
+            let v = match eval_list(&args[0], binds) {
+                Some(v) if !v.is_empty() => v,
+                _ => return f64::NAN,
+            };
+            let q = ev(1);
+            let scale = if fname == "quartile" { 4.0 } else { 1.0 };
+            if !q.is_finite() || q < 0.0 || q > scale {
+                return f64::NAN;
+            }
+            let mut s = v;
+            s.sort_by(cmp_f64);
+            quantile_sorted(&s, q / scale)
+        }
+        "cov" | "covp" | "corr" | "spearman" => {
+            let xs = match eval_list(&args[0], binds) {
+                Some(v) if !v.is_empty() => v,
+                _ => return f64::NAN,
+            };
+            let ys = match eval_list(&args[1], binds) {
+                Some(v) if !v.is_empty() => v,
+                _ => return f64::NAN,
+            };
+            if xs.len() != ys.len() || xs.len() < 2 {
+                return f64::NAN;
+            }
+            match fname {
+                "cov" | "covp" => {
+                    let (mx, my) = (mean_of(&xs), mean_of(&ys));
+                    let n = xs.len() as f64;
+                    let ss: f64 = xs
+                        .iter()
+                        .zip(&ys)
+                        .map(|(a, b)| (a - mx) * (b - my))
+                        .sum();
+                    if fname == "cov" { ss / (n - 1.0) } else { ss / n }
+                }
+                "corr" => pearson(&xs, &ys),
+                _ => {
+                    // spearman: Pearson correlation of the ranks.
+                    pearson(&ranks(&xs), &ranks(&ys))
+                }
+            }
+        }
+        _ => {
+            let v = eval_bind(&args[0], binds);
+            FUNCTIONS
+                .iter()
+                .find(|(n, _)| *n == fname)
+                .map(|(_, f)| f(v))
+                .unwrap_or(f64::NAN)
+        }
+    }
+}
+
+/// Evaluate a literal-list argument; `None` for non-list expressions.
+fn eval_list(expr: &Expr, binds: &[(&str, f64)]) -> Option<Vec<f64>> {
+    match expr {
+        Expr::ListLit(elems) => Some(elems.iter().map(|e| eval_bind(e, binds)).collect()),
+        _ => None,
+    }
+}
+
+/// Whether an expression tree contains a list literal anywhere.
+fn expr_has_list_lit(expr: &Expr) -> bool {
+    match expr {
+        Expr::ListLit(_) => true,
+        Expr::Num(_) | Expr::Var(_) => false,
+        Expr::Neg(a) | Expr::Fact(a) | Expr::Percent(a) => expr_has_list_lit(a),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => {
+            expr_has_list_lit(a) || expr_has_list_lit(b)
+        }
+        Expr::Call(_, args) => args.iter().any(expr_has_list_lit),
+        Expr::Sum { from, to, body, .. }
+        | Expr::Prod { from, to, body, .. }
+        | Expr::Integral { from, to, body, .. } => {
+            expr_has_list_lit(from) || expr_has_list_lit(to) || expr_has_list_lit(body)
+        }
+        Expr::Deriv { body, .. } => expr_has_list_lit(body),
+    }
+}
+
+fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.abs()
+}
+
+fn mean_of(v: &[f64]) -> f64 {
+    v.iter().sum::<f64>() / v.len() as f64
+}
+
+fn cmp_f64(a: &f64, b: &f64) -> std::cmp::Ordering {
+    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+fn median_sorted(s: &[f64]) -> f64 {
+    let n = s.len();
+    if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        (s[n / 2 - 1] + s[n / 2]) / 2.0
+    }
+}
+
+/// Linear interpolation between order statistics at quantile `q` in [0,1].
+fn quantile_sorted(s: &[f64], q: f64) -> f64 {
+    let h = (s.len() - 1) as f64 * q;
+    let lo = h.floor() as usize;
+    let hi = (h.ceil() as usize).min(s.len() - 1);
+    let frac = h - lo as f64;
+    s[lo] * (1.0 - frac) + s[hi] * frac
+}
+
+/// Average ranks for ties (Spearman correlation).
+fn ranks(v: &[f64]) -> Vec<f64> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|&a, &b| cmp_f64(&v[a], &v[b]));
+    let mut out = vec![0.0; v.len()];
+    let mut i = 0;
+    while i < idx.len() {
+        let mut j = i;
+        while j + 1 < idx.len() && v[idx[j + 1]] == v[idx[i]] {
+            j += 1;
+        }
+        let avg = (i + j) as f64 / 2.0 + 1.0;
+        for k in i..=j {
+            out[idx[k]] = avg;
+        }
+        i = j + 1;
+    }
+    out
+}
+
+fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
+    let (mx, my) = (mean_of(xs), mean_of(ys));
+    let mut sxy = 0.0;
+    let (mut sxx, mut syy) = (0.0, 0.0);
+    for (a, b) in xs.iter().zip(ys) {
+        sxy += (a - mx) * (b - my);
+        sxx += (a - mx) * (a - mx);
+        syy += (b - my) * (b - my);
+    }
+    if sxx == 0.0 || syy == 0.0 {
+        f64::NAN
+    } else {
+        sxy / (sxx.sqrt() * syy.sqrt())
     }
 }
 
@@ -1424,8 +2121,13 @@ pub fn param_names(kind: &Parsed) -> Vec<String> {
     }
     let mut out: Vec<String> = Vec::new();
     for v in vars {
-        let is_param =
-            v.len() == 1 && v.as_bytes()[0].is_ascii_lowercase() && v != "x" && v != "y";
+        // Slider-eligible: single lowercase letters (except x/y) and
+        // Desmos-style Greek-letter names.
+        let is_param = (v.len() == 1
+            && v.as_bytes()[0].is_ascii_lowercase()
+            && v != "x"
+            && v != "y")
+            || GREEK_VARS.contains(&v.as_str());
         if is_param && !out.contains(&v) {
             out.push(v);
         }
@@ -1533,6 +2235,21 @@ fn subst_inner(
                 subst_inner(body, params, &nb)
             }),
         },
+        Expr::Prod { var, from, to, body } => Expr::Prod {
+            var: var.clone(),
+            from: Box::new(subst_inner(from, params, skip)),
+            to: Box::new(subst_inner(to, params, skip)),
+            body: Box::new({
+                let mut nb: Vec<&str> = skip.to_vec();
+                nb.push(var.as_str());
+                subst_inner(body, params, &nb)
+            }),
+        },
+        Expr::Fact(a) => Expr::Fact(Box::new(subst_inner(a, params, skip))),
+        Expr::Percent(a) => Expr::Percent(Box::new(subst_inner(a, params, skip))),
+        Expr::ListLit(elems) => {
+            Expr::ListLit(elems.iter().map(|e| subst_inner(e, params, skip)).collect())
+        }
     }
 }
 
@@ -1730,7 +2447,7 @@ mod tests {
             "*2",       // leading operator
             "x^",       // missing exponent
             "sin",      // bare function name -> unknown identifier
-            "foo(x)",   // unknown function
+            "sin()",    // missing argument
             "foo",      // unknown identifier
             "y",        // bare y is not a variable (use y = f(x))
             "(x+1",     // missing closing paren
@@ -1761,9 +2478,9 @@ mod tests {
         // "x @ 2" — invalid char at position 2
         let err = parse("x @ 2").unwrap_err();
         assert_eq!(err.position, 2);
-        // "foo(x)" — unknown function at position 0
-        let err = parse("foo(x)").unwrap_err();
-        assert_eq!(err.position, 0);
+        // "(2+" — unexpected end of input at position 3
+        let err = parse("(2+").unwrap_err();
+        assert_eq!(err.position, 3);
     }
 
     #[test]
@@ -1937,8 +2654,8 @@ mod tests {
         // Missing sides.
         assert!(parse_curve("<5").is_err());
         assert!(parse_curve("x>").is_err());
-        // A lone '!' is not an operator.
-        assert!(parse_curve("!x").unwrap_err().message.contains("'!='"));
+        // A leading '!' is not an operator (it is the postfix factorial).
+        assert!(parse_curve("!x").is_err());
     }
 
     #[test]
@@ -2270,5 +2987,194 @@ mod tests {
         check_err("int(x, 0, pi)"); // no variable of integration
         check_err("int(x, x, 0)"); // missing upper bound
         check_err("1..2"); // bare range is not an expression
+    }
+
+    // ---- v0.11 Stage A: expanded function library & operators ----
+
+    #[test]
+    fn extended_trig_and_hyperbolic() {
+        check("sec(0)", 0.0, 1.0);
+        check("csc(pi/2)", 0.0, 1.0);
+        check("cot(pi/4)", 0.0, 1.0);
+        check("sinh(0)", 0.0, 0.0);
+        check("cosh(0)", 0.0, 1.0);
+        check("tanh(0)", 0.0, 0.0);
+        check("sech(0)", 0.0, 1.0);
+        check("coth(1)", 1.0, 1.0f64.cosh() / 1.0f64.sinh());
+        check("csch(1)", 1.0, 1.0 / 1.0f64.sinh());
+    }
+
+    #[test]
+    fn inverse_trig_both_ways() {
+        check("arcsin(1)", 0.0, std::f64::consts::FRAC_PI_2);
+        check("arccos(1)", 0.0, 0.0);
+        check("arctan(0)", 0.0, 0.0);
+        check("arcsec(1)", 0.0, 0.0);
+        check("arccsc(1)", 0.0, std::f64::consts::FRAC_PI_2);
+        check("arccot(1)", 0.0, std::f64::consts::FRAC_PI_4);
+        // Desmos inverse syntax.
+        check("sin^-1(1)", 0.0, std::f64::consts::FRAC_PI_2);
+        check("cos^-1(0)", 0.0, std::f64::consts::FRAC_PI_2);
+        check("tan^-1(1)", 0.0, std::f64::consts::FRAC_PI_4);
+    }
+
+    #[test]
+    fn sign_and_cbrt() {
+        check("sign(-20)", 0.0, -1.0);
+        check("sign(0)", 0.0, 0.0);
+        check("sign(3)", 0.0, 1.0);
+        check("cbrt(27)", 0.0, 3.0);
+        check("cbrt(-8)", 0.0, -2.0);
+    }
+
+    #[test]
+    fn factorial_and_percent() {
+        check("5!", 0.0, 120.0);
+        check("0!", 0.0, 1.0);
+        check("x!+1", 5.0, 121.0);
+        check("2^3!", 0.0, 64.0); // 2^(3!)
+        check("3!^2", 0.0, 36.0);
+        check("50%", 0.0, 0.5);
+        check("20%*50", 0.0, 10.0);
+        // Non-integer factorial is NaN; `-1!` is -(1!) Desmos-style.
+        assert!(eval_at("2.5!", 0.0).is_nan());
+        check("-1!", 0.0, -1.0);
+    }
+
+    #[test]
+    fn absolute_value_bars() {
+        check("|-5|", 0.0, 5.0);
+        check("|x+1|", 2.0, 3.0);
+        check("|-x|", -3.0, 3.0);
+        check("|-2|*|-3|", 0.0, 6.0);
+    }
+
+    #[test]
+    fn unicode_operators() {
+        check("3·4", 0.0, 12.0);
+        check("2×3", 0.0, 6.0);
+        check("−5", 0.0, -5.0);
+        check("3−1", 0.0, 2.0);
+        assert!(matches!(
+            parse_curve("x≤3").unwrap(),
+            Parsed::Inequality(_, CmpOp::Le, _)
+        ));
+        assert!(matches!(
+            parse_curve("x≥2").unwrap(),
+            Parsed::Inequality(_, CmpOp::Ge, _)
+        ));
+    }
+
+    #[test]
+    fn greek_letters_and_tau() {
+        // tau is the full-turn constant.
+        check("tau", 0.0, 2.0 * std::f64::consts::PI);
+        check("tau/2", 0.0, std::f64::consts::PI);
+        // Greek words parse as variables and become sliders.
+        let parsed = parse_curve("alpha*x^2").unwrap();
+        assert!(param_names(&parsed).contains(&"alpha".to_string()));
+        let e = parse_ok("alpha*x^2");
+        // Unicode Greek letters map to the same variables.
+        let e2 = parse_ok("α*x^2"); // alpha
+        assert_eq!(e, e2);
+        // phi is an alias for theta (polar).
+        let polar = parse_curve("r = 2*phi").unwrap();
+        assert!(matches!(polar, Parsed::Polar(_)));
+        let polar2 = parse_curve("r = 2*φ").unwrap(); // phi
+        assert_eq!(polar, polar2);
+    }
+
+    #[test]
+    fn list_literals_and_stats() {
+        check("mean([2, 4, 6])", 0.0, 4.0);
+        check("median([1, 3, 100])", 0.0, 3.0);
+        check("total([1, 2, 3])", 0.0, 6.0);
+        check("count([4, 5, 6])", 0.0, 3.0);
+        check("stdev([2, 4, 4, 4, 5, 5, 7, 9])", 0.0, (32.0f64 / 7.0).sqrt());
+        check("stdevp([2, 4, 4, 4, 5, 5, 7, 9])", 0.0, 2.0);
+        check("var([2, 4, 4, 4, 5, 5, 7, 9])", 0.0, 32.0 / 7.0);
+        check("mad([1, 2, 3])", 0.0, 2.0 / 3.0);
+        check("quantile([1, 2, 3, 4], 0.5)", 0.0, 2.5);
+        check("quartile([1, 2, 3, 4], 2)", 0.0, 2.5);
+        check("min([5, 2, 8])", 0.0, 2.0);
+        check("max([5, 2, 8])", 0.0, 8.0);
+        check("max(3, 7, 2)", 0.0, 7.0);
+        check("min(3, 7, 2)", 0.0, 2.0);
+        check("cov([1, 2, 3], [2, 4, 6])", 0.0, 2.0);
+        check("covp([1, 2, 3], [2, 4, 6])", 0.0, 4.0 / 3.0);
+        check("corr([1, 2, 3], [2, 4, 6])", 0.0, 1.0);
+        check("spearman([1, 2, 3], [2, 4, 6])", 0.0, 1.0);
+        // Lists may contain expressions.
+        check("mean([1+1, 3*2])", 0.0, 4.0); // [2, 6]
+    }
+
+    #[test]
+    fn list_validation() {
+        // Strict list functions reject non-list arguments.
+        check_err("mean(5)");
+        check_err("median(5)");
+        check_err("corr([1, 2], 3)");
+        // Lists are rejected outside list functions.
+        check_err("sin([1, 2])");
+        check_err("1 + [1, 2]");
+        // Arity.
+        check_err("mean([1, 2], 3)");
+        check_err("mod(5)");
+    }
+
+    #[test]
+    fn number_theory_and_mod() {
+        check("mod(17, 5)", 0.0, 2.0);
+        check("mod(-17, 5)", 0.0, 3.0); // floored remainder
+        assert!(eval_at("mod(10, 0)", 0.0).is_nan());
+        check("gcd(12, 18)", 0.0, 6.0);
+        check("gcd(12, 18, 24)", 0.0, 6.0);
+        check("lcm(4, 6)", 0.0, 12.0);
+        check("lcm(2, 3, 4)", 0.0, 12.0);
+        assert!(eval_at("gcd(2.5, 4)", 0.0).is_nan());
+        check("nCr(6, 2)", 0.0, 15.0);
+        check("nPr(6, 2)", 0.0, 30.0);
+        check("nCr(6, 4)", 0.0, 15.0);
+        assert!(eval_at("nCr(2, 5)", 0.0).is_nan());
+    }
+
+    #[test]
+    fn roots_and_logs() {
+        check("nthroot(4, 16)", 0.0, 2.0);
+        check("nthroot(3, 27)", 0.0, 3.0);
+        check("nthroot(3, -27)", 0.0, -3.0); // real odd root
+        assert!(eval_at("nthroot(2, -4)", 0.0).is_nan());
+        check("log(2, 8)", 0.0, 3.0);
+        check("log(10, 1000)", 0.0, 3.0);
+        check("round(1.3254, 2)", 0.0, 1.33);
+        check("round(2.5)", 0.0, 3.0);
+        check("round(2.4, 0)", 0.0, 2.0);
+    }
+
+    #[test]
+    fn product_operator() {
+        check("prod(k=1..4, k)", 0.0, 24.0);
+        check("prod(k=1..0, k)", 0.0, 1.0); // empty product
+        check("prod(k=2..4, k^2)", 0.0, 576.0); // 4*9*16
+        // Index variable is local.
+        let e = parse_ok("prod(k=1..3, k*x)");
+        let _ = e;
+    }
+
+    #[test]
+    fn unknown_calls_pass_through() {
+        // Unknown names parse (user-function resolution happens in the
+        // editor); they evaluate to NaN until defined.
+        let e = parse_ok("foo(x)");
+        assert!(eval(&e, 1.0).is_nan());
+        // Single-letter calls parse too; the editor rewrites slider-name
+        // calls to multiplication.
+        let e2 = parse_ok("a(x+1)");
+        assert!(eval(&e2, 1.0).is_nan());
+        // Curve variables and constants still multiply.
+        check("x(x+1)", 3.0, 12.0);
+        check("pi(x)", 2.0, 2.0 * std::f64::consts::PI);
+        check("2(x+1)", 1.0, 4.0);
+        check("(x+1)(x-1)", 3.0, 8.0);
     }
 }

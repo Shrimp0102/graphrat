@@ -1924,7 +1924,9 @@ fn model_degree(model: &parser::Expr) -> usize {
         // M6: a derivative keeps its body's degree; sums/integrals evaluate
         // to curve values, not polynomial models.
         Expr::Deriv { body, .. } => model_degree(body),
-        Expr::Sum { .. } | Expr::Integral { .. } => 0,
+        Expr::Sum { .. } | Expr::Integral { .. } | Expr::Prod { .. } => 0,
+        Expr::Fact(a) | Expr::Percent(a) => model_degree(a),
+        Expr::ListLit(elems) => elems.iter().map(model_degree).max().unwrap_or(0),
     }
 }
 
