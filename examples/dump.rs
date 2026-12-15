@@ -277,8 +277,25 @@ fn scenario_m3() -> (String, String) {
     )
 }
 
+fn scenario_m4() -> (String, String) {
+    let mut app = App::default();
+    app.delete_last(); // drop the seeded sin(x)
+    app.add_expression("[1, 2, 7, 10]").expect("data list");
+    app.add_expression("y~mx+b").expect("linear fit");
+    app.add_expression("a*x^2-2").expect("slider parabola");
+    // Move the slider a to 0.5 and select the parabola so the status bar
+    // shows the active parameter chip.
+    app.set_param("a", 0.5);
+    app.selected = 2;
+    (
+        "m4 — data list ●, least-squares fit y~mx+b, slider parabola 0.5x²-2 with root markers ◇"
+            .to_string(),
+        render_ascii(&mut app),
+    )
+}
+
 fn main() {
-    let scenarios: [Scenario; 10] = [
+    let scenarios: [Scenario; 11] = [
         ("default", scenario_default),
         ("zoom", scenario_zoom),
         ("trace", scenario_trace),
@@ -289,6 +306,7 @@ fn main() {
         ("wide", scenario_wide),
         ("m2", scenario_m2),
         ("m3", scenario_m3),
+        ("m4", scenario_m4),
     ];
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -305,7 +323,7 @@ fn main() {
         Some("readme") => {
             // Markdown section for README.md: the showcase scenarios.
             for (name, f) in scenarios {
-                if matches!(name, "default" | "trace" | "wide" | "help" | "m2" | "m3") {
+                if matches!(name, "default" | "trace" | "wide" | "help" | "m2" | "m3" | "m4") {
                     let (title, art) = f();
                     println!("### {title}\n\n```text\n{art}```");
                 }

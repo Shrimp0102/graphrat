@@ -1,6 +1,6 @@
 [package]
 name = "graphrat"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "An extremely lightweight Desmos-style graphing calculator for the terminal"
 license = "MIT"

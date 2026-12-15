@@ -7,7 +7,7 @@
 
 pub mod parser;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ratatui::{
     buffer::{Buffer, Cell},
@@ -56,6 +56,11 @@ impl Viewport {
 
     pub fn y_span(&self) -> f64 {
         self.y_max - self.y_min
+    }
+
+    /// Whether a world point lies inside the viewport rectangle.
+    pub fn on_screen(&self, x: f64, y: f64) -> bool {
+        x >= self.x_min && x <= self.x_max && y >= self.y_min && y <= self.y_max
     }
 
     /// Map world x to a cell column within `area` (left-edge convention:
@@ -119,6 +124,9 @@ pub struct Curve {
     pub kind: parser::Parsed,
     pub color: Color,
     pub visible: bool,
+    /// M4 slider parameters of this curve (names in first-appearance
+    /// order); values live in [`App::params`]. Empty for most curves.
+    pub params: Vec<String>,
 }
 
 impl Curve {
@@ -136,7 +144,10 @@ impl Curve {
                 Some((parser::eval_var(xe, "t", v), parser::eval_var(ye, "t", v)))
             }
             parser::Parsed::Point(..) => None,
-            parser::Parsed::Implicit(_) | parser::Parsed::Inequality(..) => None,
+            parser::Parsed::Implicit(_)
+            | parser::Parsed::Inequality(..)
+            | parser::Parsed::List(_)
+            | parser::Parsed::Regression(_) => None,
             parser::Parsed::Constrained(inner, restriction) => {
                 // Sample the inner form, then drop points the restriction
                 // excludes.
@@ -153,6 +164,8 @@ impl Curve {
                     parser::Parsed::Point(..)
                     | parser::Parsed::Implicit(_)
                     | parser::Parsed::Inequality(..)
+                    | parser::Parsed::List(_)
+                    | parser::Parsed::Regression(_)
                     | parser::Parsed::Constrained(..) => return None,
                 };
                 (point.0.is_finite()
@@ -298,6 +311,12 @@ pub struct App {
     pub trace: Option<(usize, f64, f64)>,
     /// Area of the last rendered frame (for mapping mouse coordinates).
     pub last_area: Rect,
+    /// M4 slider parameters by name (shared across curves: `m` is the same
+    /// `m` everywhere). Missing entries default to 1.0 on first use.
+    pub params: HashMap<String, f64>,
+    /// Index of the active parameter (within the selected curve's
+    /// [`Curve::params`]) for `[`/`]`/`,`/`.` adjustment.
+    pub param_idx: usize,
 }
 
 impl Default for App {
@@ -328,6 +347,8 @@ impl App {
             trace: None,
             last_area: Rect::default(),
             theme: Theme::default(),
+            params: HashMap::new(),
+            param_idx: 0,
         }
     }
 
@@ -535,15 +556,76 @@ impl App {
     /// message on failure (state unchanged).
     pub fn add_expression(&mut self, input: &str) -> Result<(), String> {
         let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
+        let params = parser::param_names(&kind);
+        let kind = self.with_defaults(&kind);
         let color = CURVE_COLORS[self.curves.len() % CURVE_COLORS.len()];
         self.curves.push(Curve {
             input: input.to_string(),
             kind,
             color,
             visible: true,
+            params,
         });
         self.last_error = None;
         Ok(())
+    }
+
+    /// M4: register default values (1.0) for any parameters in `kind` that
+    /// aren't set yet, then substitute the current values into the form.
+    fn with_defaults(&mut self, kind: &parser::Parsed) -> parser::Parsed {
+        for name in parser::param_names(kind) {
+            self.params.entry(name).or_insert(1.0);
+        }
+        parser::subst_params_kind(kind, &self.params)
+    }
+
+    /// M4: set a slider parameter and re-substitute it into every curve
+    /// that uses it.
+    pub fn set_param(&mut self, name: &str, value: f64) {
+        self.params.insert(name.to_string(), value);
+        for curve in &mut self.curves {
+            if curve.params.iter().any(|p| p == name) {
+                if let Ok(kind) = parser::parse_curve(&curve.input) {
+                    curve.kind = parser::subst_params_kind(&kind, &self.params);
+                }
+            }
+        }
+        // A moved curve invalidates any pinned trace point.
+        self.trace = None;
+    }
+
+    /// M4: the active parameter of the selected curve — (name, value) — or
+    /// `None` when the selection has no parameters.
+    pub fn active_param(&self) -> Option<(&str, f64)> {
+        let curve = self.curves.get(self.selected.min(self.curves.len().saturating_sub(1)))?;
+        let name = curve.params.get(self.param_idx.min(curve.params.len().saturating_sub(1)))?;
+        Some((name.as_str(), *self.params.get(name.as_str()).unwrap_or(&1.0)))
+    }
+
+    /// M4: adjust the active parameter of the selected curve by `delta`
+    /// (kept to one decimal place so repeated presses stay clean).
+    pub fn nudge_param(&mut self, delta: f64) {
+        if let Some((name, value)) = self.active_param().map(|(n, v)| (n.to_string(), v)) {
+            let value = ((value + delta) * 10.0).round() / 10.0;
+            self.set_param(&name, value);
+        }
+    }
+
+    /// M4: cycle the active parameter index (wraps; no-op without params).
+    pub fn cycle_param(&mut self, forward: bool) {
+        let Some(count) = self
+            .curves
+            .get(self.selected.min(self.curves.len().saturating_sub(1)))
+            .map(|c| c.params.len())
+            .filter(|n| *n > 0)
+        else {
+            return;
+        };
+        self.param_idx = if forward {
+            (self.param_idx + 1) % count
+        } else {
+            (self.param_idx + count - 1) % count
+        };
     }
 
     /// Remove the most recently added curve.
@@ -563,10 +645,13 @@ impl App {
     /// Replace the expression of the curve at `idx` (keeps color and slot).
     pub fn replace_expression(&mut self, idx: usize, input: &str) -> Result<(), String> {
         let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
+        let params = parser::param_names(&kind);
+        let kind = self.with_defaults(&kind);
         match self.curves.get_mut(idx) {
             Some(c) => {
                 c.input = input.to_string();
                 c.kind = kind;
+                c.params = params;
                 self.last_error = None;
                 Ok(())
             }
@@ -648,6 +733,24 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('g')) => {
                 self.viewport.reset();
+                Action::Continue
+            }
+            // M4 slider parameters: [ / ] nudge the active parameter of the
+            // selected curve, , / . switch to the previous/next one.
+            (KeyModifiers::NONE, KeyCode::Char('[')) => {
+                self.nudge_param(-0.1);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char(']')) => {
+                self.nudge_param(0.1);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char(',')) => {
+                self.cycle_param(false);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('.')) => {
+                self.cycle_param(true);
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Up) => {
@@ -894,7 +997,10 @@ impl App {
                     }
                 }
                 parser::Parsed::Polar(..) | parser::Parsed::Parametric(..) => {}
-                parser::Parsed::Implicit(..) | parser::Parsed::Inequality(..) => {}
+                parser::Parsed::Implicit(..)
+                | parser::Parsed::Inequality(..)
+                | parser::Parsed::List(..)
+                | parser::Parsed::Regression(..) => {}
                 parser::Parsed::Constrained(inner_kind, restriction) => {
                     // Trace the inner explicit part, skipping points the
                     // restriction excludes.
@@ -1200,6 +1306,265 @@ fn paint_cell(cell: &mut Cell, patch: Style) {
     cell.modifier |= patch.add_modifier;
 }
 
+// ---------------------------------------------------------------------------
+// M4 analysis: roots, intersections, least-squares regression
+// ---------------------------------------------------------------------------
+
+/// Sample intervals used when scanning for sign changes.
+const ANALYSIS_SAMPLES: usize = 512;
+
+/// Roots of `f` in `[x_min, x_max]`: sign changes refined by bisection.
+/// Tangential roots (no sign change) are not detected. Results are
+/// deduplicated and capped at `max`.
+pub fn find_roots(f: impl Fn(f64) -> f64, x_min: f64, x_max: f64, max: usize) -> Vec<f64> {
+    bisect_sign_changes(f, x_min, x_max, max)
+}
+
+/// x coordinates where `fa` and `fb` cross in `[x_min, x_max]` (sign
+/// changes of `fa - fb`, refined by bisection), capped at `max`.
+pub fn find_intersections(
+    fa: impl Fn(f64) -> f64,
+    fb: impl Fn(f64) -> f64,
+    x_min: f64,
+    x_max: f64,
+    max: usize,
+) -> Vec<f64> {
+    bisect_sign_changes(move |x| fa(x) - fb(x), x_min, x_max, max)
+}
+
+fn bisect_sign_changes(
+    g: impl Fn(f64) -> f64,
+    x_min: f64,
+    x_max: f64,
+    max: usize,
+) -> Vec<f64> {
+    let mut roots = Vec::new();
+    if max == 0 || !x_min.is_finite() || !x_max.is_finite() || x_max <= x_min {
+        return roots;
+    }
+    let step = (x_max - x_min) / ANALYSIS_SAMPLES as f64;
+    let dedupe = step / 100.0;
+    let mut prev_x = x_min;
+    let mut prev_y = g(prev_x);
+    for i in 1..=ANALYSIS_SAMPLES {
+        let x = x_min + step * i as f64;
+        let y = g(x);
+        if y == 0.0 && y.is_finite() {
+            // Exact zero at a sample.
+            if roots.last().map_or(true, |r| (r - x).abs() > dedupe) {
+                roots.push(x);
+            }
+        } else if prev_y.is_finite() && y.is_finite() && (prev_y > 0.0) != (y > 0.0) {
+            // Sign change: refine by bisection.
+            let (mut lo, mut hi) = (prev_x, x);
+            let mut glo = prev_y;
+            for _ in 0..60 {
+                let mid = (lo + hi) / 2.0;
+                let gm = g(mid);
+                if !gm.is_finite() {
+                    break;
+                }
+                if (glo > 0.0) != (gm > 0.0) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    glo = gm;
+                }
+            }
+            let root = (lo + hi) / 2.0;
+            if roots.last().map_or(true, |r| (r - root).abs() > dedupe) {
+                roots.push(root);
+            }
+        }
+        prev_x = x;
+        prev_y = y;
+        if roots.len() >= max {
+            break;
+        }
+    }
+    roots
+}
+
+/// Highest power of `x` in a regression model (0 = constant, 1 = linear,
+/// 2 = quadratic, ...). Only literal `x^k` powers count — write `x^2`,
+/// not `x*x`.
+fn model_degree(model: &parser::Expr) -> usize {
+    use parser::Expr;
+    match model {
+        Expr::Num(_) => 0,
+        Expr::Var(v) => usize::from(v == "x"),
+        Expr::Neg(a) => model_degree(a),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            model_degree(a).max(model_degree(b))
+        }
+        Expr::Pow(base, exp) => {
+            let mut d = model_degree(base);
+            if let (Expr::Var(v), Expr::Num(n)) = (&**base, &**exp) {
+                if v == "x" && n.is_finite() && *n >= 0.0 && *n < 64.0 {
+                    d = d.max(*n as usize);
+                }
+            }
+            d
+        }
+        Expr::Call(_, args) => args.iter().map(model_degree).max().unwrap_or(0),
+    }
+}
+
+/// M4: least-squares fit of a model shape to `(x, y)` data.
+///
+/// The model's role is its *shape*: the highest power of `x` in it sets the
+/// polynomial degree (`y~mx+b` -> linear, `y~ax^2+bx+c` -> quadratic); the
+/// coefficient letters are irrelevant and replaced by the fitted values.
+/// Returns the fitted polynomial as an [`Expr`] (`c_deg*x^deg + ... + c_0`),
+/// or `None` when the data can't determine a fit (too few points, all at
+/// the same x, or a singular system).
+pub fn fit_regression(model: &parser::Expr, data: &[(f64, f64)]) -> Option<parser::Expr> {
+    use parser::Expr;
+    if data.len() < 2 {
+        return None;
+    }
+    let degree = model_degree(model);
+    let n = degree + 1; // number of coefficients
+    if data.len() < n {
+        return None;
+    }
+    // Normal equations: (M^T M) c = M^T y with M[i][k] = x_i^k.
+    let mut ata = vec![vec![0.0; n]; n];
+    let mut aty = vec![0.0; n];
+    for &(x, y) in data {
+        let mut powers = Vec::with_capacity(n);
+        let mut p = 1.0;
+        for _ in 0..n {
+            powers.push(p);
+            p *= x;
+        }
+        for (j, wj) in powers.iter().enumerate() {
+            aty[j] += wj * y;
+            for (k, wk) in powers.iter().enumerate() {
+                ata[j][k] += wj * wk;
+            }
+        }
+    }
+    let coeffs = solve_linear(ata, aty)?;
+    // Build the fitted polynomial expression.
+    let mut fitted = Expr::Num(coeffs[0]);
+    for k in 1..n {
+        let basis = if k == 1 {
+            Expr::Var("x".into())
+        } else {
+            Expr::Pow(
+                Box::new(Expr::Var("x".into())),
+                Box::new(Expr::Num(k as f64)),
+            )
+        };
+        fitted = Expr::Add(
+            Box::new(fitted),
+            Box::new(Expr::Mul(Box::new(Expr::Num(coeffs[k])), Box::new(basis))),
+        );
+    }
+    Some(fitted)
+}
+
+/// Solve `a x = b` by Gaussian elimination with partial pivoting.
+/// `None` when the system is (near-)singular.
+fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = a.len();
+    for col in 0..n {
+        // Partial pivot: largest magnitude in this column.
+        let pivot = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        if a[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        for row in col + 1..n {
+            let factor = a[row][col] / a[col][col];
+            for k in col..n {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    // Back substitution.
+    let mut x = vec![0.0; n];
+    for row in (0..n).rev() {
+        let mut sum = b[row];
+        for k in row + 1..n {
+            sum -= a[row][k] * x[k];
+        }
+        x[row] = sum / a[row][row];
+    }
+    Some(x)
+}
+
+/// M4: draw root (◇) and intersection (◆) markers for the visible explicit
+/// curves. Skipped when there are more than eight explicit curves (the
+/// pairwise scan is quadratic); roots are capped per curve, intersections
+/// per pair.
+fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App) {
+    const MAX_CURVES: usize = 8;
+    const MAX_MARKS: usize = 8;
+    let explicit: Vec<(&Curve, &parser::Expr)> = app
+        .curves
+        .iter()
+        .filter(|c| c.visible)
+        .filter_map(|c| match &c.kind {
+            parser::Parsed::Explicit(e) => Some((c, e)),
+            _ => None,
+        })
+        .collect();
+    if explicit.is_empty() || explicit.len() > MAX_CURVES {
+        return;
+    }
+    // Roots: sign changes of each curve against y = 0.
+    for (curve, expr) in &explicit {
+        let expr = *expr;
+        let roots = find_roots(|x| parser::eval(expr, x), vp.x_min, vp.x_max, MAX_MARKS);
+        for x in roots {
+            if vp.on_screen(x, 0.0) {
+                draw_marker(
+                    buf,
+                    inner,
+                    vp,
+                    x,
+                    0.0,
+                    '◇',
+                    Style::default().fg(curve.color),
+                );
+            }
+        }
+    }
+    // Intersections: pairwise sign changes of f - g.
+    for (i, (ca, ea)) in explicit.iter().enumerate() {
+        for (cb, eb) in &explicit[i + 1..] {
+            let ea = *ea;
+            let eb = *eb;
+            let xs = find_intersections(
+                |x| parser::eval(ea, x),
+                |x| parser::eval(eb, x),
+                vp.x_min,
+                vp.x_max,
+                MAX_MARKS,
+            );
+            for x in xs {
+                let y = parser::eval(ea, x);
+                if vp.on_screen(x, y) {
+                    draw_marker(
+                        buf,
+                        inner,
+                        vp,
+                        x,
+                        y,
+                        '◆',
+                        Style::default().fg(ca.color),
+                    );
+                }
+            }
+            let _ = cb;
+        }
+    }
+}
+
 /// Faint graph-paper grid with brighter axes (Desmos-like).
 fn draw_grid(buf: &mut Buffer, inner: Rect, vp: &Viewport) {
     let grid = Style::default().fg(GRID_COLOR);
@@ -1356,6 +1721,66 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                 };
                 rasterize_series(buf, inner, vp, curve.color, points.into_iter());
             }
+            parser::Parsed::List(values) => {
+                // M4 data list: dots at x = 1..n (unlabeled — the cloud is
+                // regression fodder, not annotated coordinates).
+                for (i, v) in values.iter().take(10_000).enumerate() {
+                    let (x, y) = (i as f64 + 1.0, *v);
+                    if vp.on_screen(x, y) {
+                        draw_marker(
+                            buf,
+                            inner,
+                            vp,
+                            x,
+                            y,
+                            '●',
+                            Style::default().fg(curve.color).bg(app.theme.canvas()),
+                        );
+                    }
+                }
+            }
+            parser::Parsed::Regression(model) => {
+                // M4: fit the most recent visible data list and draw the
+                // fitted curve over the data's x range.
+                let Some(data) = app.curves.iter().rev().find_map(|c| {
+                    if !c.visible {
+                        return None;
+                    }
+                    match &c.kind {
+                        parser::Parsed::List(values) => Some(
+                            values
+                                .iter()
+                                .enumerate()
+                                .map(|(i, v)| (i as f64 + 1.0, *v))
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    }
+                }) else {
+                    continue;
+                };
+                let Some(fitted) = fit_regression(model, &data) else {
+                    continue;
+                };
+                let x_min = data.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let x_max = data.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                if !(x_min.is_finite() && x_max.is_finite()) || x_max <= x_min {
+                    continue;
+                }
+                let samples = (usize::from(inner.width) * 2).clamp(64, 512);
+                let step = (x_max - x_min) / samples as f64;
+                let points: Vec<(f64, f64)> = (0..=samples)
+                    .map(|i| {
+                        let x = x_min + step * i as f64;
+                        let y = parser::eval(&fitted, x);
+                        match restriction {
+                            Some(c) if !c.holds(x, y) || !y.is_finite() => (f64::NAN, f64::NAN),
+                            _ => (x, y),
+                        }
+                    })
+                    .collect();
+                rasterize_series(buf, inner, vp, curve.color, points.into_iter());
+            }
             kind => {
                 let points: Box<dyn Iterator<Item = (f64, f64)>> = match kind {
                     parser::Parsed::Explicit(expr) => Box::new((0..=x_samples).map(|i| {
@@ -1387,7 +1812,9 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                     })),
                     parser::Parsed::Point(..)
                     | parser::Parsed::Implicit(..)
-                    | parser::Parsed::Inequality(..) => unreachable!("handled above"),
+                    | parser::Parsed::Inequality(..)
+                    | parser::Parsed::List(..)
+                    | parser::Parsed::Regression(..) => unreachable!("handled above"),
                     parser::Parsed::Constrained(..) => unreachable!("unwrapped by curve_parts"),
                 };
                 rasterize_series(buf, inner, vp, curve.color, points);
@@ -1428,6 +1855,8 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
             }
         }
     }
+    // M4 analysis markers on top of the curves.
+    draw_analysis_markers(buf, inner, vp, app);
 }
 
 /// Split a [`parser::Parsed`] into its inner form and trailing restriction.
@@ -2020,13 +2449,21 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
             ));
             hint_len += key.chars().count() + 1 + action.chars().count();
         }
-        // Mouse hints only when there is room (never wrap the bar).
-        let mouse = " hover trace · wheel zoom ";
-        let mouse_len = mouse.chars().count();
-        if area.width as usize >= hint_len + mouse_len + 4 {
-            let pad = area.width as usize - hint_len - mouse_len;
+        // Right chip: the active slider parameter when the selection has
+        // one (M4 — the actionable info wins over the mouse hint), else the
+        // mouse hint. Only when there is room (never wrap the bar).
+        let (right, right_style) = match app.active_param() {
+            Some((name, value)) => (
+                format!(" {name} = {} ", fmt_num(value)),
+                ACCENT_COLOR,
+            ),
+            None => (" hover trace · wheel zoom ".to_string(), DIM_TEXT),
+        };
+        let right_len = right.chars().count();
+        if area.width as usize >= hint_len + right_len + 4 {
+            let pad = area.width as usize - hint_len - right_len;
             spans.push(Span::raw(" ".repeat(pad)));
-            spans.push(Span::styled(mouse, Style::default().fg(DIM_TEXT)));
+            spans.push(Span::styled(right, Style::default().fg(right_style)));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
     }
@@ -2044,7 +2481,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    let height = area.height.min(23);
+    let height = area.height.min(32);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -2097,6 +2534,12 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  consts pi e · implicit mul: 2x, 3(x+1)"),
         item("  pi/theta display as π/θ · paste π θ works"),
         item("  2^3^2 = 2^(3^2)  (^ right-assoc)"),
+        Line::from(""),
+        section(" Analysis"),
+        item("  [1, 2, 7]   data list · y~mx+b fits the last list"),
+        item("  y=ax^2      single letters are sliders"),
+        item("  [ ] adjust ±0.1 · , . switch parameter"),
+        item("  ◇ root · ◆ intersection (marked automatically)"),
         Line::from(""),
         Line::from(Span::styled(
             " Press h or Esc to close",
@@ -3103,4 +3546,263 @@ unknown = 42
         assert!(segments.iter().all(|s| s[0].0 >= 0.0 && s[1].0 >= 0.0));
     }
 
+    // ---- M4: analysis, regression, slider parameters --------------------
+
+    #[test]
+    fn m4_find_roots_quadratic() {
+        // x^2 - 1 crosses zero at ±1.
+        let roots = find_roots(|x| x * x - 1.0, -5.0, 5.0, 8);
+        assert_eq!(roots.len(), 2);
+        assert!((roots[0] + 1.0).abs() < 1e-6);
+        assert!((roots[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn m4_find_roots_tangential_not_detected() {
+        // A tangency off the sample grid: no sign change, no exact sample.
+        // (A tangency that lands exactly on a sample IS caught — that is
+        // the documented lucky exception.)
+        let roots = find_roots(|x| (x - 0.01) * (x - 0.01), -5.0, 5.0, 8);
+        assert!(roots.is_empty());
+    }
+
+    #[test]
+    fn m4_find_roots_sine_and_cap() {
+        // sin crosses at 0 (exact sample), pi, and 2pi in [0, 2.5pi].
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let roots = find_roots(|x| x.sin(), 0.0, 2.5 * std::f64::consts::PI, 8);
+        assert_eq!(roots.len(), 3);
+        assert!(roots[0].abs() < 1e-6);
+        assert!((roots[1] - std::f64::consts::PI).abs() < 1e-6);
+        assert!((roots[2] - two_pi).abs() < 1e-6);
+        // The cap is respected even with many crossings.
+        let roots = find_roots(|x| x.sin(), 0.0, 100.0 * std::f64::consts::PI, 3);
+        assert_eq!(roots.len(), 3);
+    }
+
+    #[test]
+    fn m4_find_intersections() {
+        // y = x and y = 2 - x meet at x = 1.
+        let xs = find_intersections(|x| x, |x| 2.0 - x, -5.0, 5.0, 8);
+        assert_eq!(xs.len(), 1);
+        assert!((xs[0] - 1.0).abs() < 1e-6);
+        // y = x^2 and y = 4 meet at ±2.
+        let xs = find_intersections(|x| x * x, |_| 4.0, -5.0, 5.0, 8);
+        assert_eq!(xs.len(), 2);
+        assert!((xs[0] + 2.0).abs() < 1e-6);
+        assert!((xs[1] - 2.0).abs() < 1e-6);
+        // Parallel lines never meet.
+        assert!(find_intersections(|x| x, |x| x + 1.0, -5.0, 5.0, 8).is_empty());
+    }
+
+    /// Parse a regression model out of `y~<model>` for fitting tests.
+    fn regression_model(input: &str) -> parser::Expr {
+        match parser::parse_curve(input).expect(input) {
+            parser::Parsed::Regression(model) => model,
+            other => panic!("expected regression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn m4_fit_linear_exact() {
+        // Data on y = 2x + 1 fits exactly.
+        let data: Vec<(f64, f64)> = (1..=5).map(|i| (i as f64, 2.0 * i as f64 + 1.0)).collect();
+        let model = regression_model("y~mx+b");
+        let fitted = fit_regression(&model, &data).expect("fit");
+        assert!((parser::eval(&fitted, 0.0) - 1.0).abs() < 1e-9);
+        assert!((parser::eval(&fitted, 3.0) - 7.0).abs() < 1e-9);
+        assert!((parser::eval(&fitted, 10.0) - 21.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn m4_fit_quadratic_exact() {
+        // Data on y = x^2 - 2x + 3.
+        let data: Vec<(f64, f64)> = (1..=6)
+            .map(|i| (i as f64, i as f64 * i as f64 - 2.0 * i as f64 + 3.0))
+            .collect();
+        let model = regression_model("y~ax^2+bx+c");
+        let fitted = fit_regression(&model, &data).expect("fit");
+        for x in [-1.0, 0.5, 2.0, 7.0] {
+            let expected = x * x - 2.0 * x + 3.0;
+            assert!(
+                (parser::eval(&fitted, x) - expected).abs() < 1e-8,
+                "x={x}: got {}",
+                parser::eval(&fitted, x)
+            );
+        }
+    }
+
+    #[test]
+    fn m4_fit_noisy_linear() {
+        // Near-miss data around y = 2x: the fit recovers slope ≈ 2.
+        let data = [(1.0, 2.1), (2.0, 3.9), (3.0, 6.2), (4.0, 7.9)];
+        let model = regression_model("y~mx+b");
+        let fitted = fit_regression(&model, &data).expect("fit");
+        let slope = parser::eval(&fitted, 1.0) - parser::eval(&fitted, 0.0);
+        assert!((slope - 2.0).abs() < 0.2, "slope={slope}");
+    }
+
+    #[test]
+    fn m4_fit_degenerate() {
+        let model = regression_model("y~ax^2+bx+c");
+        // Too few points for the model degree.
+        assert!(fit_regression(&model, &[(1.0, 1.0), (2.0, 4.0)]).is_none());
+        assert!(fit_regression(&model, &[(1.0, 1.0)]).is_none());
+        // All data at the same x: singular system.
+        assert!(fit_regression(&model, &[(1.0, 1.0), (1.0, 2.0), (1.0, 3.0)]).is_none());
+    }
+
+    #[test]
+    fn m4_slider_params_shared_across_curves() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("a*x+b").expect("add");
+        app.add_expression("a*x^2").expect("add");
+        // Both curves share parameter a; defaults are 1.0.
+        assert_eq!(app.curves[0].params, vec!["a", "b"]);
+        assert_eq!(app.curves[1].params, vec!["a"]);
+        assert_eq!(app.params.get("a"), Some(&1.0));
+        assert_eq!(app.params.get("b"), Some(&1.0));
+        // set_param re-substitutes every curve that uses it.
+        app.set_param("a", 3.0);
+        match &app.curves[0].kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 1.0) - 4.0).abs() < 1e-12); // 3*1 + 1
+            }
+            _ => panic!("expected explicit"),
+        }
+        match &app.curves[1].kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 2.0) - 12.0).abs() < 1e-12); // 3*4
+            }
+            _ => panic!("expected explicit"),
+        }
+    }
+
+    #[test]
+    fn m4_param_nudge_and_cycle() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("a*x+b").expect("add");
+        app.selected = 0;
+        // The active parameter starts at the first one ("a").
+        assert_eq!(app.active_param(), Some(("a", 1.0)));
+        // ] nudges +0.1, [ nudges -0.1 (rounded to one decimal).
+        app.handle_key(key(KeyCode::Char(']')));
+        assert!((app.params["a"] - 1.1).abs() < 1e-9);
+        app.handle_key(key(KeyCode::Char(']')));
+        app.handle_key(key(KeyCode::Char('[')));
+        assert!((app.params["a"] - 1.1).abs() < 1e-9);
+        // . cycles to the next parameter, , back.
+        app.handle_key(key(KeyCode::Char('.')));
+        assert_eq!(app.active_param(), Some(("b", 1.0)));
+        app.handle_key(key(KeyCode::Char(']')));
+        assert!((app.params["b"] - 1.1).abs() < 1e-9);
+        app.handle_key(key(KeyCode::Char(',')));
+        assert_eq!(app.active_param(), Some(("a", 1.1)));
+        // Cycling wraps around.
+        app.handle_key(key(KeyCode::Char(',')));
+        assert_eq!(app.active_param().unwrap().0, "b");
+    }
+
+    #[test]
+    fn m4_set_param_clears_trace() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("a*x").expect("add");
+        app.trace = Some((0, 1.0, 1.0));
+        app.set_param("a", 2.0);
+        assert!(app.trace.is_none(), "moved curve invalidates the trace");
+    }
+
+    /// Count cells matching `pred` inside the plot area only (the
+    /// expression panel also uses curve-colored glyphs).
+    fn count_in_plot(buf: &Buffer, width: u16, height: u16, pred: impl Fn(&ratatui::buffer::Cell) -> bool) -> usize {
+        let l = compute_layout(Rect::new(0, 0, width, height));
+        (l.plot_inner.y..l.plot_inner.y + l.plot_inner.height)
+            .flat_map(|y| {
+                (l.plot_inner.x..l.plot_inner.x + l.plot_inner.width)
+                    .map(move |x| &buf[(x, y)])
+            })
+            .filter(|c| pred(*c))
+            .count()
+    }
+
+    #[test]
+    fn m4_list_renders_points() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[1, 2, 3]").expect("add");
+        let buf = render_to_buffer(&mut app, 80, 24);
+        // One ● marker per data point, in the curve's color.
+        let dots = count_in_plot(&buf, 80, 24, |c| {
+            c.symbol() == "●" && c.fg == CURVE_COLORS[0]
+        });
+        assert_eq!(dots, 3, "three data points drawn");
+    }
+
+    #[test]
+    fn m4_regression_renders_fit_and_points() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[1, 2, 3, 4, 5, 6, 7, 8]").expect("add");
+        app.add_expression("y~mx+b").expect("add");
+        let buf = render_to_buffer(&mut app, 80, 24);
+        // The fitted line (y = x here) draws in the regression's own curve
+        // color. The exact dot count is covered by m4_list_renders_points —
+        // here the fit passes through the points and overwrites some cells.
+        let color = app.curves[1].color;
+        let line_cells = count_in_plot(&buf, 80, 24, |c| {
+            c.fg == color && c.symbol() != "●"
+        });
+        assert!(line_cells > 5, "fit line drew {line_cells} cells");
+    }
+
+    #[test]
+    fn m4_regression_without_data_is_skipped() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("y~mx+b").expect("add");
+        // No list to fit: renders nothing, no panic.
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let color = app.curves[0].color;
+        let cells = count_in_plot(&buf, 80, 24, |c| c.fg == color);
+        assert_eq!(cells, 0);
+    }
+
+    #[test]
+    fn m4_root_and_intersection_markers() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("x").expect("add"); // root at x = 0
+        app.add_expression("2-x").expect("add"); // root at x = 2, crosses y=x at x=1
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let diamonds = count_in_plot(&buf, 80, 24, |c| c.symbol() == "◇");
+        let crosses = count_in_plot(&buf, 80, 24, |c| c.symbol() == "◆");
+        assert_eq!(diamonds, 2, "roots of both lines marked");
+        assert_eq!(crosses, 1, "the crossing marked");
+    }
+
+    #[test]
+    fn m4_status_bar_shows_active_param() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("a*x+b").expect("add");
+        app.set_param("a", 2.5);
+        app.selected = 0;
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let status_row: String = (0..80).map(|x| buf[(x, 23)].symbol()).collect();
+        assert!(status_row.contains("a = 2.5"), "param chip: {status_row:?}");
+    }
+
+    #[test]
+    fn m4_help_lists_analysis() {
+        let mut app = App::default();
+        app.help_visible = true;
+        let buf = render_to_buffer(&mut app, 80, 40);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Analysis"), "analysis section rendered");
+        assert!(text.contains("data list"), "list syntax documented");
+        assert!(text.contains("sliders"), "slider keys documented");
+    }
 }

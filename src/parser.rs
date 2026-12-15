@@ -58,6 +58,12 @@ pub enum Parsed {
     /// Inequality `lhs <op> rhs`: the region where it holds is shaded and
     /// the boundary `lhs - rhs = 0` is drawn (dashed when `<`/`>`).
     Inequality(Expr, CmpOp, Expr),
+    /// M4 data list `[1, 2, 7, 10]`: y values at x = 1..n, plotted as
+    /// points and used as regression data.
+    List(Vec<f64>),
+    /// M4 regression model `y~mx+b`: least-squares fit of the model shape
+    /// (in x) to the most recent list; drawn as the fitted curve.
+    Regression(Expr),
     /// Any form with a trailing `{...}` restriction, e.g. `x^2 {x >= 0}`
     /// or the piecewise `x^2 {-1 <= x <= 1}`.
     Constrained(Box<Parsed>, Constraint),
@@ -171,6 +177,11 @@ enum TokenKind {
     Le,
     Ge,
     Ne,
+    /// `~` — regression model separator (`y~mx+b`, M4).
+    Tilde,
+    /// `[` / `]` — data-list delimiters (`[1, 2, 7, 10]`, M4).
+    LBracket,
+    RBracket,
     LBrace,
     RBrace,
 }
@@ -303,6 +314,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             ')' => TokenKind::RParen,
             ',' => TokenKind::Comma,
             '=' => TokenKind::Eq,
+            '~' => TokenKind::Tilde,
+            '[' => TokenKind::LBracket,
+            ']' => TokenKind::RBracket,
             '{' => TokenKind::LBrace,
             '}' => TokenKind::RBrace,
             _ => {
@@ -429,6 +443,16 @@ impl Parser {
                     if name == "x" || name == "pi" || name == "e" {
                         return Ok(Expr::Var(name));
                     }
+                    // M4 parameters: any single lowercase letter is a slider
+                    // parameter (Desmos-style), except `y` — that stays
+                    // reserved for equation/implicit forms (bare `y` must
+                    // keep erroring with the y = f(x) hint). Forms that
+                    // don't allow parameters (polar, tuples) reject them in
+                    // their own variable checks; multi-letter unknowns still
+                    // error below.
+                    if name.len() == 1 && name.as_bytes()[0].is_ascii_lowercase() && name != "y" {
+                        return Ok(Expr::Var(name));
+                    }
                     if self.allowed.contains(&name.as_str()) {
                         return Ok(Expr::Var(name));
                     }
@@ -551,6 +575,12 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
         });
     }
     let parsed = parse_form(&expr_tokens, input.len())?;
+    if restriction.is_some() && matches!(parsed, Parsed::List(_)) {
+        return Err(ParseError {
+            message: "lists don't take restrictions".into(),
+            position: 0,
+        });
+    }
     Ok(match restriction {
         Some(c) => Parsed::Constrained(Box::new(parsed), c),
         None => parsed,
@@ -719,6 +749,61 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
         }
     }
 
+    // M4 data list: `[1, 2, 7, 10]` — constants only, plotted at x = 1..n
+    // and used as regression data. Flat lists; nested brackets are errors.
+    if toks[0].kind == TokenKind::LBracket {
+        if !matches!(toks.last().map(|t| &t.kind), Some(TokenKind::RBracket)) {
+            return Err(ParseError {
+                message: "unmatched '[' — lists close with ']'".into(),
+                position: toks[0].pos,
+            });
+        }
+        let inner = &toks[1..toks.len() - 1];
+        if inner.is_empty() {
+            return Err(ParseError {
+                message: "empty list — give it values, e.g. [1, 2, 3]".into(),
+                position: toks[0].pos,
+            });
+        }
+        let mut parts: Vec<Vec<Token>> = Vec::new();
+        let mut depth = 0i32;
+        let mut current: Vec<Token> = Vec::new();
+        for t in inner {
+            match t.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                TokenKind::Comma if depth == 0 => parts.push(std::mem::take(&mut current)),
+                _ => current.push(t.clone()),
+            }
+        }
+        parts.push(current);
+        let mut values = Vec::with_capacity(parts.len());
+        for part in parts {
+            if part.is_empty() {
+                return Err(ParseError {
+                    message: "empty list entry".into(),
+                    position: toks[0].pos,
+                });
+            }
+            let expr = parse_with(part, &[], input_len)?;
+            let mut vars = Vec::new();
+            collect_vars(&expr, &mut vars);
+            let bad: Vec<&str> = vars
+                .iter()
+                .map(String::as_str)
+                .filter(|v| !matches!(*v, "pi" | "e"))
+                .collect();
+            if !bad.is_empty() {
+                return Err(ParseError {
+                    message: format!("list entries must be numbers (found {bad:?})"),
+                    position: toks[0].pos,
+                });
+            }
+            values.push(eval(&expr, 0.0));
+        }
+        return Ok(Parsed::List(values));
+    }
+
     // Parenthesized tuple form: `(a, b)` point or `(x(t), y(t))` parametric.
     if toks[0].kind == TokenKind::LParen {
         // Scan for the first comma at depth 1 and the matching close paren.
@@ -774,6 +859,34 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
                 Parsed::Point(left, right)
             });
         }
+    }
+
+    // M4 regression: `y ~ model(x)` — least-squares fit of the model shape
+    // to the most recent data list. Exactly one top-level '~', lhs must be
+    // `y`; the model's letters (m, b, a, c, ...) are fit coefficients, not
+    // sliders.
+    let is_tilde = |k: &TokenKind| matches!(k, TokenKind::Tilde);
+    if let Some(p) = top_level_pos(toks, is_tilde) {
+        if top_level_pos(&toks[p + 1..], is_tilde).is_some() {
+            return Err(ParseError {
+                message: "regression takes exactly one '~'".into(),
+                position: toks[p].pos,
+            });
+        }
+        if p == 0 || !matches!(&toks[0].kind, TokenKind::Ident(n) if n == "y") {
+            return Err(ParseError {
+                message: "regression takes the form y~mx+b (lhs must be y)".into(),
+                position: toks.first().map_or(0, |t| t.pos),
+            });
+        }
+        if p + 1 == toks.len() {
+            return Err(ParseError {
+                message: "regression needs a model, e.g. y~mx+b".into(),
+                position: toks[p].pos,
+            });
+        }
+        let model = parse_with(split_model_idents(&toks[p + 1..]), &[], input_len)?;
+        return Ok(Parsed::Regression(model));
     }
 
     // Top-level comparison -> inequality (M3): `y > x^2`, `x^2+y^2 < 4`.
@@ -952,6 +1065,112 @@ pub fn eval2(expr: &Expr, x: f64, y: f64) -> f64 {
                 .map(|(_, f)| f(v))
                 .unwrap_or(f64::NAN)
         }
+    }
+}
+
+/// M4: names of the slider parameters in a parsed curve — single lowercase
+/// letters other than x/y, in first-appearance order, deduplicated.
+/// Regression models are excluded (the fit determines their coefficients),
+/// and polar/point/parametric/list forms have no parameters.
+pub fn param_names(kind: &Parsed) -> Vec<String> {
+    let exprs: Vec<&Expr> = match kind {
+        Parsed::Explicit(e) | Parsed::Implicit(e) => vec![e],
+        Parsed::Inequality(a, _, b) => vec![a, b],
+        Parsed::Constrained(inner, _) => return param_names(inner),
+        _ => Vec::new(),
+    };
+    let mut vars = Vec::new();
+    for e in exprs {
+        collect_vars(e, &mut vars);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for v in vars {
+        let is_param =
+            v.len() == 1 && v.as_bytes()[0].is_ascii_lowercase() && v != "x" && v != "y";
+        if is_param && !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// M4 regression models: split runs of unknown lowercase letters into
+/// single-letter identifiers so implicit multiplication applies — `mx`
+/// becomes `m`, `x` (m*x), `ax^2` becomes `a`, `x`, `^`, `2`. Known names
+/// (functions, `pi`, `e`, `theta`) stay intact.
+fn split_model_idents(toks: &[Token]) -> Vec<Token> {
+    let mut out = Vec::with_capacity(toks.len());
+    for tok in toks {
+        if let TokenKind::Ident(name) = &tok.kind {
+            let known = FUNCTIONS.iter().any(|(n, _)| *n == name.as_str())
+                || matches!(name.as_str(), "pi" | "e" | "theta");
+            if !known && name.len() > 1 && name.chars().all(|c| c.is_ascii_lowercase()) {
+                for c in name.chars() {
+                    out.push(Token {
+                        kind: TokenKind::Ident(c.to_string()),
+                        pos: tok.pos,
+                    });
+                }
+                continue;
+            }
+        }
+        out.push(tok.clone());
+    }
+    out
+}
+
+/// M4: replace slider parameters with their current values (`Var` -> `Num`).
+/// Names absent from `params` are left as-is (they evaluate to NaN until
+/// set), so partial substitution is safe.
+pub fn subst_params(expr: &Expr, params: &std::collections::HashMap<String, f64>) -> Expr {
+    match expr {
+        Expr::Num(n) => Expr::Num(*n),
+        Expr::Var(n) => params.get(n).map_or_else(|| Expr::Var(n.clone()), |v| Expr::Num(*v)),
+        Expr::Neg(a) => Expr::Neg(Box::new(subst_params(a, params))),
+        Expr::Add(a, b) => Expr::Add(
+            Box::new(subst_params(a, params)),
+            Box::new(subst_params(b, params)),
+        ),
+        Expr::Sub(a, b) => Expr::Sub(
+            Box::new(subst_params(a, params)),
+            Box::new(subst_params(b, params)),
+        ),
+        Expr::Mul(a, b) => Expr::Mul(
+            Box::new(subst_params(a, params)),
+            Box::new(subst_params(b, params)),
+        ),
+        Expr::Div(a, b) => Expr::Div(
+            Box::new(subst_params(a, params)),
+            Box::new(subst_params(b, params)),
+        ),
+        Expr::Pow(a, b) => Expr::Pow(
+            Box::new(subst_params(a, params)),
+            Box::new(subst_params(b, params)),
+        ),
+        Expr::Call(name, args) => Expr::Call(
+            name.clone(),
+            args.iter()
+                .map(|a| subst_params(a, params))
+                .collect(),
+        ),
+    }
+}
+
+/// M4: substitute slider parameters throughout a parsed curve form.
+pub fn subst_params_kind(kind: &Parsed, params: &std::collections::HashMap<String, f64>) -> Parsed {
+    match kind {
+        Parsed::Explicit(e) => Parsed::Explicit(subst_params(e, params)),
+        Parsed::Implicit(e) => Parsed::Implicit(subst_params(e, params)),
+        Parsed::Inequality(a, op, b) => Parsed::Inequality(
+            subst_params(a, params),
+            *op,
+            subst_params(b, params),
+        ),
+        Parsed::Constrained(inner, c) => Parsed::Constrained(
+            Box::new(subst_params_kind(inner, params)),
+            c.clone(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -1257,8 +1476,6 @@ mod tests {
             "r=x",        // x is not a polar variable
             "r=t",        // t is not a polar variable
             "y=theta",    // theta is not an explicit variable
-            "y=2t",       // t is not an explicit variable
-            "z=1",        // unsupported lhs
             "r =",        // empty rhs
             "(1, 2, 3)",  // three parts
             "(1,2)x",     // trailing input after tuple
@@ -1417,5 +1634,118 @@ mod tests {
         assert!(!CmpOp::Ne.test(f64::NAN, 1.0));
         assert!(CmpOp::Ne.test(2.0, 1.0));
         assert!(!CmpOp::Ne.test(1.0, 1.0 + 1e-15));
+    }
+
+    // ---- M4: data lists, regression, slider parameters -----------------
+
+    #[test]
+    fn m4_data_lists() {
+        let Parsed::List(values) = curve("[1, 2, 7, 10]") else {
+            panic!("expected list")
+        };
+        assert_eq!(values, vec![1.0, 2.0, 7.0, 10.0]);
+        let Parsed::List(values) = curve("[3.5, -2]") else {
+            panic!("expected list")
+        };
+        assert_eq!(values, vec![3.5, -2.0]);
+        // Constants are fine as entries.
+        let Parsed::List(values) = curve("[pi, 2e]") else {
+            panic!("expected list")
+        };
+        assert!((values[0] - std::f64::consts::PI).abs() < 1e-12);
+        assert!((values[1] - 2.0 * std::f64::consts::E).abs() < 1e-12);
+        // Whitespace and explicit signs are fine.
+        let Parsed::List(values) = curve("[ +1 , -2.5]") else {
+            panic!("expected list")
+        };
+        assert_eq!(values, vec![1.0, -2.5]);
+    }
+
+    #[test]
+    fn m4_list_errors() {
+        let err = parse_curve("[ ]").unwrap_err().message;
+        assert!(err.contains("empty"), "{err}");
+        let err = parse_curve("[1, x, 3]").unwrap_err().message;
+        assert!(err.contains("numbers"), "{err}");
+        // Unbalanced bracket.
+        assert!(parse_curve("[1, 2").is_err());
+        // Nested lists are not numbers either.
+        assert!(parse_curve("[[1, 2]]").is_err());
+        // Restrictions don't apply to lists.
+        let err = parse_curve("[1, 2] {x > 0}").unwrap_err().message;
+        assert!(err.contains("restrictions"), "{err}");
+        // Trailing garbage.
+        assert!(parse_curve("[1, 2] x").is_err());
+    }
+
+    #[test]
+    fn m4_regression_forms() {
+        // y~mx+b: the model shape is m*x + b (coefficients are letters).
+        let Parsed::Regression(model) = curve("y~mx+b") else {
+            panic!("expected regression")
+        };
+        let Expr::Add(lhs, rhs) = model else {
+            panic!("expected a sum model")
+        };
+        assert!(matches!(&*lhs, Expr::Mul(_, _)), "m*x term");
+        assert!(matches!(&*rhs, Expr::Var(v) if v == "b"), "b term");
+        // Quadratic and constant models parse.
+        assert!(matches!(curve("y~ax^2+bx+c"), Parsed::Regression(_)));
+        assert!(matches!(curve("y~5"), Parsed::Regression(_)));
+        // Restrictions can wrap regressions.
+        assert!(matches!(
+            curve("y~mx+b {x>0}"),
+            Parsed::Constrained(_, _)
+        ));
+    }
+
+    #[test]
+    fn m4_regression_errors() {
+        // The lhs must be y.
+        let err = parse_curve("z~mx+b").unwrap_err().message;
+        assert!(err.contains("y~"), "{err}");
+        // Exactly one tilde.
+        assert!(parse_curve("y~mx~b").is_err());
+        // Missing model.
+        assert!(parse_curve("y~").is_err());
+    }
+
+    #[test]
+    fn m4_slider_parameters() {
+        // Single lowercase letters (except x/y) are slider parameters, in
+        // first-appearance order, deduplicated.
+        let kind = curve("a*x+b");
+        assert_eq!(param_names(&kind), vec!["a", "b"]);
+        let kind = curve("b+a*b");
+        assert_eq!(param_names(&kind), vec!["b", "a"]);
+        // x and y are not parameters.
+        assert!(param_names(&curve("2*x")).is_empty());
+        // Restrictions are traversed.
+        let kind = curve("a*x {x>0}");
+        assert_eq!(param_names(&kind), vec!["a"]);
+        // Regression models and lists expose no parameters.
+        assert!(param_names(&curve("y~mx+b")).is_empty());
+        assert!(param_names(&curve("[1, 2]")).is_empty());
+        // Substitution replaces known parameters; unknown ones stay NaN.
+        let kind = curve("a*x+b");
+        let mut params = std::collections::HashMap::new();
+        params.insert("a".to_string(), 2.0);
+        params.insert("b".to_string(), -1.0);
+        let Parsed::Explicit(e) = subst_params_kind(&kind, &params) else {
+            panic!("expected explicit")
+        };
+        assert!((eval(&e, 1.0) - 1.0).abs() < 1e-12); // 2*1 - 1
+        let Parsed::Explicit(e) =
+            subst_params_kind(&kind, &std::collections::HashMap::new())
+        else {
+            panic!("expected explicit")
+        };
+        assert!(eval(&e, 1.0).is_nan());
+        // Regression models are left untouched by substitution.
+        let kind = curve("y~mx+b");
+        assert!(matches!(
+            subst_params_kind(&kind, &params),
+            Parsed::Regression(_)
+        ));
     }
 }
