@@ -137,19 +137,10 @@ impl Viewport {
 ///
 /// Research stage (M0): the plot area renders a hard-coded demo curve;
 /// expression input, parsing, and real curves land in M1.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct App {
     pub viewport: Viewport,
     pub help_visible: bool,
-}
-
-impl Default for App {
-    fn default() -> Self {
-        Self {
-            viewport: Viewport::default(),
-            help_visible: false,
-        }
-    }
 }
 
 /// Pan step as a fraction of the visible span.
