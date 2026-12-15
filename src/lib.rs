@@ -379,6 +379,9 @@ pub struct App {
     /// M5: ASCII fallback for analysis markers (`[ui] markers = "ascii"`),
     /// for terminals/fonts that cannot render the diamond/circle glyphs.
     pub markers_ascii: bool,
+    /// Angle unit for circular trig functions (`m` toggles, Desmos parity).
+    /// Mirrored into the parser's thread-local mode on every change.
+    pub angle_mode: parser::AngleMode,
     /// User-defined variables: name → rhs source (`a = 3`).
     pub user_vars: BTreeMap<String, String>,
     /// User-defined functions: name → (parameter, body source) (`g(x) = x^2`).
@@ -528,6 +531,7 @@ impl App {
             status_note: None,
             drag: None,
             markers_ascii: false,
+            angle_mode: parser::AngleMode::Radians,
             user_vars: BTreeMap::new(),
             user_funcs: BTreeMap::new(),
             undo_stack: Vec::new(),
@@ -1219,6 +1223,19 @@ impl App {
                 });
                 Action::Continue
             }
+            (KeyModifiers::NONE, KeyCode::Char('m')) => {
+                // Desmos' radians/degrees toggle for circular trig.
+                self.angle_mode = match self.angle_mode {
+                    parser::AngleMode::Radians => parser::AngleMode::Degrees,
+                    parser::AngleMode::Degrees => parser::AngleMode::Radians,
+                };
+                parser::set_angle_mode(self.angle_mode);
+                self.status_note = Some(match self.angle_mode {
+                    parser::AngleMode::Radians => "angles: radians".to_string(),
+                    parser::AngleMode::Degrees => "angles: degrees".to_string(),
+                });
+                Action::Continue
+            }
             // M4 slider parameters: [ / ] nudge the active parameter of the
             // selected curve, , / . switch to the previous/next one.
             (KeyModifiers::NONE, KeyCode::Char('[')) => {
@@ -1796,8 +1813,12 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         return;
     }
     let vp = &app.viewport;
+    let angle_tag = match app.angle_mode {
+        parser::AngleMode::Radians => "rad",
+        parser::AngleMode::Degrees => "deg",
+    };
     let view = format!(
-        " x [{:.1}, {:.1}]   y [{:.1}, {:.1}] ",
+        " {angle_tag} x [{:.1}, {:.1}]   y [{:.1}, {:.1}] ",
         vp.x_min, vp.x_max, vp.y_min, vp.y_max
     );
     let bar = Style::default().bg(app.theme.bar());
@@ -3381,7 +3402,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  x export data list → graphrat.csv"),
         item("  p export view → graphrat.png · P → graphrat.svg"),
         item("  u / Ctrl+Z undo · U / Ctrl+Y redo"),
-        item("  c palette · = equal aspect"),
+        item("  c palette · = equal aspect · m rad/deg"),
         Line::from(""),
         Line::from(Span::styled(
             " Press h or Esc to close",
@@ -5267,6 +5288,21 @@ unknown = 42
             ))
             .expect("cell in bounds");
         assert_ne!(below.symbol(), "░", "region below parabola not shaded");
+    }
+
+    #[test]
+    fn angle_mode_toggle_key() {
+        let mut app = App::default();
+        // 'm' flips to degrees and mirrors into the parser's thread-local mode.
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.angle_mode, parser::AngleMode::Degrees);
+        assert_eq!(parser::angle_mode(), parser::AngleMode::Degrees);
+        assert_eq!(app.status_note.as_deref(), Some("angles: degrees"));
+        // Flips back.
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.angle_mode, parser::AngleMode::Radians);
+        assert_eq!(parser::angle_mode(), parser::AngleMode::Radians);
+        assert_eq!(app.status_note.as_deref(), Some("angles: radians"));
     }
 
     #[test]

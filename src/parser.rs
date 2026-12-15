@@ -165,6 +165,43 @@ impl std::error::Error for ParseError {}
 /// Single-argument math function pointer.
 type MathFn = fn(f64) -> f64;
 
+/// Angle unit for circular trig functions — Desmos' radians/degrees toggle.
+///
+/// Thread-local on purpose: every thread (the TUI render thread, each test)
+/// carries its own mode, defaulting to radians, so tests can flip it without
+/// racing each other. Hyperbolic functions are unitless and never convert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AngleMode {
+    #[default]
+    Radians,
+    Degrees,
+}
+
+thread_local! {
+    static ANGLE_MODE: std::cell::Cell<AngleMode> =
+        const { std::cell::Cell::new(AngleMode::Radians) };
+}
+
+/// Set this thread's angle mode (affects [`eval`] and friends' circular
+/// trig: arguments are read in the mode's unit, inverse-trig results are
+/// reported in it).
+pub fn set_angle_mode(mode: AngleMode) {
+    ANGLE_MODE.set(mode);
+}
+
+/// This thread's current angle mode.
+pub fn angle_mode() -> AngleMode {
+    ANGLE_MODE.get()
+}
+
+fn deg2rad(v: f64) -> f64 {
+    v * std::f64::consts::PI / 180.0
+}
+
+fn rad2deg(v: f64) -> f64 {
+    v * 180.0 / std::f64::consts::PI
+}
+
 /// Single-argument functions available to expressions. Multi-argument and
 /// list functions live in [`NARY`].
 const FUNCTIONS: [(&str, MathFn); 32] = [
@@ -2012,11 +2049,18 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
         }
         _ => {
             let v = eval_bind(&args[0], binds);
-            FUNCTIONS
-                .iter()
-                .find(|(n, _)| *n == fname)
-                .map(|(_, f)| f(v))
-                .unwrap_or(f64::NAN)
+            let Some((_, f)) = FUNCTIONS.iter().find(|(n, _)| *n == fname) else {
+                return f64::NAN;
+            };
+            // Degrees mode: circular trig reads its argument in degrees,
+            // circular inverse trig reports degrees; hyperbolics and
+            // everything else are unitless.
+            let deg = ANGLE_MODE.get() == AngleMode::Degrees;
+            match fname {
+                "sin" | "cos" | "tan" | "sec" | "csc" | "cot" if deg => f(deg2rad(v)),
+                "asin" | "acos" | "atan" | "arcsec" | "arccsc" | "arccot" if deg => rad2deg(f(v)),
+                _ => f(v),
+            }
         }
     }
 }
@@ -3552,6 +3596,24 @@ mod tests {
         check("∑(k=1..4, k)", 0.0, 10.0);
         check("∏(k=1..4, k)", 0.0, 24.0);
         check("∫(x, x, 0, 1)", 0.0, 0.5); // graphrat int grammar: f, var, a, b
+    }
+
+    #[test]
+    fn angle_mode_degrees() {
+        // Default: radians.
+        assert!((eval(&parse_ok("sin(pi/2)"), 0.0) - 1.0).abs() < 1e-12);
+        // Degrees: circular trig reads degrees, inverse trig reports degrees.
+        set_angle_mode(AngleMode::Degrees);
+        assert!((eval(&parse_ok("sin(90)"), 0.0) - 1.0).abs() < 1e-9);
+        assert!((eval(&parse_ok("cos(60)"), 0.0) - 0.5).abs() < 1e-9);
+        assert!((eval(&parse_ok("tan(45)"), 0.0) - 1.0).abs() < 1e-9);
+        assert!((eval(&parse_ok("asin(1)"), 0.0) - 90.0).abs() < 1e-9);
+        assert!((eval(&parse_ok("atan(1)"), 0.0) - 45.0).abs() < 1e-9);
+        // Hyperbolics stay unitless.
+        assert!((eval(&parse_ok("sinh(1)"), 0.0) - f64::sinh(1.0)).abs() < 1e-12);
+        set_angle_mode(AngleMode::Radians);
+        // Back to radians.
+        assert!((eval(&parse_ok("sin(pi/2)"), 0.0) - 1.0).abs() < 1e-12);
     }
 
     #[test]
