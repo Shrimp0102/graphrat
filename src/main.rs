@@ -20,13 +20,10 @@ fn run(terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
     loop {
         terminal.draw(|frame| graphrat::render(&app, frame))?;
         if event::poll(Duration::from_millis(250))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    if app.handle_key(key) == graphrat::Action::Quit {
-                        break;
-                    }
+            if let Event::Key(key) = event::read()? {
+                if app.handle_key(key) == graphrat::Action::Quit {
+                    break;
                 }
-                _ => {}
             }
         }
     }
