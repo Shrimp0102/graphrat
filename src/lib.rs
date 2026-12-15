@@ -150,7 +150,6 @@ const PANEL_BG: Color = Color::Rgb(24, 24, 30);
 const BAR_BG: Color = Color::Rgb(32, 32, 40);
 const SELECT_BG: Color = Color::Rgb(50, 50, 64);
 const BACKDROP_BG: Color = Color::Rgb(8, 8, 10);
-const HELP_BG: Color = Color::Rgb(22, 22, 27);
 
 /// Sidebar width in cells: a quarter of the terminal, clamped so the plot
 /// always keeps at least 20 columns (shared by layout and mouse mapping).
@@ -216,6 +215,8 @@ pub fn compute_layout(area: Rect) -> UiLayout {
 pub struct App {
     pub viewport: Viewport,
     pub help_visible: bool,
+    /// Surface theme: backgrounds and transparency (see [`Theme`], [`config`]).
+    pub theme: Theme,
     pub curves: Vec<Curve>,
     /// Index of the selected curve (clamped when used).
     pub selected: usize,
@@ -256,7 +257,198 @@ impl App {
             last_error: None,
             trace: None,
             last_area: Rect::default(),
+            theme: Theme::default(),
         }
+    }
+
+    /// Set a custom theme (see [`Theme`] and the [`config`] module).
+    #[must_use]
+    pub fn with_theme(mut self, theme: Theme) -> Self {
+        self.theme = theme;
+        self
+    }
+}
+
+/// Surface colors for the UI.
+///
+/// With `transparent = true` (config `[theme] transparent` or the CLI's
+/// `--transparent`), every painted surface falls back to the terminal's own
+/// background — wallpaper, blur, or opacity shows through. The floating help
+/// card stays solid so the plot can't bleed through its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Theme {
+    /// Paint no surfaces; let the terminal background show through.
+    pub transparent: bool,
+    /// Plot canvas (deepest layer).
+    pub canvas_bg: Color,
+    /// Sidebar panel and help card.
+    pub panel_bg: Color,
+    /// Header and status bars.
+    pub bar_bg: Color,
+    /// Selected sidebar row highlight.
+    pub select_bg: Color,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            transparent: false,
+            canvas_bg: CANVAS_BG,
+            panel_bg: PANEL_BG,
+            bar_bg: BAR_BG,
+            select_bg: SELECT_BG,
+        }
+    }
+}
+
+impl Theme {
+    /// Plot-canvas background — terminal default when transparent.
+    pub fn canvas(&self) -> Color {
+        if self.transparent {
+            Color::Reset
+        } else {
+            self.canvas_bg
+        }
+    }
+
+    /// Sidebar background — terminal default when transparent.
+    pub fn sidebar(&self) -> Color {
+        if self.transparent {
+            Color::Reset
+        } else {
+            self.panel_bg
+        }
+    }
+
+    /// Header/status-bar background — terminal default when transparent.
+    pub fn bar(&self) -> Color {
+        if self.transparent {
+            Color::Reset
+        } else {
+            self.bar_bg
+        }
+    }
+
+    /// Selected-row highlight; `None` when transparent (bold text carries
+    /// the selection instead).
+    pub fn select(&self) -> Option<Color> {
+        if self.transparent {
+            None
+        } else {
+            Some(self.select_bg)
+        }
+    }
+
+    /// Floating help-card background — always solid, even in transparent
+    /// mode, so curves can't bleed through the text.
+    pub fn card(&self) -> Color {
+        self.panel_bg
+    }
+
+    /// Force transparent on or off (the CLI flag overrides the config).
+    #[must_use]
+    pub fn with_transparent(mut self, transparent: bool) -> Self {
+        self.transparent = transparent;
+        self
+    }
+}
+
+/// Config-file loading and theme parsing.
+///
+/// The config lives at `$XDG_CONFIG_HOME/graphrat/config.toml`, falling back
+/// to `~/.config/graphrat/config.toml`. Unknown keys are ignored.
+pub mod config {
+    use super::Theme;
+    use ratatui::style::Color;
+    use std::path::{Path, PathBuf};
+
+    /// Default config path, or `None` when neither `XDG_CONFIG_HOME` nor
+    /// `HOME` is set.
+    pub fn default_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("graphrat").join("config.toml"))
+    }
+
+    /// Load the theme from `path`; `None` uses [`default_path`], where a
+    /// missing file is fine (defaults apply) but an explicitly missing path
+    /// is an error. Error messages are user-facing.
+    pub fn load(path: Option<&Path>) -> Result<Theme, String> {
+        match path {
+            Some(p) => {
+                let text = std::fs::read_to_string(p)
+                    .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+                parse(&text).map_err(|e| format!("{}: {e}", p.display()))
+            }
+            None => match default_path() {
+                Some(p) if p.is_file() => {
+                    let text = std::fs::read_to_string(&p)
+                        .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+                    parse(&text).map_err(|e| format!("{}: {e}", p.display()))
+                }
+                _ => Ok(Theme::default()),
+            },
+        }
+    }
+
+    /// Parse config TOML into a [`Theme`]. Missing keys fall back to their
+    /// defaults; a missing `[theme]` section yields the default theme.
+    pub fn parse(text: &str) -> Result<Theme, String> {
+        let value: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut theme = Theme::default();
+        let Some(toml::Value::Table(table)) = value.get("theme") else {
+            return Ok(theme);
+        };
+        if let Some(v) = table.get("transparent") {
+            theme.transparent = v
+                .as_bool()
+                .ok_or_else(|| "theme.transparent must be a boolean".to_string())?;
+        }
+        if let Some(v) = table.get("canvas_bg") {
+            theme.canvas_bg = parse_color(v)?;
+        }
+        if let Some(v) = table.get("panel_bg") {
+            theme.panel_bg = parse_color(v)?;
+        }
+        if let Some(v) = table.get("bar_bg") {
+            theme.bar_bg = parse_color(v)?;
+        }
+        if let Some(v) = table.get("select_bg") {
+            theme.select_bg = parse_color(v)?;
+        }
+        Ok(theme)
+    }
+
+    /// Parse a color value: `"default"` selects the terminal default,
+    /// anything else goes through [`parse_hex`].
+    fn parse_color(v: &toml::Value) -> Result<Color, String> {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "colors must be strings like \"#101014\"".to_string())?;
+        if s.trim().eq_ignore_ascii_case("default") {
+            return Ok(Color::Reset);
+        }
+        parse_hex(s)
+    }
+
+    /// Parse `#rgb` or `#rrggbb` into a [`Color`].
+    pub fn parse_hex(s: &str) -> Result<Color, String> {
+        let s = s.trim();
+        let invalid = || format!("invalid color {s:?}: expected #rgb or #rrggbb");
+        let hex = s.strip_prefix('#').unwrap_or(s);
+        if (hex.len() != 3 && hex.len() != 6) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let v = |range: std::ops::Range<usize>| -> u8 {
+            u8::from_str_radix(&hex[range], 16).expect("validated hex digits")
+        };
+        Ok(if hex.len() == 3 {
+            Color::Rgb(v(0..1) * 17, v(1..2) * 17, v(2..3) * 17)
+        } else {
+            Color::Rgb(v(0..2), v(2..4), v(4..6))
+        })
     }
 }
 
@@ -547,7 +739,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     render_plot(frame, layout.plot, app);
     render_status(app, frame, layout.status);
     if app.help_visible {
-        render_help(frame);
+        render_help(app, frame);
     }
 }
 
@@ -562,7 +754,7 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         " x [{:.1}, {:.1}]   y [{:.1}, {:.1}] ",
         vp.x_min, vp.x_max, vp.y_min, vp.y_max
     );
-    let bar = Style::default().bg(BAR_BG);
+    let bar = Style::default().bg(app.theme.bar());
     let chunks = Layout::horizontal([
         Constraint::Min(0),
         Constraint::Length(view.chars().count() as u16),
@@ -614,7 +806,7 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER_COLOR))
-        .style(Style::default().bg(PANEL_BG))
+        .style(Style::default().bg(app.theme.sidebar()))
         .title_top(
             Line::from(format!(" Expressions · {n} ")).style(
                 Style::default()
@@ -647,7 +839,10 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     }
     for (i, curve) in app.curves.iter().enumerate().skip(start).take(list_h) {
         let is_sel = i == app.selected;
-        let base = Style::default().bg(if is_sel { SELECT_BG } else { Color::Reset });
+        // Selection highlight: full-row bg when opaque; in transparent mode
+        // select() is None and bold text carries the selection instead.
+        let sel_bg = app.theme.select().unwrap_or(Color::Reset);
+        let base = Style::default().bg(if is_sel { sel_bg } else { Color::Reset });
         // Visibility swatch: filled dot when shown, hollow when hidden.
         let swatch = if curve.visible { '●' } else { '○' };
         let swatch_style = (if curve.visible {
@@ -737,7 +932,7 @@ fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
     let buf = frame.buffer_mut();
     // Canvas fill: the plot surface sits one shade deeper than the panels
     // (btop-style layering) and doubles as the halo background for labels.
-    let canvas = Style::default().bg(CANVAS_BG);
+    let canvas = Style::default().bg(app.theme.canvas());
     for y in inner.y..inner.y + inner.height {
         for x in inner.x..inner.x + inner.width {
             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -1003,7 +1198,7 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
     }
     // Halo background: labels stay readable where they cross grid lines or
     // curves (Desmos paints its axis labels on an opaque backing too).
-    let style = Style::default().fg(LABEL_COLOR).bg(CANVAS_BG);
+    let style = Style::default().fg(LABEL_COLOR).bg(app.theme.canvas());
     for (x, y, text) in labels {
         for (i, ch) in text.chars().enumerate() {
             let cx = x + i as u16;
@@ -1029,7 +1224,7 @@ fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
     let vp = &app.viewport;
     let col = vp.world_to_cell_x(inner, x);
     let row = vp.world_to_cell_y(inner, y);
-    let style = Style::default().fg(curve.color).bg(CANVAS_BG);
+    let style = Style::default().fg(curve.color).bg(app.theme.canvas());
     if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
         cell.set_char('●');
         paint_cell(cell, style);
@@ -1045,7 +1240,7 @@ fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
     let ly = row.saturating_sub(1);
     let label_style = Style::default()
         .fg(TRACE_LABEL_COLOR)
-        .bg(CANVAS_BG)
+        .bg(app.theme.canvas())
         .add_modifier(Modifier::BOLD);
     for (i, ch) in text.chars().enumerate() {
         let cx = lx + i as u16;
@@ -1077,7 +1272,7 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let bar = Style::default().bg(BAR_BG);
+    let bar = Style::default().bg(app.theme.bar());
     if app.input_mode {
         // Desmos-style "y =" input line with a caret hint.
         let mut spans = vec![
@@ -1120,11 +1315,16 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 /// Help overlay: dimmed backdrop with a centered rounded card (tuicord-style
-/// modal), clamped so it always fits the terminal.
-fn render_help(frame: &mut Frame) {
+/// modal), clamped so it always fits the terminal. In transparent mode the
+/// backdrop is skipped and the card stays solid so the plot can't bleed
+/// through its text.
+fn render_help(app: &App, frame: &mut Frame) {
     let area = frame.area();
-    // Backdrop dims everything behind the modal so it pops.
-    frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
+    // Backdrop dims everything behind the modal so it pops (skipped in
+    // transparent mode — the terminal background is already behind it).
+    if !app.theme.transparent {
+        frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
+    }
     let width = area.width.min(62);
     let height = area.height.min(23);
     let card = Rect::new(
@@ -1136,7 +1336,7 @@ fn render_help(frame: &mut Frame) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER_COLOR))
-        .style(Style::default().bg(HELP_BG))
+        .style(Style::default().bg(app.theme.card()))
         .title(Line::from(" graphrat help ").centered())
         .title_style(Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD));
     let section = |title: &str| {
@@ -1712,5 +1912,100 @@ mod tests {
             header.contains("x [-10.0, 10.0]"),
             "viewport extents in header"
         );
+    }
+
+    #[test]
+    fn theme_defaults_match_palette_constants() {
+        let t = Theme::default();
+        assert!(!t.transparent);
+        assert_eq!(t.canvas(), CANVAS_BG);
+        assert_eq!(t.sidebar(), PANEL_BG);
+        assert_eq!(t.bar(), BAR_BG);
+        assert_eq!(t.select(), Some(SELECT_BG));
+        assert_eq!(t.card(), PANEL_BG);
+    }
+
+    #[test]
+    fn transparent_theme_falls_back_to_terminal_default() {
+        let t = Theme::default().with_transparent(true);
+        assert_eq!(t.canvas(), Color::Reset);
+        assert_eq!(t.sidebar(), Color::Reset);
+        assert_eq!(t.bar(), Color::Reset);
+        assert_eq!(t.select(), None);
+        // The help card stays solid so the plot can't bleed through it.
+        assert_eq!(t.card(), PANEL_BG);
+    }
+
+    #[test]
+    fn transparent_mode_paints_no_surfaces() {
+        let mut app = App::default().with_theme(Theme::default().with_transparent(true));
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let l = compute_layout(*buf.area());
+        // Canvas, header, and status bars all fall back to the terminal
+        // default (Reset) instead of painting a surface.
+        assert_eq!(
+            buf[(l.plot_inner.x + 2, l.plot_inner.y + 2)].bg,
+            Color::Reset
+        );
+        assert_eq!(buf[(l.header.x + 2, l.header.y)].bg, Color::Reset);
+        assert_eq!(buf[(l.status.x + 2, l.status.y)].bg, Color::Reset);
+        for c in buf.content() {
+            assert_ne!(c.bg, CANVAS_BG);
+            assert_ne!(c.bg, PANEL_BG);
+            assert_ne!(c.bg, BAR_BG);
+            assert_ne!(c.bg, SELECT_BG);
+        }
+    }
+
+    #[test]
+    fn transparent_help_skips_backdrop_and_keeps_card_solid() {
+        let mut app = App::default().with_theme(Theme::default().with_transparent(true));
+        app.handle_key(key(KeyCode::Char('h')));
+        let buf = render_to_buffer(&mut app, 100, 24);
+        assert!(
+            !buf.content().iter().any(|c| c.bg == BACKDROP_BG),
+            "no backdrop dimming in transparent mode"
+        );
+        assert!(
+            buf.content().iter().any(|c| c.bg == PANEL_BG),
+            "help card stays solid"
+        );
+    }
+
+    #[test]
+    fn config_parses_hex_colors_safely() {
+        assert_eq!(config::parse_hex("#101014"), Ok(Color::Rgb(16, 16, 20)));
+        assert_eq!(config::parse_hex("#fff"), Ok(Color::Rgb(255, 255, 255)));
+        assert_eq!(config::parse_hex("  #0a0b0c  "), Ok(Color::Rgb(10, 11, 12)));
+        assert!(config::parse_hex("#12345").is_err());
+        assert!(config::parse_hex("red").is_err());
+        assert!(config::parse_hex("#é").is_err()); // non-ascii must not panic
+        assert!(config::parse_hex("").is_err());
+    }
+
+    #[test]
+    fn config_parses_theme_section() {
+        let t = config::parse(
+            r##"
+[theme]
+transparent = true
+canvas_bg = "#000000"
+panel_bg = "default"
+bar_bg = "#123456"
+select_bg = "#ffffff"
+unknown = 42
+"##,
+        )
+        .unwrap();
+        assert!(t.transparent);
+        assert_eq!(t.canvas_bg, Color::Rgb(0, 0, 0));
+        assert_eq!(t.panel_bg, Color::Reset);
+        assert_eq!(t.bar_bg, Color::Rgb(0x12, 0x34, 0x56));
+        assert_eq!(t.select_bg, Color::Rgb(255, 255, 255));
+
+        // Missing [theme] → defaults; malformed input → error.
+        assert_eq!(config::parse("[other]\nx = 1\n").unwrap(), Theme::default());
+        assert!(config::parse("[theme]\ntransparent = \"yes\"\n").is_err());
+        assert!(config::parse("not toml {{{\n").is_err());
     }
 }

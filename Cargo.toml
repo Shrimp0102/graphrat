@@ -1,6 +1,6 @@
 [package]
 name = "graphrat"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "An extremely lightweight Desmos-style graphing calculator for the terminal"
 license = "MIT"
@@ -11,6 +11,7 @@ categories = ["command-line-utilities", "mathematics"]
 [dependencies]
 ratatui = "0.30"
 crossterm = "0.29"
+toml = "0.8"
 
 [profile.release]
 lto = true

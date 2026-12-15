@@ -198,6 +198,26 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | `Esc` | clear trace → close help → quit |
 | `q` / `Ctrl+C` | quit |
 
+## Theme and transparency
+
+graphrat paints a layered dark theme by default. To let your terminal's own
+background (wallpaper, blur, opacity) show through — or to recolor the
+surfaces — create `~/.config/graphrat/config.toml`:
+
+```toml
+[theme]
+transparent = false    # true = terminal background shows through
+canvas_bg = "#101014"  # plot surface (deepest layer)
+panel_bg = "#18181e"   # sidebar + help card
+bar_bg = "#202028"     # header + status bars
+select_bg = "#323240"  # selected sidebar row
+```
+
+Colors accept `#rgb`, `#rrggbb`, or `"default"` (terminal default). Per
+launch, `graphrat --transparent` (or `-t`) forces transparency, and
+`--config <path>` points at an alternate config file. The help modal stays
+solid in transparent mode so curves don't bleed through its text.
+
 ## Build and run
 
 Requires a stable Rust toolchain.

@@ -3,6 +3,8 @@
 //! CLI usage:
 //!   graphrat                  start with the demo curve sin(x)
 //!   graphrat "x^2" "sin(x)"  start with your own expressions
+//!   graphrat -t               transparent backgrounds (terminal shows through)
+//!   graphrat --config PATH    use an explicit config file
 //!   graphrat -h | --help     show help
 //!   graphrat -V | --version  show version
 
@@ -26,8 +28,14 @@ USAGE:
                                  graphrat \"x^2\" \"sin(x)\" \"1/x\"
 
 OPTIONS:
+    -t, --transparent            let your terminal's background show through
+        --config <path>          config file (default: ~/.config/graphrat/config.toml)
     -h, --help                   print this help and exit
     -V, --version                print version and exit
+
+THEME (config file, [theme] section):
+    transparent = true/false          same as --transparent
+    canvas_bg / panel_bg / bar_bg / select_bg = \"#101014\", \"#rgb\", or \"default\"
 
 KEYS (inside the TUI):
     i add expression       e edit selected      v hide/show curve
@@ -37,14 +45,17 @@ KEYS (inside the TUI):
 
 EXAMPLES:
     graphrat \"tan(x)\"
-    graphrat \"x^2 - 4\" \"sqrt(x)\" \"2^x\"
+    graphrat -t \"x^2 - 4\" \"sqrt(x)\" \"2^x\"
 ";
 
 fn main() -> Result<(), Box<dyn Error>> {
     // Parse arguments first so bad input exits cleanly before the terminal
     // is touched.
     let mut exprs: Vec<String> = Vec::new();
-    for arg in std::env::args().skip(1) {
+    let mut transparent = false;
+    let mut config_path: Option<std::path::PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
                 print!("{HELP}");
@@ -54,13 +65,31 @@ fn main() -> Result<(), Box<dyn Error>> {
                 println!("graphrat {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "-t" | "--transparent" => transparent = true,
+            "--config" => match args.next() {
+                Some(p) => config_path = Some(p.into()),
+                None => {
+                    eprintln!("graphrat: --config needs a path argument");
+                    std::process::exit(1);
+                }
+            },
+            // Everything else is an expression — including ones starting
+            // with '-' (e.g. "-x^2"), so a typo'd flag surfaces as a parse
+            // error rather than a CLI error.
             other => exprs.push(other.to_string()),
         }
     }
+    let theme = match graphrat::config::load(config_path.as_deref()) {
+        Ok(t) => t.with_transparent(transparent || t.transparent),
+        Err(e) => {
+            eprintln!("graphrat: {e}");
+            std::process::exit(1);
+        }
+    };
     let mut app = if exprs.is_empty() {
-        graphrat::App::default()
+        graphrat::App::default().with_theme(theme)
     } else {
-        let mut app = graphrat::App::empty();
+        let mut app = graphrat::App::empty().with_theme(theme);
         for expr in &exprs {
             if let Err(e) = app.add_expression(expr) {
                 eprintln!("graphrat: invalid expression {expr:?}: {e}");
