@@ -1,9 +1,9 @@
 //! graphrat binary: thin TUI wrapper around the core library.
 //!
 //! CLI usage:
-//!   graphrat                  start with the demo curve sin(x)
+//!   graphrat                  start with the demo curve sin(x) — transparent
 //!   graphrat "x^2" "sin(x)"  start with your own expressions
-//!   graphrat -t               transparent backgrounds (terminal shows through)
+//!   graphrat -o               paint the solid palette instead
 //!   graphrat --config PATH    use an explicit config file
 //!   graphrat -h | --help     show help
 //!   graphrat -V | --version  show version
@@ -28,14 +28,16 @@ USAGE:
                                  graphrat \"x^2\" \"sin(x)\" \"1/x\"
 
 OPTIONS:
-    -t, --transparent            let your terminal's background show through
+    -o, --opaque                 paint the solid Catppuccin Mocha palette
+                                 (backgrounds are transparent by default)
+    -t, --transparent            force transparent (already the default)
         --config <path>          config file (default: ~/.config/graphrat/config.toml)
     -h, --help                   print this help and exit
     -V, --version                print version and exit
 
 THEME (config file, [theme] section):
-    transparent = true/false          same as --transparent
-    canvas_bg / panel_bg / bar_bg / select_bg = \"#101014\", \"#rgb\", or \"default\"
+    transparent = true/false          transparent by default
+    canvas_bg / panel_bg / bar_bg / select_bg = \"#11111b\", \"#rgb\", or \"default\"
 
 KEYS (inside the TUI):
     i add expression       e edit selected      v hide/show curve
@@ -45,14 +47,15 @@ KEYS (inside the TUI):
 
 EXAMPLES:
     graphrat \"tan(x)\"
-    graphrat -t \"x^2 - 4\" \"sqrt(x)\" \"2^x\"
+    graphrat --opaque \"x^2 - 4\" \"sqrt(x)\" \"2^x\"
 ";
 
 fn main() -> Result<(), Box<dyn Error>> {
     // Parse arguments first so bad input exits cleanly before the terminal
     // is touched.
     let mut exprs: Vec<String> = Vec::new();
-    let mut transparent = false;
+    // None = follow the config file; built-in default is transparent.
+    let mut force: Option<bool> = None;
     let mut config_path: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -65,7 +68,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 println!("graphrat {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "-t" | "--transparent" => transparent = true,
+            "-t" | "--transparent" => force = Some(true),
+            "-o" | "--opaque" => force = Some(false),
             "--config" => match args.next() {
                 Some(p) => config_path = Some(p.into()),
                 None => {
@@ -79,8 +83,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             other => exprs.push(other.to_string()),
         }
     }
+    // Precedence: explicit flag > config file > built-in default (transparent).
     let theme = match graphrat::config::load(config_path.as_deref()) {
-        Ok(t) => t.with_transparent(transparent || t.transparent),
+        Ok(t) => match force {
+            Some(f) => t.with_transparent(f),
+            None => t,
+        },
         Err(e) => {
             eprintln!("graphrat: {e}");
             std::process::exit(1);

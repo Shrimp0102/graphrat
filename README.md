@@ -200,23 +200,24 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 
 ## Theme and transparency
 
-graphrat paints a layered dark theme by default. To let your terminal's own
-background (wallpaper, blur, opacity) show through — or to recolor the
-surfaces — create `~/.config/graphrat/config.toml`:
+graphrat is **transparent by default**: every surface falls back to your
+terminal's background, so your wallpaper, blur, or opacity shows through.
+To paint the solid Catppuccin Mocha palette instead, set `transparent =
+false` in `~/.config/graphrat/config.toml`, or launch with `--opaque`:
 
 ```toml
 [theme]
-transparent = false    # true = terminal background shows through
-canvas_bg = "#101014"  # plot surface (deepest layer)
-panel_bg = "#18181e"   # sidebar + help card
-bar_bg = "#202028"     # header + status bars
-select_bg = "#323240"  # selected sidebar row
+transparent = true     # default — false paints the palette below
+canvas_bg = "#11111b"  # crust    — plot surface (deepest layer)
+panel_bg = "#1e1e2e"   # base     — sidebar + help card
+bar_bg = "#181825"     # mantle   — header + status bars
+select_bg = "#313244"  # surface0 — selected sidebar row
 ```
 
-Colors accept `#rgb`, `#rrggbb`, or `"default"` (terminal default). Per
-launch, `graphrat --transparent` (or `-t`) forces transparency, and
-`--config <path>` points at an alternate config file. The help modal stays
-solid in transparent mode so curves don't bleed through its text.
+Colors accept `#rgb`, `#rrggbb`, or `"default"` (terminal default). Curves
+cycle through the Mocha accents (blue, red, green, mauve, peach, teal).
+`--config <path>` points at an alternate config file. The help modal keeps
+a solid card in transparent mode so curves don't bleed through its text.
 
 ## Build and run
 

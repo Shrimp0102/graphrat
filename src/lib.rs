@@ -122,34 +122,36 @@ pub struct Curve {
     pub visible: bool,
 }
 
-/// Per-expression color cycle — Desmos hues, brightened for dark terminals.
+/// Per-expression color cycle — Catppuccin Mocha accents, matching the
+/// desktop palette (see the desktop-theming skill for the full chart).
 pub const CURVE_COLORS: [Color; 6] = [
-    Color::Rgb(74, 144, 221),  // blue
-    Color::Rgb(224, 92, 85),   // red
-    Color::Rgb(86, 176, 100),  // green
-    Color::Rgb(139, 109, 214), // purple
-    Color::Rgb(250, 126, 25),  // orange
-    Color::Rgb(56, 178, 178),  // teal
+    Color::Rgb(137, 180, 250), // blue   #89b4fa
+    Color::Rgb(243, 139, 168), // red    #f38ba8
+    Color::Rgb(166, 227, 161), // green  #a6e3a1
+    Color::Rgb(203, 166, 247), // mauve  #cba6f7
+    Color::Rgb(250, 179, 135), // peach  #fab387
+    Color::Rgb(148, 226, 213), // teal   #94e2d5
 ];
 
-/// Muted grays — tuned for the dark canvas below.
-const GRID_COLOR: Color = Color::Rgb(56, 56, 64);
-const AXIS_COLOR: Color = Color::Rgb(128, 128, 140);
-const LABEL_COLOR: Color = Color::Rgb(170, 170, 180);
-const BORDER_COLOR: Color = Color::Rgb(80, 80, 94);
-const TRACE_LABEL_COLOR: Color = Color::Rgb(235, 235, 240);
-const ERROR_COLOR: Color = Color::Rgb(224, 92, 85);
-const TEXT_COLOR: Color = Color::Rgb(228, 228, 234);
-const DIM_TEXT: Color = Color::Rgb(120, 120, 132);
+/// Muted Catppuccin Mocha grays — tuned for the dark canvas below.
+const GRID_COLOR: Color = Color::Rgb(49, 50, 68); // surface0 #313244
+const AXIS_COLOR: Color = Color::Rgb(108, 112, 134); // overlay0  #6c7086
+const LABEL_COLOR: Color = Color::Rgb(166, 173, 200); // subtext0  #a6adc8
+const BORDER_COLOR: Color = Color::Rgb(88, 91, 112); // surface2  #585b70
+const TRACE_LABEL_COLOR: Color = Color::Rgb(205, 214, 244); // text  #cdd6f4
+const ERROR_COLOR: Color = Color::Rgb(243, 139, 168); // red       #f38ba8
+const TEXT_COLOR: Color = Color::Rgb(205, 214, 244); // text      #cdd6f4
+const DIM_TEXT: Color = Color::Rgb(127, 132, 156); // overlay1  #7f849c
 
-/// Layered dark theme (btop-style depth): plot canvas sits deepest, panels
-/// one step up, header/status bars another. Labels borrow the canvas color
+/// Layered Catppuccin Mocha theme (btop-style depth), painted only when
+/// transparency is off: plot canvas deepest (crust), panels one step up
+/// (base), header/status bars (mantle). Labels borrow the canvas color
 /// as a halo background so they stay readable over grid lines and curves.
-const CANVAS_BG: Color = Color::Rgb(16, 16, 20);
-const PANEL_BG: Color = Color::Rgb(24, 24, 30);
-const BAR_BG: Color = Color::Rgb(32, 32, 40);
-const SELECT_BG: Color = Color::Rgb(50, 50, 64);
-const BACKDROP_BG: Color = Color::Rgb(8, 8, 10);
+const CANVAS_BG: Color = Color::Rgb(17, 17, 27); // crust    #11111b
+const PANEL_BG: Color = Color::Rgb(30, 30, 46); // base     #1e1e2e
+const BAR_BG: Color = Color::Rgb(24, 24, 37); // mantle   #181825
+const SELECT_BG: Color = Color::Rgb(49, 50, 68); // surface0 #313244
+const BACKDROP_BG: Color = Color::Rgb(17, 17, 27); // crust    #11111b
 
 /// Sidebar width in cells: a quarter of the terminal, clamped so the plot
 /// always keeps at least 20 columns (shared by layout and mouse mapping).
@@ -271,10 +273,11 @@ impl App {
 
 /// Surface colors for the UI.
 ///
-/// With `transparent = true` (config `[theme] transparent` or the CLI's
-/// `--transparent`), every painted surface falls back to the terminal's own
-/// background — wallpaper, blur, or opacity shows through. The floating help
-/// card stays solid so the plot can't bleed through its text.
+/// Transparent by default: every painted surface falls back to the
+/// terminal's own background — wallpaper, blur, or opacity shows through.
+/// Set `transparent = false` (config `[theme]` or `graphrat --opaque`) to
+/// paint the layered Catppuccin Mocha palette instead. The floating help
+/// card stays solid either way so the plot can't bleed through its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     /// Paint no surfaces; let the terminal background show through.
@@ -290,9 +293,11 @@ pub struct Theme {
 }
 
 impl Default for Theme {
+    /// Transparent by default: the terminal's background (wallpaper, blur,
+    /// opacity) is part of the look; painted surfaces would cover it.
     fn default() -> Self {
         Self {
-            transparent: false,
+            transparent: true,
             canvas_bg: CANVAS_BG,
             panel_bg: PANEL_BG,
             bar_bg: BAR_BG,
@@ -1840,7 +1845,8 @@ mod tests {
 
     #[test]
     fn sidebar_selection_highlight_and_swatches() {
-        let mut app = App::default();
+        // Solid palette: this test asserts the painted selection highlight.
+        let mut app = App::default().with_theme(Theme::default().with_transparent(false));
         app.add_expression("x^2").unwrap();
         app.selected = 1;
         let buf = render_to_buffer(&mut app, 100, 24);
@@ -1862,7 +1868,8 @@ mod tests {
 
     #[test]
     fn tick_labels_carry_canvas_halo() {
-        let mut app = App::default();
+        // Solid palette: the halo is the painted canvas color.
+        let mut app = App::default().with_theme(Theme::default().with_transparent(false));
         let buf = render_to_buffer(&mut app, 100, 24);
         let l = compute_layout(Rect::new(0, 0, 100, 24));
         // Digit cells (tick labels) inside the plot sit on the canvas halo,
@@ -1885,10 +1892,12 @@ mod tests {
 
     #[test]
     fn help_modal_renders_backdrop_and_card() {
+        // Solid palette: this test asserts the painted backdrop.
         let mut app = App {
             help_visible: true,
             ..Default::default()
         };
+        app.theme = Theme::default().with_transparent(false);
         let buf = render_to_buffer(&mut app, 100, 24);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("graphrat help"), "help card title rendered");
@@ -1917,7 +1926,9 @@ mod tests {
     #[test]
     fn theme_defaults_match_palette_constants() {
         let t = Theme::default();
-        assert!(!t.transparent);
+        assert!(t.transparent, "transparent is the default");
+        // Palette constants match the solid (opaque) rendering.
+        let t = t.with_transparent(false);
         assert_eq!(t.canvas(), CANVAS_BG);
         assert_eq!(t.sidebar(), PANEL_BG);
         assert_eq!(t.bar(), BAR_BG);

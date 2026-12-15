@@ -158,6 +158,11 @@ fn three_curves() -> App {
     app
 }
 
+/// Three demo curves on the solid palette — the ANSI showcase paints surfaces.
+fn three_curves_solid() -> App {
+    three_curves().with_theme(Theme::default().with_transparent(false))
+}
+
 /// Plot inner rect for a WIDTH x HEIGHT frame (header + sidebar + borders).
 fn plot_inner() -> Rect {
     compute_layout(Rect::new(0, 0, WIDTH, HEIGHT)).plot_inner
@@ -281,11 +286,12 @@ fn main() {
         }
         Some("ansi") => {
             // Full-color showcase: the same states rendered with the real
-            // palette (24-bit ANSI). Pipe through `less -R` or view directly.
-            let mut app = three_curves();
+            // palette (24-bit ANSI, solid theme). Pipe through `less -R` or
+            // view directly.
+            let mut app = three_curves_solid();
             print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
             // Trace in action: click the sin(x) peak, snapped readout visible.
-            let mut app = three_curves();
+            let mut app = three_curves_solid();
             let mut term = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("test backend");
             term.draw(|f| render(&mut app, f)).expect("draw");
             let inner = plot_inner();
@@ -296,23 +302,24 @@ fn main() {
             click(&mut app, col, row);
             print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
             // Help modal over the plot.
-            let mut app = three_curves();
+            let mut app = three_curves_solid();
             app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
             print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
             // Wide layout with a fourth curve.
-            let mut app = three_curves();
+            let mut app = three_curves_solid();
             app.add_expression("2^x").expect("2^x");
             print!("{}", render_ansi(&mut app, 140, 36));
         }
         Some("transparent") => {
             // Transparent + custom-palette showcase (view with `less -R`).
-            // Frame 1: transparent mode — surfaces fall back to the terminal
+            // Frame 1: the default look — surfaces fall back to the terminal
             // default, so a wallpaper/blur/opacity terminal shows through.
-            let mut app = three_curves().with_theme(Theme::default().with_transparent(true));
+            let mut app = three_curves();
             print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
-            // Frame 2: help modal in transparent mode — no backdrop dimming,
-            // but the card stays solid so curves can't bleed through.
-            let mut app = three_curves().with_theme(Theme::default().with_transparent(true));
+            // Frame 2: help modal in the default transparent mode — no
+            // backdrop dimming, but the card stays solid so curves can't
+            // bleed through.
+            let mut app = three_curves();
             app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
             print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
             // Frame 3: custom palette — the same knobs a [theme] config
