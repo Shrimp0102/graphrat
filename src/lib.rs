@@ -385,6 +385,9 @@ pub struct App {
     /// Angle unit for circular trig functions (`m` toggles, Desmos parity).
     /// Mirrored into the parser's thread-local mode on every change.
     pub angle_mode: parser::AngleMode,
+    /// `t`: Desmos-style value table overlay (right-anchored panel in the
+    /// plot area listing x and f(x) for the visible curves).
+    pub table_visible: bool,
     /// User-defined variables: name → rhs source (`a = 3`).
     pub user_vars: BTreeMap<String, String>,
     /// User-defined functions: name → (parameter, body source) (`g(x) = x^2`).
@@ -543,6 +546,7 @@ impl App {
             drag: None,
             markers_ascii: false,
             angle_mode: parser::AngleMode::Radians,
+            table_visible: false,
             user_vars: BTreeMap::new(),
             user_funcs: BTreeMap::new(),
             undo_stack: Vec::new(),
@@ -1294,6 +1298,10 @@ impl App {
                 });
                 Action::Continue
             }
+            (KeyModifiers::NONE, KeyCode::Char('t')) => {
+                self.table_visible = !self.table_visible;
+                Action::Continue
+            }
             // M4 slider parameters: [ / ] nudge the active parameter of the
             // selected curve, , / . switch to the previous/next one.
             (KeyModifiers::NONE, KeyCode::Char('[')) => {
@@ -1862,6 +1870,9 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     render_header(app, frame, layout.header);
     render_sidebar(app, frame, layout.sidebar);
     render_plot(frame, layout.plot, app);
+    if app.table_visible {
+        render_table(app, frame, layout.plot_inner);
+    }
     render_status(app, frame, layout.status);
     if app.help_visible {
         render_help(app, frame);
@@ -3380,6 +3391,86 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
 /// modal), clamped so it always fits the terminal. In transparent mode the
 /// backdrop is skipped and the card stays solid so the plot can't bleed
 /// through its text.
+/// Format one table cell: compact scientific notation for extremes,
+/// "-" for undefined/non-function values.
+fn table_cell(v: f64) -> String {
+    if !v.is_finite() {
+        "-".to_string()
+    } else if v.abs() >= 1e6 || (v.abs() < 1e-4 && v != 0.0) {
+        format!("{:.2e}", v)
+    } else {
+        fmt_num(v)
+    }
+}
+
+/// `t`: Desmos-style value table — an opaque right-anchored panel inside the
+/// plot area listing x and f(x) for the visible curves. Rows step x by 1
+/// starting at ceil(x_min), so panning/zooming re-frames the table for free.
+/// Curves that are not functions of x (polar, parametric, implicit, ...)
+/// show "-" in their column.
+fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
+    if plot.width < 24 || plot.height < 6 {
+        return;
+    }
+    const X_W: u16 = 9;
+    const COL_W: u16 = 11;
+    let visible: Vec<&Curve> = app.curves.iter().filter(|c| c.visible).collect();
+    if visible.is_empty() {
+        return;
+    }
+    // Cap columns to what fits beside the x column.
+    let cap = ((plot.width.saturating_sub(X_W + 6)) / (COL_W + 1)).max(1) as usize;
+    let cols: Vec<&Curve> = visible.into_iter().take(cap).collect();
+    let width = X_W + cols.len() as u16 * (COL_W + 1) + 4;
+    let area = Rect::new(
+        plot.x + plot.width.saturating_sub(width),
+        plot.y,
+        width,
+        plot.height,
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_COLOR))
+        .style(Style::default().bg(app.theme.card()))
+        .title(Line::from(" table (t) ").centered());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+
+    // Header: x + one colored column per curve.
+    let mut spans = vec![Span::styled(
+        format!("{:>w$}", "x", w = X_W as usize),
+        Style::default().fg(DIM_TEXT),
+    )];
+    for c in &cols {
+        let label = truncate_chars(&display_expr(&c.input), COL_W as usize);
+        spans.push(Span::styled(
+            format!(" {:>w$}", label, w = COL_W as usize),
+            Style::default().fg(c.color),
+        ));
+    }
+    let mut lines = vec![Line::from(spans)];
+
+    // Rows: x steps by 1 from ceil(x_min).
+    let vp = &app.viewport;
+    let mut x = vp.x_min.ceil();
+    for _ in 1..inner.height {
+        let mut row = vec![Span::raw(format!("{:>w$}", fmt_num(x), w = X_W as usize))];
+        for c in &cols {
+            let cell = match c.point_at(x) {
+                Some((_, y)) => table_cell(y),
+                None => "-".to_string(),
+            };
+            row.push(Span::raw(format!(" {:>w$}", cell, w = COL_W as usize)));
+        }
+        lines.push(Line::from(row));
+        x += 1.0;
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn render_help(app: &App, frame: &mut Frame) {
     let area = frame.area();
     // Backdrop dims everything behind the modal so it pops (skipped in
@@ -3457,6 +3548,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  [1, 2, 7]   data list · y~mx+b fits the last list"),
         item("  y=ax^2      single letters are sliders"),
         item("  [ ] adjust ±0.1 · a animate · , . switch parameter"),
+        item("  t value table (right panel)"),
         item("  ◇ root · ◆ intersection (marked automatically)"),
         Line::from(""),
         section(" Session"),
@@ -5739,6 +5831,31 @@ unknown = 42
         app2.toggle_animation();
         assert!(app2.animation.is_none());
         assert_eq!(app2.status_note.as_deref(), Some("no parameter to animate"));
+    }
+
+    #[test]
+    fn table_toggle_and_render() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("y=x^2").expect("add");
+        assert!(!app.table_visible);
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(app.table_visible);
+        // Renders without panicking; the panel title appears near the top.
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let found = (0..6).any(|row| {
+            let mut s = String::new();
+            for col in 0..80 {
+                if let Some(c) = buf.cell((col, row)) {
+                    s.push(c.symbol().chars().next().unwrap_or(' '));
+                }
+            }
+            s.contains("table")
+        });
+        assert!(found, "table title rendered");
+        // Toggling again hides it.
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(!app.table_visible);
     }
 
     #[test]
