@@ -6,6 +6,7 @@
 //! a terminal.
 
 pub mod parser;
+pub mod pretty;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -1680,36 +1681,78 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     let selected = app.selected.min(n.saturating_sub(1));
     // Reserve the last row for the add affordance.
     let list_h = inner.height.saturating_sub(1) as usize;
-    // Window the list so the selected row is always visible.
-    let start = if n <= list_h {
+    let max_w = usize::from(inner.width).saturating_sub(4);
+    // Build display rows for every curve. Pretty rendering can span multiple
+    // lines (stacked fractions, big-operator bounds); continuation lines are
+    // indented under their curve's swatch row.
+    struct Row {
+        curve: usize,
+        text: String,
+        first: bool,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    if n == 0 {
+        rows.push(Row {
+            curve: usize::MAX,
+            text: " (no expressions yet)".to_string(),
+            first: true,
+        });
+    }
+    for (i, curve) in app.curves.iter().enumerate() {
+        let disp = if max_w >= 8 {
+            pretty::curve_lines(&curve.kind, &curve.input)
+        } else {
+            vec![display_expr(&curve.input)]
+        };
+        for (j, l) in disp.into_iter().enumerate() {
+            rows.push(Row {
+                curve: i,
+                text: l,
+                first: j == 0,
+            });
+        }
+    }
+    // Window the rows so the selected curve's first row is always visible.
+    let sel_row = rows
+        .iter()
+        .rposition(|r| r.curve == selected && r.first)
+        .unwrap_or(0);
+    let start = if rows.len() <= list_h {
         0
     } else {
-        selected
+        sel_row
             .saturating_sub(list_h.saturating_sub(1))
-            .min(n - list_h)
+            .min(rows.len() - list_h)
     };
     let mut lines: Vec<Line> = Vec::with_capacity(list_h + 2);
-    if n == 0 {
-        lines.push(Line::from(Span::styled(
-            " (no expressions yet)",
-            Style::default().fg(DIM_TEXT),
-        )));
-    }
-    for (i, curve) in app.curves.iter().enumerate().skip(start).take(list_h) {
-        let is_sel = i == app.selected;
+    for row in rows.iter().skip(start).take(list_h) {
+        let is_sel = row.curve == selected && row.first;
         // Selection highlight: full-row bg when opaque; in transparent mode
         // select() is None and bold text carries the selection instead.
         let sel_bg = app.theme.select().unwrap_or(Color::Reset);
         let base = Style::default().bg(if is_sel { sel_bg } else { Color::Reset });
-        // Visibility swatch: filled dot when shown, hollow when hidden.
-        let swatch = if curve.visible { '●' } else { '○' };
-        let swatch_style = (if curve.visible {
-            Style::default().fg(curve.color)
+        // Visibility swatch on the first row; continuation lines indent under
+        // the swatch column so stacked blocks stay attached to their curve.
+        let (swatch, swatch_style) = if row.first {
+            let sw = if row.curve == usize::MAX {
+                ' '
+            } else if app.curves[row.curve].visible {
+                '●'
+            } else {
+                '○'
+            };
+            let st = (if row.curve != usize::MAX && app.curves[row.curve].visible {
+                Style::default().fg(app.curves[row.curve].color)
+            } else {
+                Style::default().fg(DIM_TEXT)
+            })
+            .patch(base);
+            (sw, st)
         } else {
-            Style::default().fg(DIM_TEXT)
-        })
-        .patch(base);
-        let text_style = (if !curve.visible {
+            (' ', base)
+        };
+        let curve = app.curves.get(row.curve);
+        let text_style = (if row.curve == usize::MAX || curve.is_some_and(|c| !c.visible) {
             Style::default().fg(DIM_TEXT)
         } else if is_sel {
             Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD)
@@ -1718,10 +1761,7 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         })
         .patch(base);
         // Display form first (pi -> π, theta -> θ), then truncate.
-        let expr = truncate_chars(
-            &display_expr(&curve.input),
-            usize::from(inner.width).saturating_sub(4),
-        );
+        let expr = truncate_chars(&row.text, max_w);
         let expr_len = expr.chars().count() as u16;
         let mut spans = vec![
             Span::styled(format!(" {swatch} "), swatch_style),

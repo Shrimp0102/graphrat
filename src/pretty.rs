@@ -1,0 +1,627 @@
+//! Desmos-style display rendering of parsed expressions.
+//!
+//! Turns an [`Expr`] tree into display lines: stacked fractions, big-operator
+//! symbols with bounds (∑ ∏ ∫), superscript exponents, Greek letters, and
+//! Unicode operators (· − ≤ ≥ ≠). Purely for display — parsing and evaluation
+//! always use the raw input text.
+//!
+//! The renderer builds small rectangular text blocks (`Blk`) and combines
+//! them with horizontal stacking and centering, so a fraction nested inside
+//! a sum nested inside a product all align correctly.
+
+use crate::parser::{CmpOp, Expr, Parsed};
+
+/// A rectangular block of display lines. Lines may be ragged on the right;
+/// combinators pad as needed.
+#[derive(Debug, Clone, PartialEq)]
+struct Blk {
+    lines: Vec<String>,
+}
+
+impl Blk {
+    fn text(s: &str) -> Blk {
+        Blk {
+            lines: vec![s.to_string()],
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.lines
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn height(&self) -> usize {
+        self.lines.len()
+    }
+}
+
+fn pad_right(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n >= w {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(w - n))
+    }
+}
+
+/// Center a string within width `w`.
+fn center_str(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n >= w {
+        s.to_string()
+    } else {
+        let left = (w - n) / 2;
+        format!("{}{}{}", " ".repeat(left), s, " ".repeat(w - n - left))
+    }
+}
+
+/// Stack two blocks side by side, vertically centering the shorter one.
+fn hstack(a: &Blk, b: &Blk, gap: &str) -> Blk {
+    let wa = a.width();
+    let h = a.height().max(b.height());
+    let oa = (h - a.height()) / 2;
+    let ob = (h - b.height()) / 2;
+    let mut lines = Vec::with_capacity(h);
+    for i in 0..h {
+        let la = if (oa..oa + a.height()).contains(&i) {
+            pad_right(&a.lines[i - oa], wa)
+        } else {
+            " ".repeat(wa)
+        };
+        let lb = if (ob..ob + b.height()).contains(&i) {
+            &b.lines[i - ob]
+        } else {
+            ""
+        };
+        lines.push(format!("{la}{gap}{lb}"));
+    }
+    Blk { lines }
+}
+
+/// Center every line of `b` within width `w`.
+fn center_lines(b: &Blk, w: usize) -> Vec<String> {
+    b.lines.iter().map(|l| center_str(l, w)).collect()
+}
+
+/// Stacked fraction: numerator over a horizontal bar over denominator.
+fn fraction(num: &Blk, den: &Blk) -> Blk {
+    let w = num.width().max(den.width()).max(1);
+    let mut lines = center_lines(num, w);
+    lines.push("─".repeat(w));
+    lines.extend(center_lines(den, w));
+    Blk { lines }
+}
+
+/// Wrap a block in parentheses (first line gets `(`, last gets `)`).
+fn parens(b: &Blk) -> Blk {
+    let w = b.width();
+    let last = b.height() - 1;
+    let lines = b
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let open = if i == 0 { "(" } else { "" };
+            let close = if i == last { ")" } else { "" };
+            format!("{open}{}{close}", pad_right(l, w))
+        })
+        .collect();
+    Blk { lines }
+}
+
+/// Precedence for parenthesization decisions (higher binds tighter).
+fn prec(e: &Expr) -> u8 {
+    match e {
+        Expr::Add(..) | Expr::Sub(..) => 1,
+        Expr::Mul(..) | Expr::Div(..) | Expr::Neg(..) => 2,
+        Expr::Pow(..) | Expr::Fact(..) | Expr::Percent(..) => 3,
+        Expr::Num(..)
+        | Expr::Var(..)
+        | Expr::Call(..)
+        | Expr::Sum { .. }
+        | Expr::Integral { .. }
+        | Expr::Prod { .. }
+        | Expr::Deriv { .. }
+        | Expr::ListLit(..) => 4,
+    }
+}
+
+/// Render `e`, wrapping it in parentheses when its precedence is below
+/// `min_prec`.
+fn child(e: &Expr, min_prec: u8) -> Blk {
+    let b = expr_block(e);
+    if prec(e) < min_prec {
+        parens(&b)
+    } else {
+        b
+    }
+}
+
+/// Superscript mapping for exponents that can be rendered inline.
+fn superscript(s: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in s.chars() {
+        let su = match c {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            '9' => '⁹',
+            '+' => '⁺',
+            '-' => '⁻',
+            'n' => 'ⁿ',
+            _ => return None,
+        };
+        out.push(su);
+    }
+    Some(out)
+}
+
+/// Subscript mapping for log bases and similar.
+fn subscript(s: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in s.chars() {
+        let su = match c {
+            '0' => '₀',
+            '1' => '₁',
+            '2' => '₂',
+            '3' => '₃',
+            '4' => '₄',
+            '5' => '₅',
+            '6' => '₆',
+            '7' => '₇',
+            '8' => '₈',
+            '9' => '₉',
+            'a' => 'ₐ',
+            'e' => 'ₑ',
+            'h' => 'ₕ',
+            'k' => 'ₖ',
+            'l' => 'ₗ',
+            'm' => 'ₘ',
+            'n' => 'ₙ',
+            'o' => 'ₒ',
+            'p' => 'ₚ',
+            'r' => 'ᵣ',
+            's' => 'ₛ',
+            't' => 'ₜ',
+            'x' => 'ₓ',
+            _ => return None,
+        };
+        out.push(su);
+    }
+    Some(out)
+}
+
+/// Greek letters and constants for display (Desmos shows symbols, not words).
+fn display_name(name: &str) -> String {
+    match name {
+        "alpha" => "α".into(),
+        "beta" => "β".into(),
+        "gamma" => "γ".into(),
+        "delta" => "δ".into(),
+        "epsilon" => "ε".into(),
+        "zeta" => "ζ".into(),
+        "eta" => "η".into(),
+        "theta" => "θ".into(),
+        "iota" => "ι".into(),
+        "kappa" => "κ".into(),
+        "lambda" => "λ".into(),
+        "mu" => "μ".into(),
+        "nu" => "ν".into(),
+        "xi" => "ξ".into(),
+        "rho" => "ρ".into(),
+        "sigma" => "σ".into(),
+        "tau" => "τ".into(),
+        "upsilon" => "υ".into(),
+        "phi" => "φ".into(),
+        "chi" => "χ".into(),
+        "psi" => "ψ".into(),
+        "omega" => "ω".into(),
+        "pi" => "π".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Number formatting for display: integers stay integers, fractions get up
+/// to four decimals with trailing zeros trimmed (Desmos-style).
+fn fmt_num(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "∞".into() } else { "−∞".into() };
+    }
+    if n == n.trunc() && n.abs() < 1e15 {
+        format!("{:.0}", n)
+    } else {
+        let s = format!("{:.4}", n);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn cmp_sym(op: CmpOp) -> &'static str {
+    match op {
+        CmpOp::Lt => "<",
+        CmpOp::Le => "≤",
+        CmpOp::Gt => ">",
+        CmpOp::Ge => "≥",
+        CmpOp::Ne => "≠",
+    }
+}
+
+/// Render an expression as a (possibly multi-line) display block.
+fn expr_block(e: &Expr) -> Blk {
+    match e {
+        Expr::Num(n) => Blk::text(&fmt_num(*n)),
+        Expr::Var(name) => Blk::text(&display_name(name)),
+        Expr::Neg(a) => {
+            let mut b = child(a, 2);
+            // Prepend − to the first line.
+            if let Some(first) = b.lines.first_mut() {
+                *first = format!("−{first}");
+            }
+            b
+        }
+        Expr::Add(a, b) => hstack(&child(a, 1), &child(b, 1), " + "),
+        Expr::Sub(a, b) => hstack(&child(a, 1), &child(b, 2), " − "),
+        Expr::Mul(a, b) => {
+            // Desmos juxtaposes a numeric coefficient with a variable
+            // (2x); everything else gets an explicit middot.
+            let juxtapose =
+                matches!(**a, Expr::Num(_)) && matches!(**b, Expr::Var(_) | Expr::Fact(_));
+            if juxtapose {
+                hstack(&child(a, 3), &child(b, 3), "")
+            } else {
+                hstack(&child(a, 2), &child(b, 2), "·")
+            }
+        }
+        Expr::Div(a, b) => {
+            // The bar itself provides the grouping — Desmos does not add
+            // redundant parentheses inside stacked fractions.
+            fraction(&expr_block(a), &expr_block(b))
+        }
+        Expr::Pow(a, b) => {
+            let base = child(a, 3);
+            // Try an inline superscript exponent for single-line exponents;
+            // otherwise fall back to a single-line base^(exp) — never stack a
+            // fraction inside an exponent.
+            let exp_blk = expr_block(b);
+            let sup = if exp_blk.height() == 1 {
+                superscript(&exp_blk.lines[0])
+            } else {
+                None
+            };
+            match sup {
+                Some(sup) => {
+                    let mut b2 = base;
+                    if let Some(last) = b2.lines.last_mut() {
+                        *last = format!("{last}{sup}");
+                    }
+                    b2
+                }
+                None => Blk::text(&format!("{}^({})", base.lines.join(""), inline(b))),
+            }
+        }
+        Expr::Call(name, args) => call_block(name, args),
+        Expr::Fact(a) => {
+            let mut b = child(a, 3);
+            if let Some(last) = b.lines.last_mut() {
+                last.push('!');
+            }
+            b
+        }
+        Expr::Percent(a) => {
+            let mut b = child(a, 3);
+            if let Some(last) = b.lines.last_mut() {
+                last.push('%');
+            }
+            b
+        }
+        Expr::Sum { var, from, to, body } => big_operator("∑", var, from, to, body),
+        Expr::Prod { var, from, to, body } => big_operator("∏", var, from, to, body),
+        Expr::Integral { var: _, from, to, body } => {
+            // ∫ with bounds stacked around the symbol, body to the right.
+            let f = inline(from);
+            let t = inline(to);
+            let w = "∫".chars().count().max(f.chars().count()).max(t.chars().count());
+            let left = Blk {
+                lines: vec![center_str(&t, w), "∫".to_string(), center_str(&f, w)],
+            };
+            hstack(&left, &expr_block(body), " ")
+        }
+        Expr::Deriv { var, body } => {
+            // Leibniz fraction d/dx followed by the body.
+            let frac = fraction(&Blk::text("d"), &Blk::text(&format!("d{var}")));
+            hstack(&frac, &expr_block(body), " ")
+        }
+        Expr::ListLit(items) => {
+            let parts: Vec<String> = items.iter().map(inline).collect();
+            Blk::text(&format!("[{}]", parts.join(", ")))
+        }
+    }
+}
+
+/// ∑/∏ with index bounds stacked around the symbol.
+fn big_operator(sym: &str, var: &str, from: &Expr, to: &Expr, body: &Expr) -> Blk {
+    let f = format!("{var}={}", inline(from));
+    let t = inline(to);
+    let w = sym.chars().count().max(f.chars().count()).max(t.chars().count());
+    let left = Blk {
+        lines: vec![center_str(&t, w), sym.to_string(), center_str(&f, w)],
+    };
+    hstack(&left, &expr_block(body), " ")
+}
+
+fn call_block(name: &str, args: &[Expr]) -> Blk {
+    match (name, args) {
+        ("sqrt", [a]) => {
+            // √x for atoms, √(x+1) otherwise.
+            let atom = matches!(a, Expr::Num(_) | Expr::Var(_));
+            if atom {
+                Blk::text(&format!("√{}", inline(a)))
+            } else {
+                Blk::text(&format!("√({})", inline(a)))
+            }
+        }
+        ("abs", [a]) => {
+            let atom = matches!(a, Expr::Num(_) | Expr::Var(_));
+            if atom {
+                Blk::text(&format!("|{}|", inline(a)))
+            } else {
+                Blk::text(&format!("|({})|", inline(a)))
+            }
+        }
+        ("log", [base, x]) => {
+            let b = inline(base);
+            match subscript(&b) {
+                Some(sub) => Blk::text(&format!("log{sub}({})", inline(x))),
+                None => Blk::text(&format!("log({b}, {})", inline(x))),
+            }
+        }
+        _ => {
+            let parts: Vec<String> = args.iter().map(inline).collect();
+            Blk::text(&format!("{name}({})", parts.join(", ")))
+        }
+    }
+}
+
+/// Single-line inline rendering, used where stacked blocks cannot appear
+/// (list items, constraint checks, point coordinates, big-operator bounds).
+fn inline(e: &Expr) -> String {
+    match e {
+        Expr::Div(a, b) => format!("({}/{})", inline(a), inline(b)),
+        Expr::Neg(a) => {
+            let s = inline(a);
+            if prec(a) < 2 {
+                format!("−({s})")
+            } else {
+                format!("−{s}")
+            }
+        }
+        Expr::Pow(a, b) => {
+            let base = inline(a);
+            let exp = inline(b);
+            match superscript(&exp) {
+                Some(sup) => format!("{base}{sup}"),
+                None => format!("{base}^({exp})"),
+            }
+        }
+        Expr::Sum { var, from, to, body } => {
+            format!("sum({var}={}..{}, {})", inline(from), inline(to), inline(body))
+        }
+        Expr::Prod { var, from, to, body } => {
+            format!("prod({var}={}..{}, {})", inline(from), inline(to), inline(body))
+        }
+        Expr::Integral { var, body, from, to } => {
+            format!("int({}, {var}, {}, {})", inline(body), inline(from), inline(to))
+        }
+        Expr::Deriv { var, body } => format!("d/d{var}({})", inline(body)),
+        other => expr_block(other).lines.join(""),
+    }
+}
+
+/// Render a parsed curve as display lines. Falls back to the raw input text
+/// for forms that do not pretty-render faithfully (implicit curves, data
+/// lists, regressions).
+pub fn curve_lines(parsed: &Parsed, fallback: &str) -> Vec<String> {
+    match parsed {
+        Parsed::Explicit(e) => expr_block(e).lines,
+        Parsed::Polar(e) => hstack(&Blk::text("r ="), &expr_block(e), " ").lines,
+        Parsed::Point(x, y) => vec![format!("({}, {})", inline(x), inline(y))],
+        Parsed::Parametric(x, y) => {
+            let inner = hstack(&expr_block(x), &expr_block(y), ", ");
+            parens(&inner).lines
+        }
+        Parsed::Inequality(l, op, r) => {
+            let gap = format!(" {} ", cmp_sym(*op));
+            hstack(&expr_block(l), &expr_block(r), &gap).lines
+        }
+        Parsed::Constrained(inner, c) => {
+            let mut lines = curve_lines(inner, fallback);
+            let checks: Vec<String> = c
+                .checks
+                .iter()
+                .map(|(l, op, r)| format!("{} {} {}", inline(l), cmp_sym(*op), inline(r)))
+                .collect();
+            if let Some(last) = lines.last_mut() {
+                *last = format!("{last}  {{{}}}", checks.join(", "));
+            }
+            lines
+        }
+        Parsed::Implicit(_) | Parsed::List(_) | Parsed::Regression(_) => {
+            vec![fallback.to_string()]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_curve;
+
+    fn lines_of(src: &str) -> Vec<String> {
+        let p = parse_curve(src).expect(src);
+        curve_lines(&p, src)
+    }
+
+    #[test]
+    fn stacked_fraction() {
+        // The bar groups — no redundant parentheses (Desmos style).
+        assert_eq!(lines_of("(x+1)/(x-1)"), vec!["x + 1", "─────", "x − 1"]);
+        assert_eq!(lines_of("1/2"), vec!["1", "─", "2"]);
+        assert_eq!(lines_of("1/(x+1)"), vec!["  1  ", "─────", "x + 1"]);
+    }
+
+    #[test]
+    fn fraction_in_product() {
+        // (1/2)x — fraction stacked, middot between.
+        let l = lines_of("(1/2)x");
+        assert_eq!(l.len(), 3);
+        assert!(l[1].contains("─"));
+    }
+
+    #[test]
+    fn superscripts() {
+        assert_eq!(lines_of("x^2"), vec!["x²"]);
+        assert_eq!(lines_of("x^3"), vec!["x³"]);
+        // Non-mappable exponents fall back to ^(exp).
+        assert_eq!(lines_of("x^(a+b)"), vec!["x^(a + b)"]);
+        assert_eq!(lines_of("(x+1)^2"), vec!["(x + 1)²"]);
+    }
+
+    #[test]
+    fn greek_letters() {
+        assert_eq!(lines_of("alpha*x"), vec!["α·x"]);
+        // phi is the parser's alias for theta; both display as θ.
+        assert_eq!(lines_of("r = 2*phi"), vec!["r = 2θ"]);
+        assert_eq!(lines_of("r = 2*phi"), lines_of("r = 2*θ"));
+        assert_eq!(lines_of("2*pi"), vec!["2π"]);
+    }
+
+    #[test]
+    fn sum_block() {
+        let l = lines_of("sum(k=1..4, k^2)");
+        assert_eq!(l.len(), 3);
+        assert!(l[0].contains("4"));
+        assert!(l[1].starts_with('∑'));
+        assert_eq!(l[2].trim(), "k=1");
+        assert!(l.iter().any(|x| x.contains("k²")));
+    }
+
+    #[test]
+    fn product_block() {
+        let l = lines_of("prod(k=1..4, k)");
+        assert!(l[1].starts_with('∏'));
+        assert_eq!(l[2].trim(), "k=1");
+    }
+
+    #[test]
+    fn integral_block() {
+        let l = lines_of("int(x^2, x, 0, 1)");
+        assert_eq!(l.len(), 3);
+        assert!(l[0].contains("1"));
+        assert!(l[1].starts_with('∫'));
+        assert!(l[2].contains("0"));
+        assert!(l.iter().any(|x| x.contains("x²")));
+    }
+
+    #[test]
+    fn derivative_fraction() {
+        let l = lines_of("d/dx(x^2)");
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0].trim(), "d");
+        assert!(l[1].starts_with('─'));
+        assert_eq!(l[2].trim(), "dx");
+        assert!(l.iter().any(|x| x.contains("x²")));
+    }
+
+    #[test]
+    fn radicals_and_abs() {
+        assert_eq!(lines_of("sqrt(x)"), vec!["√x"]);
+        assert_eq!(lines_of("sqrt(x+1)"), vec!["√(x + 1)"]);
+        assert_eq!(lines_of("abs(x)"), vec!["|x|"]);
+        assert_eq!(lines_of("abs(x+1)"), vec!["|(x + 1)|"]);
+        // The √ symbol parses too.
+        assert_eq!(lines_of("√x"), vec!["√x"]);
+    }
+
+    #[test]
+    fn factorial_and_percent() {
+        assert_eq!(lines_of("5!"), vec!["5!"]);
+        assert_eq!(lines_of("50%"), vec!["50%"]);
+        assert_eq!(lines_of("(x+1)!"), vec!["(x + 1)!"]);
+    }
+
+    #[test]
+    fn forms_and_fallbacks() {
+        assert_eq!(lines_of("(2, 3)"), vec!["(2, 3)"]);
+        assert_eq!(lines_of("r = cos(theta)"), vec!["r = cos(θ)"]);
+        assert_eq!(lines_of("(cos(t), sin(t))"), vec!["(cos(t), sin(t))"]);
+        assert_eq!(lines_of("x <= 3"), vec!["x ≤ 3"]);
+        assert_eq!(lines_of("x > 2"), vec!["x > 2"]);
+        // Implicit curves fall back to the raw input.
+        let p = parse_curve("x^2+y^2=25").unwrap();
+        assert_eq!(curve_lines(&p, "x^2+y^2=25"), vec!["x^2+y^2=25"]);
+    }
+
+    #[test]
+    fn constrained_appends_restriction() {
+        let l = lines_of("x^2 {x >= 0}");
+        assert!(l[0].contains("x²"));
+        assert!(l.last().unwrap().contains("{x ≥ 0}"));
+    }
+
+    #[test]
+    fn unary_minus_and_parens() {
+        assert_eq!(lines_of("-x"), vec!["−x"]);
+        assert_eq!(lines_of("-(x+1)"), vec!["−(x + 1)"]);
+        assert_eq!(lines_of("2*-3"), vec!["2·−3"]);
+        assert_eq!(lines_of("x+1"), vec!["x + 1"]);
+        assert_eq!(lines_of("x-alpha"), vec!["x − α"]);
+    }
+
+    #[test]
+    fn list_literal_inline() {
+        assert_eq!(lines_of("mean([1, 2, 3])"), vec!["mean([1, 2, 3])"]);
+    }
+
+    #[test]
+    fn log_base_subscript() {
+        assert_eq!(lines_of("log(2, 8)"), vec!["log₂(8)"]);
+        assert_eq!(lines_of("log(a + b, 8)"), vec!["log(a + b, 8)"]);
+    }
+
+    #[test]
+    fn number_formatting() {
+        assert_eq!(fmt_num(2.0), "2");
+        assert_eq!(fmt_num(-3.5), "-3.5");
+        assert_eq!(fmt_num(0.333333), "0.3333");
+        assert_eq!(fmt_num(f64::NAN), "NaN");
+        assert_eq!(fmt_num(f64::INFINITY), "∞");
+    }
+
+    #[test]
+    fn nested_fraction_in_sum() {
+        // sum(k=1..3, 1/k^2) — fraction inside the body, bounds around ∑.
+        let l = lines_of("sum(k=1..3, 1/k^2)");
+        assert_eq!(l.len(), 3);
+        assert!(l.iter().any(|x| x.contains("∑")));
+        assert!(l.iter().any(|x| x.contains("─")));
+        assert!(l.iter().any(|x| x.contains("k²")));
+    }
+
+    #[test]
+    fn juxtaposed_coefficient() {
+        assert_eq!(lines_of("2x"), vec!["2x"]);
+        assert_eq!(lines_of("2*x"), vec!["2x"]);
+        assert_eq!(lines_of("x*alpha"), vec!["x·α"]);
+    }
+}
