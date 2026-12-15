@@ -284,10 +284,8 @@ impl App {
 
 /// Render the whole UI: sidebar, plot area, and status bar.
 pub fn render(app: &App, frame: &mut Frame) {
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)])
-        .split(frame.area());
-    let body = Layout::horizontal([Constraint::Length(26), Constraint::Min(0)])
-        .split(chunks[1]);
+    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(frame.area());
+    let body = Layout::horizontal([Constraint::Length(26), Constraint::Min(0)]).split(chunks[1]);
 
     render_sidebar(frame, body[0], app);
     render_plot(frame, body[1], app);
@@ -456,16 +454,12 @@ fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
                     let x = vp.x_min + vp.x_span() * (i as f64) / (samples as f64);
                     let y = parser::eval(&curve.expr, x);
                     if let Some((px, py)) = prev {
-                        let clipped = if y.is_finite()
-                            && py.is_finite()
-                            && (y - py).abs() < jump_limit
-                        {
-                            clip_segment(
-                                px, py, x, y, vp.x_min, vp.x_max, vp.y_min, vp.y_max,
-                            )
-                        } else {
-                            None
-                        };
+                        let clipped =
+                            if y.is_finite() && py.is_finite() && (y - py).abs() < jump_limit {
+                                clip_segment(px, py, x, y, vp.x_min, vp.x_max, vp.y_min, vp.y_max)
+                            } else {
+                                None
+                            };
                         if let Some((cx1, cy1, cx2, cy2)) = clipped {
                             ctx.draw(&CanvasLine {
                                 x1: cx1,
@@ -489,7 +483,10 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
         let mut spans = vec![Span::raw(" > "), Span::raw(app.input_buffer.clone())];
         match &app.last_error {
             Some(err) => spans.push(Span::styled(format!("   ERR: {err}"), Color::Red)),
-            None => spans.push(Span::styled("   (Enter commits · Esc cancels)", Color::DarkGray)),
+            None => spans.push(Span::styled(
+                "   (Enter commits · Esc cancels)",
+                Color::DarkGray,
+            )),
         }
         Line::from(spans)
     } else {
@@ -531,10 +528,7 @@ fn render_help(frame: &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{
-        backend::TestBackend,
-        buffer::Buffer,
-    };
+    use ratatui::{backend::TestBackend, buffer::Buffer};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -542,8 +536,8 @@ mod tests {
 
     /// Render into a TestBackend buffer and return it (headless, CI-safe).
     fn render_to_buffer(app: &mut App, width: u16, height: u16) -> Buffer {
-        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height))
-            .expect("test backend");
+        let mut terminal =
+            ratatui::Terminal::new(TestBackend::new(width, height)).expect("test backend");
         terminal.draw(|frame| render(app, frame)).expect("draw");
         terminal.backend().buffer().clone()
     }
@@ -638,18 +632,17 @@ mod tests {
     fn renders_grid_axes_and_demo_curve() {
         let mut app = App::default();
         let buf = render_to_buffer(&mut app, 60, 20);
-        let text: String = buf
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
+        let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
         // Braille dots from the demo curve/grid must appear somewhere.
         assert!(
             text.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
             "expected braille curve content"
         );
         // Bordered blocks (sidebar + plot) must be present.
-        assert!(text.contains('┌') || text.contains('╭'), "expected block borders");
+        assert!(
+            text.contains('┌') || text.contains('╭'),
+            "expected block borders"
+        );
     }
 
     #[test]
@@ -710,7 +703,11 @@ mod tests {
         assert_eq!(app.handle_key(key(KeyCode::Char('g'))), Action::Continue);
         assert_eq!(app.input_buffer, "qhg");
         assert!(!app.help_visible);
-        assert_eq!(app.viewport, Viewport::default(), "view untouched while typing");
+        assert_eq!(
+            app.viewport,
+            Viewport::default(),
+            "view untouched while typing"
+        );
     }
 
     #[test]
@@ -730,11 +727,16 @@ mod tests {
         assert!((y - 6.0).abs() < 1e-9);
         // Color cycle wraps after 6 curves.
         let mut app2 = App::default();
-        for input in ["cos(x)", "x^2", "1/x", "sqrt(x)", "abs(x)", "floor(x)", "tan(x)"] {
+        for input in [
+            "cos(x)", "x^2", "1/x", "sqrt(x)", "abs(x)", "floor(x)", "tan(x)",
+        ] {
             app2.add_expression(input).expect("valid");
         }
         assert_eq!(app2.curves.len(), 8);
-        assert_eq!(app2.curves[6].color, app2.curves[0].color, "colors cycle mod 6");
+        assert_eq!(
+            app2.curves[6].color, app2.curves[0].color,
+            "colors cycle mod 6"
+        );
         assert_eq!(app2.curves[7].color, app2.curves[1].color);
     }
 
@@ -780,8 +782,8 @@ mod tests {
         // Fully outside: None.
         assert!(clip_segment(0.0, 20.0, 1.0, 30.0, -10.0, 10.0, -10.0, 10.0).is_none());
         // Fully inside: unchanged.
-        let inside = clip_segment(0.0, 0.0, 1.0, 1.0, -10.0, 10.0, -10.0, 10.0)
-            .expect("inside segment");
+        let inside =
+            clip_segment(0.0, 0.0, 1.0, 1.0, -10.0, 10.0, -10.0, 10.0).expect("inside segment");
         assert!((inside.0 - 0.0).abs() < 1e-9 && (inside.2 - 1.0).abs() < 1e-9);
     }
 }

@@ -281,18 +281,13 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.pos += 1;
-                if self
-                    .peek()
-                    .is_some_and(|t| t.kind == TokenKind::LParen)
-                {
+                if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
                     self.parse_call(name, tok.pos)
                 } else {
                     match name.as_str() {
                         "x" | "pi" | "e" => Ok(Expr::Var(name)),
                         _ => Err(ParseError {
-                            message: format!(
-                                "unknown identifier '{name}' (M1 supports x, pi, e)"
-                            ),
+                            message: format!("unknown identifier '{name}' (M1 supports x, pi, e)"),
                             position: tok.pos,
                         }),
                     }
@@ -494,7 +489,11 @@ mod tests {
         check("3(x)", 4.0, 12.0);
         check("2pi", 0.0, 2.0 * std::f64::consts::PI);
         check("pi x", 2.0, 2.0 * std::f64::consts::PI);
-        check("x sin(x)", std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+        check(
+            "x sin(x)",
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::FRAC_PI_2,
+        );
         check("sin(x)cos(x)", std::f64::consts::FRAC_PI_4, 0.5);
         check("sin(x)^2", std::f64::consts::FRAC_PI_2, 1.0);
         check("2x^2", 3.0, 18.0); // 2*(x^2), implicit-mul looser than ^
@@ -578,47 +577,38 @@ mod tests {
         let expr = parse_ok("2x");
         assert_eq!(
             expr,
-            Expr::Mul(
-                Box::new(Expr::Num(2.0)),
-                Box::new(Expr::Var("x".into()))
-            )
+            Expr::Mul(Box::new(Expr::Num(2.0)), Box::new(Expr::Var("x".into())))
         );
         // sin(x) -> Call
         let expr = parse_ok("sin(x)");
-        assert_eq!(
-            expr,
-            Expr::Call(
-                "sin".into(),
-                vec![Expr::Var("x".into())]
-            )
-        );
+        assert_eq!(expr, Expr::Call("sin".into(), vec![Expr::Var("x".into())]));
     }
 
     #[test]
     fn error_cases() {
         let bad = [
-            "",              // empty
-            "   ",           // whitespace only
-            "2+",            // missing operand
-            "*2",            // leading operator
-            "x^",            // missing exponent
-            "sin",           // bare function name -> unknown identifier
-            "foo(x)",        // unknown function
-            "foo",           // unknown identifier
-            "y",             // only x supported in M1
-            "(x+1",          // missing closing paren
-            "x+)",           // stray closing paren
-            "sin()",         // empty argument list
-            "sin(x,y)",      // arity: functions take exactly 1 argument
-            "@)",            // invalid character
-            "2 ** 3",        // double operator
-            "2+-",           // dangling unary minus
-            "((",            // unclosed parens
-            "1+",            // missing operand
-            "abs",           // bare function name
-            "x @ 2",         // invalid character
-            "2..3+)",        // malformed
-            "log(,)",        // empty first argument
+            "",         // empty
+            "   ",      // whitespace only
+            "2+",       // missing operand
+            "*2",       // leading operator
+            "x^",       // missing exponent
+            "sin",      // bare function name -> unknown identifier
+            "foo(x)",   // unknown function
+            "foo",      // unknown identifier
+            "y",        // only x supported in M1
+            "(x+1",     // missing closing paren
+            "x+)",      // stray closing paren
+            "sin()",    // empty argument list
+            "sin(x,y)", // arity: functions take exactly 1 argument
+            "@)",       // invalid character
+            "2 ** 3",   // double operator
+            "2+-",      // dangling unary minus
+            "((",       // unclosed parens
+            "1+",       // missing operand
+            "abs",      // bare function name
+            "x @ 2",    // invalid character
+            "2..3+)",   // malformed
+            "log(,)",   // empty first argument
         ];
         for input in bad {
             check_err(input);
