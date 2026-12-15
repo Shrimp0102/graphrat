@@ -4,9 +4,7 @@ An extremely lightweight Desmos-style graphing calculator for the terminal.
 
 > **Status: research stage (M0).** The scaffold renders axes, grid, and a
 > demo curve (`y = sin(x)`) on a braille canvas. Real expression input lands
-> in M1.
->
-> The name `graphrat` is provisional (ratatui wordplay).
+> in M1 — the active next milestone.
 
 ## Why
 
