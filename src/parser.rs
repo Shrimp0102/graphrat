@@ -2286,6 +2286,242 @@ pub fn subst_params_kind(kind: &Parsed, params: &std::collections::HashMap<Strin
     }
 }
 
+/// Depth limit for user-definition expansion. Exceeding it means a circular
+/// definition (`g(x) = g(x) + 1`, `a = b` + `b = a`); we error instead of
+/// looping — Desmos reports the same class of failure.
+const DEF_DEPTH_LIMIT: u8 = 32;
+
+/// Parse `input` as a bare expression — the right-hand side of a user-defined
+/// variable (`a = 3`) or function body (`g(x) = x^2`).
+pub fn parse_expression(input: &str) -> Result<Expr, ParseError> {
+    let tokens = tokenize(input)?;
+    parse_with(tokens, &[], input.len())
+}
+
+/// Substitute user-defined variables and functions into `e`.
+///
+/// - `vars`: variable name → expression (`a = 3`).
+/// - `funcs`: function name → (parameter, body) (`g(x) = x^2`).
+///
+/// Binder names (`sum`/`prod`/`int`/`d/dx` indices, and function parameters
+/// inside bodies) shadow definitions, so a sum index named `k` is never
+/// replaced by a user variable `k`. Nested calls inline recursively;
+/// circular definitions error instead of looping.
+pub fn subst_defs(
+    e: &Expr,
+    vars: &std::collections::BTreeMap<String, Expr>,
+    funcs: &std::collections::BTreeMap<String, (String, Expr)>,
+) -> Result<Expr, ParseError> {
+    sd(e, vars, funcs, &[], 0)
+}
+
+/// [`subst_defs`] over a whole curve form. Forms without expressions
+/// (implicit, list, regression) pass through unchanged.
+pub fn subst_defs_kind(
+    kind: &Parsed,
+    vars: &std::collections::BTreeMap<String, Expr>,
+    funcs: &std::collections::BTreeMap<String, (String, Expr)>,
+) -> Result<Parsed, ParseError> {
+    let empty: Vec<String> = Vec::new();
+    Ok(match kind {
+        Parsed::Explicit(e) => Parsed::Explicit(sd(e, vars, funcs, &empty, 0)?),
+        Parsed::Point(x, y) => Parsed::Point(
+            sd(x, vars, funcs, &empty, 0)?,
+            sd(y, vars, funcs, &empty, 0)?,
+        ),
+        Parsed::Polar(e) => Parsed::Polar(sd(e, vars, funcs, &empty, 0)?),
+        Parsed::Parametric(x, y) => Parsed::Parametric(
+            sd(x, vars, funcs, &empty, 0)?,
+            sd(y, vars, funcs, &empty, 0)?,
+        ),
+        Parsed::Inequality(l, op, r) => Parsed::Inequality(
+            sd(l, vars, funcs, &empty, 0)?,
+            *op,
+            sd(r, vars, funcs, &empty, 0)?,
+        ),
+        Parsed::Constrained(inner, c) => Parsed::Constrained(
+            Box::new(subst_defs_kind(inner, vars, funcs)?),
+            c.clone(),
+        ),
+        other => other.clone(),
+    })
+}
+
+/// Recursive definition substitution. `binds` are binder names in scope
+/// (sum/product/integral indices, derivative variables) that shadow `vars`.
+fn sd(
+    e: &Expr,
+    vars: &std::collections::BTreeMap<String, Expr>,
+    funcs: &std::collections::BTreeMap<String, (String, Expr)>,
+    binds: &[String],
+    depth: u8,
+) -> Result<Expr, ParseError> {
+    if depth > DEF_DEPTH_LIMIT {
+        return Err(ParseError {
+            message: "circular definition".into(),
+            position: 0,
+        });
+    }
+    let d = depth + 1;
+    Ok(match e {
+        Expr::Num(n) => Expr::Num(*n),
+        Expr::Var(name) => {
+            if binds.iter().any(|b| b == name) {
+                e.clone()
+            } else if let Some(v) = vars.get(name) {
+                sd(v, vars, funcs, binds, d)?
+            } else {
+                e.clone()
+            }
+        }
+        Expr::Neg(a) => Expr::Neg(Box::new(sd(a, vars, funcs, binds, depth)?)),
+        Expr::Add(a, b) => Expr::Add(
+            Box::new(sd(a, vars, funcs, binds, depth)?),
+            Box::new(sd(b, vars, funcs, binds, depth)?),
+        ),
+        Expr::Sub(a, b) => Expr::Sub(
+            Box::new(sd(a, vars, funcs, binds, depth)?),
+            Box::new(sd(b, vars, funcs, binds, depth)?),
+        ),
+        Expr::Mul(a, b) => Expr::Mul(
+            Box::new(sd(a, vars, funcs, binds, depth)?),
+            Box::new(sd(b, vars, funcs, binds, depth)?),
+        ),
+        Expr::Div(a, b) => Expr::Div(
+            Box::new(sd(a, vars, funcs, binds, depth)?),
+            Box::new(sd(b, vars, funcs, binds, depth)?),
+        ),
+        Expr::Pow(a, b) => Expr::Pow(
+            Box::new(sd(a, vars, funcs, binds, depth)?),
+            Box::new(sd(b, vars, funcs, binds, depth)?),
+        ),
+        Expr::Call(name, args) => {
+            let args2: Vec<Expr> = args
+                .iter()
+                .map(|a| sd(a, vars, funcs, binds, depth))
+                .collect::<Result<_, _>>()?;
+            if let Some((param, body)) = funcs.get(name.as_str()) {
+                if let Some(arg) = args2.first() {
+                    let inlined = sp(body, param, arg, binds);
+                    return sd(&inlined, vars, funcs, binds, d);
+                }
+            }
+            Expr::Call(name.clone(), args2)
+        }
+        Expr::Sum { var, from, to, body } => {
+            let binds2 = push_bind(binds, var);
+            Expr::Sum {
+                var: var.clone(),
+                from: Box::new(sd(from, vars, funcs, binds, depth)?),
+                to: Box::new(sd(to, vars, funcs, binds, depth)?),
+                body: Box::new(sd(body, vars, funcs, &binds2, depth)?),
+            }
+        }
+        Expr::Prod { var, from, to, body } => {
+            let binds2 = push_bind(binds, var);
+            Expr::Prod {
+                var: var.clone(),
+                from: Box::new(sd(from, vars, funcs, binds, depth)?),
+                to: Box::new(sd(to, vars, funcs, binds, depth)?),
+                body: Box::new(sd(body, vars, funcs, &binds2, depth)?),
+            }
+        }
+        Expr::Integral { var, body, from, to } => {
+            let binds2 = push_bind(binds, var);
+            Expr::Integral {
+                var: var.clone(),
+                body: Box::new(sd(body, vars, funcs, &binds2, depth)?),
+                from: Box::new(sd(from, vars, funcs, binds, depth)?),
+                to: Box::new(sd(to, vars, funcs, binds, depth)?),
+            }
+        }
+        Expr::Deriv { var, body } => {
+            let binds2 = push_bind(binds, var);
+            Expr::Deriv {
+                var: var.clone(),
+                body: Box::new(sd(body, vars, funcs, &binds2, depth)?),
+            }
+        }
+        Expr::Fact(a) => Expr::Fact(Box::new(sd(a, vars, funcs, binds, depth)?)),
+        Expr::Percent(a) => Expr::Percent(Box::new(sd(a, vars, funcs, binds, depth)?)),
+        Expr::ListLit(items) => Expr::ListLit(
+            items
+                .iter()
+                .map(|i| sd(i, vars, funcs, binds, depth))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
+}
+
+fn push_bind(binds: &[String], name: &str) -> Vec<String> {
+    let mut b = binds.to_vec();
+    b.push(name.to_string());
+    b
+}
+
+/// Replace the parameter `param` with `arg` inside a function body,
+/// respecting binders in the body (a `sum(k=..)` index named like the
+/// parameter shadows it). Infallible: pure structural replacement.
+fn sp(e: &Expr, param: &str, arg: &Expr, binds: &[String]) -> Expr {
+    match e {
+        Expr::Var(name) => {
+            if name == param && !binds.iter().any(|b| b == name) {
+                arg.clone()
+            } else {
+                e.clone()
+            }
+        }
+        Expr::Num(n) => Expr::Num(*n),
+        Expr::Neg(a) => Expr::Neg(Box::new(sp(a, param, arg, binds))),
+        Expr::Add(a, b) => Expr::Add(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
+        Expr::Sub(a, b) => Expr::Sub(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
+        Expr::Mul(a, b) => Expr::Mul(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
+        Expr::Div(a, b) => Expr::Div(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
+        Expr::Pow(a, b) => Expr::Pow(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
+        Expr::Call(name, args) => Expr::Call(
+            name.clone(),
+            args.iter().map(|a| sp(a, param, arg, binds)).collect(),
+        ),
+        Expr::Sum { var, from, to, body } => {
+            let binds2 = push_bind(binds, var);
+            Expr::Sum {
+                var: var.clone(),
+                from: Box::new(sp(from, param, arg, binds)),
+                to: Box::new(sp(to, param, arg, binds)),
+                body: Box::new(sp(body, param, arg, &binds2)),
+            }
+        }
+        Expr::Prod { var, from, to, body } => {
+            let binds2 = push_bind(binds, var);
+            Expr::Prod {
+                var: var.clone(),
+                from: Box::new(sp(from, param, arg, binds)),
+                to: Box::new(sp(to, param, arg, binds)),
+                body: Box::new(sp(body, param, arg, &binds2)),
+            }
+        }
+        Expr::Integral { var, body, from, to } => {
+            let binds2 = push_bind(binds, var);
+            Expr::Integral {
+                var: var.clone(),
+                body: Box::new(sp(body, param, arg, &binds2)),
+                from: Box::new(sp(from, param, arg, binds)),
+                to: Box::new(sp(to, param, arg, binds)),
+            }
+        }
+        Expr::Deriv { var, body } => {
+            let binds2 = push_bind(binds, var);
+            Expr::Deriv {
+                var: var.clone(),
+                body: Box::new(sp(body, param, arg, &binds2)),
+            }
+        }
+        Expr::Fact(a) => Expr::Fact(Box::new(sp(a, param, arg, binds))),
+        Expr::Percent(a) => Expr::Percent(Box::new(sp(a, param, arg, binds))),
+        Expr::ListLit(items) => Expr::ListLit(items.iter().map(|i| sp(i, param, arg, binds)).collect()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3204,5 +3440,68 @@ mod tests {
         check("∑(k=1..4, k)", 0.0, 10.0);
         check("∏(k=1..4, k)", 0.0, 24.0);
         check("∫(x, x, 0, 1)", 0.0, 0.5); // graphrat int grammar: f, var, a, b
+    }
+
+    #[test]
+    fn subst_defs_variable() {
+        use std::collections::BTreeMap;
+        // y = a*x with a = 3 → 6 at x = 2.
+        let mut vars = BTreeMap::new();
+        vars.insert("a".to_string(), parse_expression("3").unwrap());
+        let e = parse_expression("a*x").unwrap();
+        let out = subst_defs(&e, &vars, &BTreeMap::new()).unwrap();
+        assert!((eval(&out, 2.0) - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subst_defs_function_inlining() {
+        use std::collections::BTreeMap;
+        // g(x) = x^2; g(3) + g(x) at x = 2 → 9 + 4 = 13.
+        let mut funcs = BTreeMap::new();
+        funcs.insert(
+            "g".to_string(),
+            ("x".to_string(), parse_expression("x^2").unwrap()),
+        );
+        let e = parse_expression("g(3) + g(x)").unwrap();
+        let out = subst_defs(&e, &BTreeMap::new(), &funcs).unwrap();
+        assert!((eval(&out, 2.0) - 13.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subst_defs_nested_and_binder_shadowing() {
+        use std::collections::BTreeMap;
+        // Nested: h(x) = g(x)*2 with g(x) = x^2 → h(3) = 18.
+        let mut funcs = BTreeMap::new();
+        funcs.insert(
+            "g".to_string(),
+            ("x".to_string(), parse_expression("x^2").unwrap()),
+        );
+        funcs.insert(
+            "h".to_string(),
+            ("x".to_string(), parse_expression("g(x)*2").unwrap()),
+        );
+        let e = parse_expression("h(3)").unwrap();
+        let out = subst_defs(&e, &BTreeMap::new(), &funcs).unwrap();
+        assert!((eval(&out, 0.0) - 18.0).abs() < 1e-9);
+        // Binder shadowing: a user variable `k` must not clobber the sum
+        // index — sum(k=1..2, k) stays 1 + 2 = 3.
+        let mut vars = BTreeMap::new();
+        vars.insert("k".to_string(), parse_expression("99").unwrap());
+        let e2 = parse_expression("sum(k=1..2, k)").unwrap();
+        let out2 = subst_defs(&e2, &vars, &funcs).unwrap();
+        assert!((eval(&out2, 0.0) - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subst_defs_circular_errors() {
+        use std::collections::BTreeMap;
+        // g(x) = g(x) + 1 must error (depth limit), not loop.
+        let mut funcs = BTreeMap::new();
+        funcs.insert(
+            "g".to_string(),
+            ("x".to_string(), parse_expression("g(x)+1").unwrap()),
+        );
+        let e = parse_expression("g(1)").unwrap();
+        assert!(subst_defs(&e, &BTreeMap::new(), &funcs).is_err());
     }
 }

@@ -384,6 +384,10 @@ pub struct App {
     /// M5: ASCII fallback for analysis markers (`[ui] markers = "ascii"`),
     /// for terminals/fonts that cannot render the diamond/circle glyphs.
     pub markers_ascii: bool,
+    /// User-defined variables: name → rhs source (`a = 3`).
+    pub user_vars: BTreeMap<String, String>,
+    /// User-defined functions: name → (parameter, body source) (`g(x) = x^2`).
+    pub user_funcs: BTreeMap<String, (String, String)>,
     /// Stretch: undo history — document snapshots, oldest first.
     undo_stack: Vec<UndoSnapshot>,
     /// Stretch: redo history — undone snapshots, newest first.
@@ -403,6 +407,88 @@ struct UndoSnapshot {
     params: HashMap<String, f64>,
     param_idx: usize,
     selected: usize,
+    /// User definitions (name → rhs source; name → (param, body source)).
+    user_vars: BTreeMap<String, String>,
+    user_funcs: BTreeMap<String, (String, String)>,
+}
+
+/// A user definition detected in the input: a variable (`a = 3`) or a
+/// function (`g(x) = x^2`).
+#[derive(Debug)]
+enum Definition {
+    Var { name: String, rhs: String },
+    Func { name: String, param: String, rhs: String },
+}
+
+/// Names the parser owns — they can never be redefined by the user.
+const RESERVED_NAMES: &[&str] = &["x", "y", "r", "t", "theta", "phi", "pi", "e", "tau"];
+
+/// Detect a user definition: `name = rhs` or `name(param) = rhs`.
+///
+/// The `=` must sit at bracket depth 0 and not be part of a comparison
+/// (`<=`, `>=`, `!=`). Names must be a single letter (a–z, A–Z, or a Greek
+/// letter) and unreserved: multi-character names are split into implicit
+/// products by the tokenizer, so they cannot serve as definition targets.
+fn detect_definition(input: &str) -> Option<Definition> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut depth = 0i32;
+    let mut prev = ' ';
+    let mut eq = None;
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 && !matches!(prev, '<' | '>' | '!' | '=') => {
+                eq = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    let eq = eq?;
+    let lhs: String = chars[..eq].iter().collect();
+    let rhs: String = chars[eq + 1..].iter().collect();
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if rhs.is_empty() {
+        return None;
+    }
+    // Function form `name(param)` vs bare variable form `name`.
+    let (name, param) = if let Some(rest) = lhs.strip_suffix(')') {
+        let open = rest.rfind('(')?;
+        (
+            rest[..open].trim().to_string(),
+            Some(rest[open + 1..].trim().to_string()),
+        )
+    } else {
+        (lhs.to_string(), None)
+    };
+    // Single-letter, unreserved name.
+    let mut name_chars = name.chars();
+    let name_ok = matches!(name_chars.next(), Some(c) if c.is_alphabetic())
+        && name_chars.next().is_none();
+    if !name_ok || RESERVED_NAMES.contains(&name.as_str()) {
+        return None;
+    }
+    if let Some(param) = &param {
+        let mut pc = param.chars();
+        let param_ok = matches!(pc.next(), Some(c) if c.is_alphabetic()) && pc.next().is_none();
+        if !param_ok {
+            return None;
+        }
+    }
+    Some(match param {
+        Some(param) => Definition::Func {
+            name,
+            param,
+            rhs: rhs.to_string(),
+        },
+        None => Definition::Var {
+            name,
+            rhs: rhs.to_string(),
+        },
+    })
 }
 
 impl Default for App {
@@ -440,6 +526,8 @@ impl App {
             status_note: None,
             drag: None,
             markers_ascii: false,
+            user_vars: BTreeMap::new(),
+            user_funcs: BTreeMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             no_undo: false,
@@ -693,8 +781,38 @@ const ZOOM_STEP: f64 = 1.2;
 impl App {
     /// Parse `input` and add it as a new curve. Returns the parse error
     /// message on failure (state unchanged).
+    ///
+    /// Inputs shaped like `a = 3` or `g(x) = x^2` register user definitions
+    /// instead of plotting: the definition is stored, and every existing
+    /// curve re-resolves against it (Desmos-style live update).
     pub fn add_expression(&mut self, input: &str) -> Result<(), String> {
-        let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
+        if let Some(def) = detect_definition(input) {
+            // Validate the rhs before touching anything, so a bad definition
+            // never reaches the undo stack.
+            let (name, param, rhs) = match &def {
+                Definition::Var { name, rhs } => (name.clone(), None, rhs.clone()),
+                Definition::Func { name, param, rhs } => {
+                    (name.clone(), Some(param.clone()), rhs.clone())
+                }
+            };
+            parser::parse_expression(&rhs).map_err(|e| e.to_string())?;
+            self.push_undo();
+            match param {
+                None => {
+                    self.user_vars.insert(name, rhs);
+                }
+                Some(param) => {
+                    self.user_funcs.insert(name, (param, rhs));
+                }
+            }
+            self.refresh_curves();
+            self.last_error = None;
+            return Ok(());
+        }
+        let (defs_v, defs_f) = self.compiled_defs();
+        let kind = parser::parse_curve(input)
+            .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
+            .map_err(|e| e.to_string())?;
         self.push_undo();
         let params = parser::param_names(&kind);
         let kind = self.with_defaults(&kind);
@@ -711,6 +829,51 @@ impl App {
         Ok(())
     }
 
+    /// Compile the stored definition sources into parsed expressions.
+    /// Definitions are validated on insert (and on session load), so this
+    /// only fails on internal inconsistency; unparseable defs are skipped
+    /// and their names stay free variables.
+    fn compiled_defs(
+        &self,
+    ) -> (
+        BTreeMap<String, parser::Expr>,
+        BTreeMap<String, (String, parser::Expr)>,
+    ) {
+        let mut vars = BTreeMap::new();
+        for (name, src) in &self.user_vars {
+            if let Ok(e) = parser::parse_expression(src) {
+                vars.insert(name.clone(), e);
+            }
+        }
+        let mut funcs = BTreeMap::new();
+        for (name, (param, src)) in &self.user_funcs {
+            if let Ok(e) = parser::parse_expression(src) {
+                funcs.insert(name.clone(), (param.clone(), e));
+            }
+        }
+        (vars, funcs)
+    }
+
+    /// Re-parse every curve through the current user definitions (called
+    /// after a definition is added or changed). Curves that fail to re-parse
+    /// keep their previous kind and parameters.
+    fn refresh_curves(&mut self) {
+        let (defs_v, defs_f) = self.compiled_defs();
+        // Take the list out so re-parsing can borrow `self` freely; definition
+        // substitution only ever removes free names, so no new slider defaults
+        // are needed here.
+        let mut curves = std::mem::take(&mut self.curves);
+        for curve in curves.iter_mut() {
+            if let Ok(kind) = parser::parse_curve(&curve.input)
+                .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
+            {
+                curve.params = parser::param_names(&kind);
+                curve.kind = kind;
+            }
+        }
+        self.curves = curves;
+    }
+
     /// M4: register default values (1.0) for any parameters in `kind` that
     /// aren't set yet, then substitute the current values into the form.
     fn with_defaults(&mut self, kind: &parser::Parsed) -> parser::Parsed {
@@ -725,9 +888,12 @@ impl App {
     pub fn set_param(&mut self, name: &str, value: f64) {
         self.push_undo();
         self.params.insert(name.to_string(), value);
+        let (defs_v, defs_f) = self.compiled_defs();
         for curve in &mut self.curves {
             if curve.params.iter().any(|p| p == name) {
-                if let Ok(kind) = parser::parse_curve(&curve.input) {
+                if let Ok(kind) = parser::parse_curve(&curve.input)
+                    .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
+                {
                     curve.kind = parser::subst_params_kind(&kind, &self.params);
                 }
             }
@@ -831,6 +997,8 @@ impl App {
             params: self.params.clone(),
             param_idx: self.param_idx,
             selected: self.selected,
+            user_vars: self.user_vars.clone(),
+            user_funcs: self.user_funcs.clone(),
         }
     }
 
@@ -853,9 +1021,14 @@ impl App {
     /// recolored with the current palette.
     fn restore_snapshot(&mut self, snap: UndoSnapshot) {
         let pal = palette(self.palette_idx);
+        self.user_vars = snap.user_vars.clone();
+        self.user_funcs = snap.user_funcs.clone();
+        let (defs_v, defs_f) = self.compiled_defs();
         let mut curves = Vec::with_capacity(snap.curves.len());
         for (input, visible, color_idx) in &snap.curves {
-            if let Ok(kind) = parser::parse_curve(input) {
+            if let Ok(kind) = parser::parse_curve(input)
+                .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
+            {
                 // Param names come from the raw parse — with_defaults
                 // substitutes values into the kind (same order as
                 // add_expression), which would erase the names.
@@ -1352,18 +1525,44 @@ impl App {
         if r >= list_h {
             return Some(SidebarHit::Add);
         }
-        if n == 0 {
-            return None;
+        // Mirror render_sidebar's row list exactly: definition rows first
+        // (one row each, not selectable), then one or more pretty rows per
+        // curve. Keep in sync with render_sidebar.
+        let max_w = usize::from(inner.width).saturating_sub(4);
+        let def_rows = self.user_vars.len() + self.user_funcs.len();
+        let mut rows: Vec<(Option<usize>, bool)> = Vec::new();
+        for _ in 0..def_rows {
+            rows.push((None, true));
         }
-        let selected = self.selected.min(n - 1);
-        let start = if n <= list_h {
+        if n == 0 && def_rows == 0 {
+            rows.push((None, true)); // placeholder row
+        }
+        for (i, curve) in self.curves.iter().enumerate() {
+            let disp = if max_w >= 8 {
+                pretty::curve_lines(&curve.kind, &curve.input)
+            } else {
+                vec![String::new()]
+            };
+            for (j, _) in disp.into_iter().enumerate() {
+                rows.push((Some(i), j == 0));
+            }
+        }
+        let selected = self.selected.min(n.saturating_sub(1));
+        let sel_row = rows
+            .iter()
+            .rposition(|(c, first)| *c == Some(selected) && *first)
+            .unwrap_or(0);
+        let start = if rows.len() <= list_h {
             0
         } else {
-            selected
+            sel_row
                 .saturating_sub(list_h.saturating_sub(1))
-                .min(n - list_h)
+                .min(rows.len() - list_h)
         };
-        Some(SidebarHit::Curve(start + r))
+        match rows.get(start + r).and_then(|(c, _)| *c) {
+            Some(ci) => Some(SidebarHit::Curve(ci)),
+            None => None, // definition row or placeholder: not interactive
+        }
     }
 
     /// M5: begin adding a new expression (the `i` key and the sidebar's
@@ -1684,18 +1883,42 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     let max_w = usize::from(inner.width).saturating_sub(4);
     // Build display rows for every curve. Pretty rendering can span multiple
     // lines (stacked fractions, big-operator bounds); continuation lines are
-    // indented under their curve's swatch row.
+    // indented under their curve's swatch row. User definitions (`a = 3`,
+    // `g(x) = x^2`) render above the curves with their own swatch.
     struct Row {
         curve: usize,
         text: String,
         first: bool,
+        /// Definition swatch: '\0' for curve rows, 'ƒ' for function defs,
+        /// '=' for variable defs.
+        defsw: char,
     }
     let mut rows: Vec<Row> = Vec::new();
-    if n == 0 {
+    let mut def_rows = 0usize;
+    for (name, rhs) in app.user_vars.iter() {
+        def_rows += 1;
+        rows.push(Row {
+            curve: usize::MAX,
+            text: format!("{name} = {}", display_expr(rhs)),
+            first: true,
+            defsw: '=',
+        });
+    }
+    for (name, (param, rhs)) in app.user_funcs.iter() {
+        def_rows += 1;
+        rows.push(Row {
+            curve: usize::MAX,
+            text: format!("{name}({param}) = {}", display_expr(rhs)),
+            first: true,
+            defsw: 'ƒ',
+        });
+    }
+    if n == 0 && def_rows == 0 {
         rows.push(Row {
             curve: usize::MAX,
             text: " (no expressions yet)".to_string(),
             first: true,
+            defsw: '\0',
         });
     }
     for (i, curve) in app.curves.iter().enumerate() {
@@ -1709,6 +1932,7 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
                 curve: i,
                 text: l,
                 first: j == 0,
+                defsw: '\0',
             });
         }
     }
@@ -1734,25 +1958,23 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         // Visibility swatch on the first row; continuation lines indent under
         // the swatch column so stacked blocks stay attached to their curve.
         let (swatch, swatch_style) = if row.first {
-            let sw = if row.curve == usize::MAX {
-                ' '
+            if row.defsw != '\0' {
+                // Definition row: function/variable marker in the label color.
+                (row.defsw, Style::default().fg(LABEL_COLOR).patch(base))
+            } else if row.curve == usize::MAX {
+                (' ', Style::default().fg(DIM_TEXT).patch(base))
             } else if app.curves[row.curve].visible {
-                '●'
+                ('●', Style::default().fg(app.curves[row.curve].color).patch(base))
             } else {
-                '○'
-            };
-            let st = (if row.curve != usize::MAX && app.curves[row.curve].visible {
-                Style::default().fg(app.curves[row.curve].color)
-            } else {
-                Style::default().fg(DIM_TEXT)
-            })
-            .patch(base);
-            (sw, st)
+                ('○', Style::default().fg(DIM_TEXT).patch(base))
+            }
         } else {
             (' ', base)
         };
         let curve = app.curves.get(row.curve);
-        let text_style = (if row.curve == usize::MAX || curve.is_some_and(|c| !c.visible) {
+        let text_style = (if row.defsw != '\0' {
+            Style::default().fg(LABEL_COLOR)
+        } else if row.curve == usize::MAX || curve.is_some_and(|c| !c.visible) {
             Style::default().fg(DIM_TEXT)
         } else if is_sel {
             Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD)
@@ -3074,9 +3296,10 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 42 rows: fits the M5 session/export keys, the M6 Calculus section,
-    // and the stretch undo/export keys without clipping.
-    let height = area.height.min(42);
+    // 45 rows: fits the M5 session/export keys, the M6 Calculus section,
+    // the Definitions section, and the stretch undo/export keys without
+    // clipping.
+    let height = area.height.min(45);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -3130,6 +3353,10 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  pi/theta display as π/θ · paste π θ works"),
         item("  2^3^2 = 2^(3^2)  (^ right-assoc)"),
         Line::from(""),
+        section(" Definitions"),
+        item("  a = 3  ·  g(x) = x^2  — reusable everywhere"),
+        item("  curves re-resolve live when a definition changes"),
+        Line::from(""),
         section(" Calculus"),
         item("  sum(k=1..100, k)  int(sin(x), x, 0, pi)"),
         item("  d/dx x^2  ·  postfix (x^2)'  derivatives"),
@@ -3180,7 +3407,7 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
     }
     let pal = palette(app.palette_idx);
     let mut out = String::new();
-    out.push_str("graphrat-session 1\n");
+    out.push_str("graphrat-session 2\n");
     out.push_str(&format!(
         "viewport {} {} {} {}\n",
         app.viewport.x_min, app.viewport.x_max, app.viewport.y_min, app.viewport.y_max
@@ -3191,6 +3418,17 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
     params.sort_by_key(|(name, _)| *name);
     for (name, value) in params {
         out.push_str(&format!("param {name} {value}\n"));
+    }
+    // User definitions (v2): variables first, then functions, name-sorted.
+    let mut var_defs: Vec<_> = app.user_vars.iter().collect();
+    var_defs.sort_by_key(|(name, _)| *name);
+    for (name, rhs) in var_defs {
+        out.push_str(&format!("def v {name} {rhs}\n"));
+    }
+    let mut func_defs: Vec<_> = app.user_funcs.iter().collect();
+    func_defs.sort_by_key(|(name, _)| *name);
+    for (name, (param, rhs)) in func_defs {
+        out.push_str(&format!("def f {name} {param} {rhs}\n"));
     }
     for c in &app.curves {
         let color_idx = pal.iter().position(|p| *p == c.color).unwrap_or(0);
@@ -3212,6 +3450,8 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     let mut equal_aspect = false;
     let mut params: Vec<(String, f64)> = Vec::new();
     let mut curves: Vec<(bool, usize, String)> = Vec::new();
+    let mut user_vars: Vec<(String, String)> = Vec::new();
+    let mut user_funcs: Vec<(String, (String, String))> = Vec::new();
     let mut selected = 0usize;
     for (i, line) in text.lines().enumerate() {
         let line = line.trim_end();
@@ -3222,7 +3462,9 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
         let mut f = line.split_whitespace();
         match f.next().unwrap_or_default() {
             "graphrat-session" => {
-                if f.next() != Some("1") {
+                // v1: no user definitions. v2: adds `def` directives.
+                let v = f.next().unwrap_or_default();
+                if v != "1" && v != "2" {
                     return Err(bad("unsupported session version"));
                 }
             }
@@ -3262,6 +3504,50 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
                     .ok_or_else(|| bad("param value"))?;
                 params.push((name, value));
             }
+            "def" => {
+                // "def v <name> <rhs...>" or "def f <name> <param> <rhs...>"
+                let kind = f.next().unwrap_or_default();
+                let valid_name = |n: &str| -> bool {
+                    let mut c = n.chars();
+                    matches!(c.next(), Some(ch) if ch.is_alphabetic())
+                        && c.next().is_none()
+                        && !RESERVED_NAMES.contains(&n)
+                };
+                match kind {
+                    "v" => {
+                        let mut parts = line.splitn(4, ' ');
+                        parts.next();
+                        parts.next();
+                        let name = parts.next().unwrap_or("").to_string();
+                        let rhs = parts.next().unwrap_or("").to_string();
+                        if !valid_name(&name) || rhs.is_empty() {
+                            return Err(bad("def v needs a single-letter name and rhs"));
+                        }
+                        parser::parse_expression(&rhs)
+                            .map_err(|e| bad(&format!("def {name}: {e}")))?;
+                        user_vars.push((name, rhs));
+                    }
+                    "f" => {
+                        let mut parts = line.splitn(5, ' ');
+                        parts.next();
+                        parts.next();
+                        let name = parts.next().unwrap_or("").to_string();
+                        let param = parts.next().unwrap_or("").to_string();
+                        let rhs = parts.next().unwrap_or("").to_string();
+                        let param_ok = {
+                            let mut c = param.chars();
+                            matches!(c.next(), Some(ch) if ch.is_alphabetic()) && c.next().is_none()
+                        };
+                        if !valid_name(&name) || !param_ok || rhs.is_empty() {
+                            return Err(bad("def f needs a single-letter name, param, and rhs"));
+                        }
+                        parser::parse_expression(&rhs)
+                            .map_err(|e| bad(&format!("def {name}: {e}")))?;
+                        user_funcs.push((name, (param, rhs)));
+                    }
+                    other => return Err(bad(&format!("unknown def kind {other:?}"))),
+                }
+            }
             "curve" => {
                 // "curve <visible> <color_idx> <input...>" — split into at
                 // most 4 parts so the input keeps its internal spaces.
@@ -3281,8 +3567,14 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
             other => return Err(bad(&format!("unknown directive {other:?}"))),
         }
     }
-    // Validate every curve before touching app state.
+    // Validate every curve before touching app state. A curve line that
+    // looks like a definition is rejected — definitions live on `def` lines.
     for (_, _, input) in &curves {
+        if detect_definition(input).is_some() {
+            return Err(format!(
+                "curve {input:?}: definition-shaped input (use def lines)"
+            ));
+        }
         parser::parse_curve(input).map_err(|e| format!("curve {input:?}: {e}"))?;
     }
     // Apply.
@@ -3292,8 +3584,16 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     app.no_undo = true;
     app.curves.clear();
     app.params.clear();
+    app.user_vars.clear();
+    app.user_funcs.clear();
     for (name, value) in params {
         app.params.insert(name, value);
+    }
+    for (name, rhs) in user_vars {
+        app.user_vars.insert(name, rhs);
+    }
+    for (name, pf) in user_funcs {
+        app.user_funcs.insert(name, pf);
     }
     if let Some(vp) = viewport {
         app.viewport = vp;
@@ -5707,6 +6007,155 @@ unknown = 42
         let corner = img.get_pixel(0, 0);
         let drawn = img.pixels().any(|p| p != corner);
         assert!(drawn, "curve pixels were rasterized");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // --- Stage D: user-defined variables and functions ---
+
+    #[test]
+    fn detect_definition_forms() {
+        match detect_definition("a = 3") {
+            Some(Definition::Var { name, rhs }) => {
+                assert_eq!(name, "a");
+                assert_eq!(rhs, "3");
+            }
+            other => panic!("expected var def, got {other:?}"),
+        }
+        match detect_definition("g(x) = x^2") {
+            Some(Definition::Func { name, param, rhs }) => {
+                assert_eq!(name, "g");
+                assert_eq!(param, "x");
+                assert_eq!(rhs, "x^2");
+            }
+            other => panic!("expected func def, got {other:?}"),
+        }
+        // Greek letters work as definition names.
+        assert!(matches!(
+            detect_definition("α = 2"),
+            Some(Definition::Var { .. })
+        ));
+        // Reserved names are never definitions.
+        assert!(detect_definition("y = x^2").is_none());
+        assert!(detect_definition("x^2+y^2=25").is_none());
+        // Comparison operators are not definitions.
+        assert!(detect_definition("x <= 3").is_none());
+        assert!(detect_definition("x >= 3").is_none());
+        assert!(detect_definition("x != 3").is_none());
+        // Multi-character names are not definitions (they tokenize as
+        // implicit products).
+        assert!(detect_definition("ab = 3").is_none());
+        // Plain curves and parenthesized lhs are not definitions.
+        assert!(detect_definition("sin(x)").is_none());
+        assert!(detect_definition("(x+1) = 3").is_none());
+    }
+
+    #[test]
+    fn add_expression_registers_definitions() {
+        let mut app = App::empty();
+        app.add_expression("a = 3").expect("var def");
+        assert!(app.curves.is_empty());
+        assert_eq!(app.user_vars.get("a").map(String::as_str), Some("3"));
+        app.add_expression("g(x) = x^2").expect("func def");
+        assert_eq!(app.user_funcs.get("g").unwrap().0, "x");
+        // Invalid rhs is rejected and nothing is stored.
+        assert!(app.add_expression("b = 2 +").is_err());
+        assert!(!app.user_vars.contains_key("b"));
+        // Redefining replaces the old definition.
+        app.add_expression("a = 5").expect("redefine");
+        assert_eq!(app.user_vars.get("a").map(String::as_str), Some("5"));
+    }
+
+    #[test]
+    fn add_expression_curves_use_definitions() {
+        let mut app = App::empty();
+        app.add_expression("a = 3").unwrap();
+        app.add_expression("y = a*x").unwrap();
+        app.add_expression("g(x) = x^2").unwrap();
+        app.add_expression("y = g(2)").unwrap();
+        // `a` and `g` resolved away — no slider params left over.
+        assert!(!app.params.contains_key("a"));
+        for c in &app.curves {
+            assert!(!c.params.iter().any(|p| p == "a" || p == "g"));
+        }
+        // g(2) = 4 at every x.
+        let last = app.curves.last().unwrap();
+        match &last.kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 0.0) - 4.0).abs() < 1e-9);
+            }
+            other => panic!("expected explicit curve, got {other:?}"),
+        }
+        // Redefining a definition live-updates existing curves: with a = 10,
+        // y = a*x passes through (2, 20).
+        app.add_expression("a = 10").unwrap();
+        let first = &app.curves[0];
+        if let parser::Parsed::Explicit(e) = &first.kind {
+            assert!((parser::eval(e, 2.0) - 20.0).abs() < 1e-9);
+        } else {
+            panic!("expected explicit curve");
+        }
+    }
+
+    #[test]
+    fn session_roundtrip_with_definitions() {
+        let dir =
+            std::env::temp_dir().join(format!("graphrat-defs-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.txt");
+        let mut app = App::empty();
+        app.add_expression("a = 3").unwrap();
+        app.add_expression("g(x) = x^2").unwrap();
+        app.add_expression("y = a*g(x)").unwrap();
+        save_session(&app, &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("graphrat-session 2"));
+        assert!(text.contains("def v a 3"));
+        assert!(text.contains("def f g x x^2"));
+        let mut app2 = App::empty();
+        load_session(&mut app2, &path).unwrap();
+        assert_eq!(app2.user_vars.get("a").map(String::as_str), Some("3"));
+        assert_eq!(app2.user_funcs.get("g").unwrap().0, "x");
+        assert_eq!(app2.curves.len(), 1);
+        assert_eq!(app2.curves[0].input, "y = a*g(x)");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sidebar_shows_definition_rows() {
+        let mut app = App::empty();
+        app.add_expression("a = 3").unwrap();
+        app.add_expression("g(x) = x^2").unwrap();
+        app.add_expression("y = a*g(x)").unwrap();
+        let buf = render_to_buffer(&mut app, 100, 30);
+        let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("a = 3"), "sidebar missing var def row");
+        assert!(text.contains("g(x) = x^2"), "sidebar missing func def row");
+        // The curve re-resolved through the definitions: 3·x², not a·g(x).
+        // pretty typesets 3·x² with the middle-dot product and superscript.
+        assert!(text.contains("3·x²"), "sidebar missing resolved curve");
+    }
+
+    #[test]
+    fn session_v1_loads_and_def_shaped_curves_rejected() {
+        let dir =
+            std::env::temp_dir().join(format!("graphrat-v1-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A hand-written v1 file (no def lines) must still load.
+        let path = dir.join("v1.txt");
+        std::fs::write(
+            &path,
+            "graphrat-session 1\nviewport -10 10 -10 10\npalette 0\nequal_aspect 0\ncurve 1 0 y = x^2\nselected 0\n",
+        )
+        .unwrap();
+        let mut app = App::empty();
+        load_session(&mut app, &path).unwrap();
+        assert_eq!(app.curves.len(), 1);
+        assert!(app.user_vars.is_empty());
+        // Definition-shaped curve input is rejected.
+        let path2 = dir.join("bad.txt");
+        std::fs::write(&path2, "graphrat-session 1\ncurve 1 0 a = 3\n").unwrap();
+        let mut app2 = App::empty();
+        assert!(load_session(&mut app2, &path2).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

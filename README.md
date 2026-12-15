@@ -2,12 +2,17 @@
 
 An extremely lightweight Desmos-style graphing calculator for the terminal.
 
-> **Status: M0–M4 complete.** Expression parser, multi-curve plotting,
-> viewport controls, mouse tracing, points/polar/parametric curves, implicit
-> equations, inequality shading, `{...}` domain restrictions, data lists with
-> least-squares regression, slider parameters, and automatic root/intersection
-> markers — plus a btop/tuicord inspired interface. All in a single static
-> binary with no runtime dependencies.
+> **Status: M0–M4 complete, plus the Desmos-parity stretch.** Expression
+> parser (29 trig/hyperbolic/inverse functions, `mod`/`gcd`/`lcm`/`nCr`/`nPr`,
+> list stats, big operators), multi-curve plotting, viewport controls, mouse
+> tracing, points/polar/parametric curves, implicit equations, inequality
+> shading, `{...}` domain restrictions, data lists with least-squares
+> regression, slider parameters, automatic root/intersection markers,
+> **user-defined variables and functions** (`a = 3`, `g(x) = x^2`),
+> **Desmos-style visual math** (stacked fractions, ∑/∏/∫ with bounds, stacked
+> exponents), the full Greek alphabet, and `√`/`∫`/`∑`/`∏` symbol input —
+> plus a btop/tuicord inspired interface. All in a single static binary with
+> no runtime dependencies.
 
 ## Why
 
@@ -21,8 +26,13 @@ just rust and a terminal.
 
 - **Expression parser** — Pratt parser with `+ - * / ^`, unary minus,
   implicit multiplication (`2x`, `3(x+1)`, `(x+1)(x-1)`), right-associative
-  `^`, functions (`sin cos tan exp ln log sqrt abs floor ceil asin acos atan`),
-  constants (`pi`, `e`), and parse errors surfaced in the status bar.
+  `^`, 29 functions (`sin cos tan csc sec cot` + hyperbolic + inverse forms,
+  `exp ln log sqrt abs floor ceil sign min max`), number-theory helpers
+  (`mod`, `gcd`, `lcm`, `nCk`, `nPk`, `nthroot`), list statistics
+  (`mean median stdev sum prod min max` over `[...]` lists), constants
+  (`pi e tau`, φ aliases θ), `|x|` absolute-value bars, `sin⁻¹` inverse
+  syntax, and Unicode math input (`√`, `∫`, `∑`, `∏`, `≤ ≥ ≠ · × −`, the
+  full Greek alphabet) — parse errors surfaced in the status bar.
 - **Curve kinds** — explicit `y = f(x)`, points `(2, 3)`, polar `r = f(theta)`,
   parametric `(x(t), y(t))`, implicit `x^2+y^2=1` (marching squares), and
   inequalities `y > x^2` (shaded region + dashed boundary); points render as
@@ -40,6 +50,17 @@ just rust and a terminal.
   differences). Bound indices stay local: a slider named `k` never leaks
   into `sum(k=1..n, ...)`, and `d/dx int(t^2, t, 0, x)` plots the
   accumulation function x³/3.
+- **User definitions** — `a = 3` defines a variable, `g(x) = x^2` defines a
+  function; both are reusable in every expression (`y = a*g(x)`), re-resolve
+  live when a definition changes, nest arbitrarily (`h(x) = g(2x)`), and
+  error safely on circular definitions. Single-letter names only (a–z, A–Z,
+  Greek), reserved names (`x y r t theta phi pi e tau`) excluded.
+- **Visual math rendering** — the sidebar renders expressions the way
+  Desmos typesets them: fractions stacked over a rule (`(x+1)/2` becomes a
+  two-line block), `∑`/`∏`/`∫` with bounds above and below, `d/dx` as a
+  fraction, exponents as superscripts (`x²`), subscripts (`log₂`), and
+  radicals/absolute-value bars — with multi-line rows, windowing, and
+  per-row color swatches.
 - **Sessions & export** — `s`/`o` save and reload the whole workspace
   (curves, parameters, viewport, palette, selection) to
   `~/.local/share/graphrat/session.gr`; `x` exports the last data list to
@@ -93,6 +114,7 @@ just rust and a terminal.
 | data list | `[1, 2, 7, 10]` | ● points at x = 1..n; numeric entries only |
 | regression | `y~mx+b`, `y~ax^2+bx+c` | least-squares fit of the last visible list |
 | slider | `y=ax^2`, `a*x+b` | any single letter but `x`/`y`; `[` `]` adjust, `,` `.` switch |
+| definition | `a = 3`, `g(x) = x^2` | single-letter name (or Greek); reusable everywhere, re-resolves live |
 
 Variables are scoped per form: `theta` only appears in polar right-hand
 sides, `t` only in parametric components, and tuple points take constants
