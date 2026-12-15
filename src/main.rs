@@ -81,15 +81,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     // Precedence: explicit flag > config file > built-in default (transparent).
-    let theme = match graphrat::config::load(config_path.as_deref()) {
-        Ok(t) => match force {
-            Some(f) => t.with_transparent(f),
-            None => t,
-        },
+    let cfg = match graphrat::config::load(config_path.as_deref()) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("graphrat: {e}");
             std::process::exit(1);
         }
+    };
+    let theme = match force {
+        Some(f) => cfg.theme.with_transparent(f),
+        None => cfg.theme,
     };
     let mut app = if exprs.is_empty() {
         graphrat::App::default().with_theme(theme)
@@ -103,6 +104,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         app
     };
+    app.markers_ascii = cfg.markers_ascii;
 
     let mut terminal = ratatui::init();
     // Mouse support: hover/click tracing + scroll zoom (SGR coordinates).

@@ -9,9 +9,11 @@ pub mod parser;
 
 use std::collections::{BTreeMap, HashMap};
 
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
     buffer::{Buffer, Cell},
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind},
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -204,6 +206,39 @@ pub const CURVE_COLORS: [Color; 6] = [
     Color::Rgb(148, 226, 213), // teal   #94e2d5
 ];
 
+/// Colorblind-safe curve palette (Okabe–Ito) — M5 `c` toggle.
+pub const COLORBLIND_COLORS: [Color; 6] = [
+    Color::Rgb(230, 159, 0),   // orange       #e69f00
+    Color::Rgb(86, 180, 233),  // sky blue     #56b4e9
+    Color::Rgb(0, 158, 115),   // bluish green #009e73
+    Color::Rgb(240, 228, 66),  // yellow       #f0e442
+    Color::Rgb(0, 114, 178),   // blue         #0072b2
+    Color::Rgb(213, 94, 0),    // vermillion   #d55e00
+];
+
+/// Number of curve palettes (`c` cycles through them).
+pub const PALETTE_COUNT: usize = 2;
+
+/// Curve palette by index: 0 = Mocha accents (default), 1 = colorblind-safe
+/// (Okabe–Ito).
+pub fn palette(idx: usize) -> &'static [Color; 6] {
+    match idx % PALETTE_COUNT {
+        1 => &COLORBLIND_COLORS,
+        _ => &CURVE_COLORS,
+    }
+}
+
+/// M5: marker glyphs in (root, intersection, point, hole) order. Unicode by
+/// default; `[ui] markers = "ascii"` swaps in plain-ASCII fallbacks for
+/// terminals/fonts without the diamond/circle glyphs.
+pub fn marker_glyphs(ascii: bool) -> [char; 4] {
+    if ascii {
+        ['r', 'i', '*', 'o']
+    } else {
+        ['◇', '◆', '●', '○']
+    }
+}
+
 /// Muted Catppuccin Mocha grays — tuned for the dark canvas below.
 const GRID_COLOR: Color = Color::Rgb(49, 50, 68); // surface0 #313244
 const AXIS_COLOR: Color = Color::Rgb(108, 112, 134); // overlay0  #6c7086
@@ -283,6 +318,24 @@ pub fn compute_layout(area: Rect) -> UiLayout {
     }
 }
 
+/// Active left-button drag on the plot (M5): the viewport pans while the
+/// cursor moves; a release that never moved counts as a click.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drag {
+    last_col: u16,
+    last_row: u16,
+    moved: bool,
+}
+
+/// What a sidebar click landed on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SidebarHit {
+    /// A curve row (index into [`App::curves`]).
+    Curve(usize),
+    /// The "+ Add Expression" affordance.
+    Add,
+}
+
 /// Top-level application state.
 #[derive(Debug)]
 pub struct App {
@@ -317,6 +370,18 @@ pub struct App {
     /// Index of the active parameter (within the selected curve's
     /// [`Curve::params`]) for `[`/`]`/`,`/`.` adjustment.
     pub param_idx: usize,
+    /// M5: active curve palette index (0 Mocha accents, 1 colorblind-safe).
+    pub palette_idx: usize,
+    /// M5: render with equal x/y scaling (the `=` toggle).
+    pub equal_aspect: bool,
+    /// M5: transient status-bar note (save/load/export feedback), replaced
+    /// by the next keypress.
+    pub status_note: Option<String>,
+    /// M5: active plot drag, if any.
+    pub drag: Option<Drag>,
+    /// M5: ASCII fallback for analysis markers (`[ui] markers = "ascii"`),
+    /// for terminals/fonts that cannot render the diamond/circle glyphs.
+    pub markers_ascii: bool,
 }
 
 impl Default for App {
@@ -349,6 +414,11 @@ impl App {
             theme: Theme::default(),
             params: HashMap::new(),
             param_idx: 0,
+            palette_idx: 0,
+            equal_aspect: false,
+            status_note: None,
+            drag: None,
+            markers_ascii: false,
         }
     }
 
@@ -456,6 +526,23 @@ pub mod config {
     use ratatui::style::Color;
     use std::path::{Path, PathBuf};
 
+    /// Full user config: surface theme plus UI options.
+    pub struct Config {
+        pub theme: Theme,
+        /// M5: `[ui] markers = "ascii"` — ASCII fallback for the analysis
+        /// marker glyphs, for terminals/fonts that cannot render ◇◆○●.
+        pub markers_ascii: bool,
+    }
+
+    impl Default for Config {
+        fn default() -> Self {
+            Self {
+                theme: Theme::default(),
+                markers_ascii: false,
+            }
+        }
+    }
+
     /// Default config path, or `None` when neither `XDG_CONFIG_HOME` nor
     /// `HOME` is set.
     pub fn default_path() -> Option<PathBuf> {
@@ -466,10 +553,10 @@ pub mod config {
         Some(base.join("graphrat").join("config.toml"))
     }
 
-    /// Load the theme from `path`; `None` uses [`default_path`], where a
+    /// Load the config from `path`; `None` uses [`default_path`], where a
     /// missing file is fine (defaults apply) but an explicitly missing path
     /// is an error. Error messages are user-facing.
-    pub fn load(path: Option<&Path>) -> Result<Theme, String> {
+    pub fn load(path: Option<&Path>) -> Result<Config, String> {
         match path {
             Some(p) => {
                 let text = std::fs::read_to_string(p)
@@ -482,18 +569,23 @@ pub mod config {
                         .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
                     parse(&text).map_err(|e| format!("{}: {e}", p.display()))
                 }
-                _ => Ok(Theme::default()),
+                _ => Ok(Config::default()),
             },
         }
     }
 
-    /// Parse config TOML into a [`Theme`]. Missing keys fall back to their
-    /// defaults; a missing `[theme]` section yields the default theme.
-    pub fn parse(text: &str) -> Result<Theme, String> {
+    /// Parse config TOML into a [`Config`]. Missing keys fall back to their
+    /// defaults; a missing `[theme]`/`[ui]` section yields the defaults.
+    /// Unknown sections are ignored (as before); `ui.markers` values are
+    /// validated strictly.
+    pub fn parse(text: &str) -> Result<Config, String> {
         let value: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
         let mut theme = Theme::default();
         let Some(toml::Value::Table(table)) = value.get("theme") else {
-            return Ok(theme);
+            return Ok(Config {
+                theme,
+                markers_ascii: parse_ui(&value)?,
+            });
         };
         if let Some(v) = table.get("transparent") {
             theme.transparent = v
@@ -512,7 +604,30 @@ pub mod config {
         if let Some(v) = table.get("select_bg") {
             theme.select_bg = parse_color(v)?;
         }
-        Ok(theme)
+        Ok(Config {
+            theme,
+            markers_ascii: parse_ui(&value)?,
+        })
+    }
+
+    /// M5: `[ui] markers = "ascii" | "unicode"` (default unicode).
+    fn parse_ui(value: &toml::Value) -> Result<bool, String> {
+        let Some(toml::Value::Table(table)) = value.get("ui") else {
+            return Ok(false);
+        };
+        let Some(v) = table.get("markers") else {
+            return Ok(false);
+        };
+        let s = v
+            .as_str()
+            .ok_or_else(|| "ui.markers must be \"unicode\" or \"ascii\"".to_string())?;
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ascii" => Ok(true),
+            "unicode" => Ok(false),
+            _ => Err(format!(
+                "ui.markers must be \"unicode\" or \"ascii\", got {s:?}"
+            )),
+        }
     }
 
     /// Parse a color value: `"default"` selects the terminal default,
@@ -558,7 +673,8 @@ impl App {
         let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
         let params = parser::param_names(&kind);
         let kind = self.with_defaults(&kind);
-        let color = CURVE_COLORS[self.curves.len() % CURVE_COLORS.len()];
+        let pal = palette(self.palette_idx);
+        let color = pal[self.curves.len() % pal.len()];
         self.curves.push(Curve {
             input: input.to_string(),
             kind,
@@ -665,6 +781,8 @@ impl App {
         if (key.modifiers, key.code) == (KeyModifiers::CONTROL, KeyCode::Char('c')) {
             return Action::Quit;
         }
+        // M5: status notes are transient — any keypress replaces them.
+        self.status_note = None;
         if self.input_mode {
             return self.handle_input_key(key);
         }
@@ -682,11 +800,7 @@ impl App {
                 }
             }
             (KeyModifiers::NONE, KeyCode::Char('i')) => {
-                self.input_mode = true;
-                self.input_buffer.clear();
-                self.input_caret = 0;
-                self.history_idx = None;
-                self.last_error = None;
+                self.begin_add();
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('e')) => {
@@ -735,6 +849,32 @@ impl App {
                 self.viewport.reset();
                 Action::Continue
             }
+            // M5: session save/load, CSV export, palette + aspect toggles.
+            (KeyModifiers::NONE, KeyCode::Char('s')) => {
+                self.save_session_default();
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('o')) => {
+                self.load_session_default();
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('x')) => {
+                self.export_csv_default();
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('c')) => {
+                self.cycle_palette();
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('=')) => {
+                self.equal_aspect = !self.equal_aspect;
+                self.status_note = Some(if self.equal_aspect {
+                    "equal aspect on".to_string()
+                } else {
+                    "equal aspect off".to_string()
+                });
+                Action::Continue
+            }
             // M4 slider parameters: [ / ] nudge the active parameter of the
             // selected curve, , / . switch to the previous/next one.
             (KeyModifiers::NONE, KeyCode::Char('[')) => {
@@ -769,7 +909,9 @@ impl App {
                 self.viewport.pan(PAN_FRACTION, 0.0);
                 Action::Continue
             }
-            (KeyModifiers::NONE, KeyCode::Char('+')) | (KeyModifiers::NONE, KeyCode::Char('=')) => {
+            // NOTE: `=` is the M5 equal-aspect toggle (handled above);
+            // zoom-in is `+` only.
+            (KeyModifiers::NONE, KeyCode::Char('+')) => {
                 self.viewport.zoom(1.0 / ZOOM_STEP);
                 Action::Continue
             }
@@ -919,8 +1061,10 @@ impl App {
         self.last_error = None;
     }
 
-    /// Mouse handling (0-based cell coordinates): hover/click/drag over the
-    /// plot traces the nearest visible curve; scroll zooms.
+    /// Mouse handling (0-based cell coordinates): hover traces the nearest
+    /// visible curve; left-drag on the plot pans (content follows the
+    /// cursor); a left press that never moved selects the curve under the
+    /// cursor; sidebar clicks select rows or start adding; scroll zooms.
     pub fn handle_mouse(&mut self, m: MouseEvent) -> Action {
         match m.kind {
             MouseEventKind::ScrollUp => {
@@ -931,15 +1075,187 @@ impl App {
                 self.viewport.zoom(ZOOM_STEP);
                 Action::Continue
             }
-            MouseEventKind::Moved
-            | MouseEventKind::Down(_)
-            | MouseEventKind::Up(_)
-            | MouseEventKind::Drag(_) => {
-                self.update_trace(m.column, m.row);
+            MouseEventKind::Moved => {
+                // Hover trace pauses during a drag (the viewport is moving).
+                if self.drag.is_none() {
+                    self.update_trace(m.column, m.row);
+                }
+                Action::Continue
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                match self.sidebar_hit(m.column, m.row) {
+                    Some(SidebarHit::Curve(i)) => {
+                        self.selected = i;
+                        self.drag = None;
+                    }
+                    Some(SidebarHit::Add) => {
+                        self.begin_add();
+                        self.drag = None;
+                    }
+                    None => {
+                        self.drag = Some(Drag {
+                            last_col: m.column,
+                            last_row: m.row,
+                            moved: false,
+                        });
+                        self.update_trace(m.column, m.row);
+                    }
+                }
+                Action::Continue
+            }
+            MouseEventKind::Down(_) => {
+                self.drag = None;
+                Action::Continue
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let inner = self.plot_inner();
+                if let (Some(drag), Some(inner)) = (self.drag.as_mut(), inner) {
+                    let dcol = i64::from(m.column) - i64::from(drag.last_col);
+                    let drow = i64::from(m.row) - i64::from(drag.last_row);
+                    if dcol != 0 || drow != 0 {
+                        drag.moved = true;
+                        // Content follows the cursor: dragging right moves
+                        // the viewport left, dragging down moves it up.
+                        self.viewport.pan(
+                            -(dcol as f64 / f64::from(inner.width)),
+                            drow as f64 / f64::from(inner.height),
+                        );
+                        drag.last_col = m.column;
+                        drag.last_row = m.row;
+                        // The world under the trace moved with the viewport.
+                        self.trace = None;
+                    }
+                }
+                Action::Continue
+            }
+            MouseEventKind::Drag(_) => Action::Continue,
+            MouseEventKind::Up(MouseButton::Left) => {
+                // A press that never moved was a click: select the curve
+                // the trace snapped to (Desmos-style click-to-select).
+                let was_click = self.drag.as_ref().map(|d| !d.moved).unwrap_or(false);
+                self.drag = None;
+                if was_click {
+                    if let Some((i, _, _)) = self.trace {
+                        self.selected = i;
+                    }
+                }
+                Action::Continue
+            }
+            MouseEventKind::Up(_) => {
+                self.drag = None;
                 Action::Continue
             }
             _ => Action::Continue,
         }
+    }
+
+    /// What a click inside the sidebar landed on, mirroring the windowed
+    /// list windowing in [`render_sidebar`]. `None` outside the panel.
+    fn sidebar_hit(&self, col: u16, row: u16) -> Option<SidebarHit> {
+        let area = compute_layout(self.last_area).sidebar;
+        if col < area.x
+            || col >= area.x + area.width
+            || row < area.y
+            || row >= area.y + area.height
+        {
+            return None;
+        }
+        // The sidebar block is bordered: one cell of border on each side.
+        let inner = Rect::new(
+            area.x + 1,
+            area.y + 1,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+        // Border rows/cols are not interactive; checking the inner bounds
+        // also guards the subtraction below against underflow.
+        if inner.is_empty() || row < inner.y || row >= inner.y + inner.height {
+            return None;
+        }
+        let r = usize::from(row - inner.y);
+        let n = self.curves.len();
+        let list_h = inner.height.saturating_sub(1) as usize;
+        if r >= list_h {
+            return Some(SidebarHit::Add);
+        }
+        if n == 0 {
+            return None;
+        }
+        let selected = self.selected.min(n - 1);
+        let start = if n <= list_h {
+            0
+        } else {
+            selected
+                .saturating_sub(list_h.saturating_sub(1))
+                .min(n - list_h)
+        };
+        Some(SidebarHit::Curve(start + r))
+    }
+
+    /// M5: begin adding a new expression (the `i` key and the sidebar's
+    /// add affordance).
+    fn begin_add(&mut self) {
+        self.input_mode = true;
+        self.input_buffer.clear();
+        self.input_caret = 0;
+        self.history_idx = None;
+        self.last_error = None;
+    }
+
+    /// M5: keep the y span proportional to the x span so one world unit is
+    /// the same size on both axes (the `=` toggle).
+    fn enforce_aspect(&mut self, inner: Rect) {
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let cy = (self.viewport.y_min + self.viewport.y_max) / 2.0;
+        let half = self.viewport.x_span() * f64::from(inner.height)
+            / f64::from(inner.width)
+            / 2.0;
+        self.viewport.y_min = cy - half;
+        self.viewport.y_max = cy + half;
+    }
+
+    /// M5: save the session to [`default_session_path`], noting the result.
+    fn save_session_default(&mut self) {
+        let path = default_session_path();
+        match save_session(self, &path) {
+            Ok(()) => self.status_note = Some(format!("saved → {}", path.display())),
+            Err(e) => self.status_note = Some(format!("save failed: {e}")),
+        }
+    }
+
+    /// M5: load the session from [`default_session_path`], noting the result.
+    fn load_session_default(&mut self) {
+        let path = default_session_path();
+        match load_session(self, &path) {
+            Ok(()) => self.status_note = Some(format!("loaded ← {}", path.display())),
+            Err(e) => self.status_note = Some(format!("load failed: {e}")),
+        }
+    }
+
+    /// M5: export the most recent visible data list as `graphrat.csv`.
+    fn export_csv_default(&mut self) {
+        let path = std::path::Path::new("graphrat.csv");
+        match export_csv(self, path) {
+            Ok(n) => self.status_note = Some(format!("exported {n} points → graphrat.csv")),
+            Err(e) => self.status_note = Some(format!("export failed: {e}")),
+        }
+    }
+
+    /// M5: cycle the curve palette (Mocha accents ↔ colorblind-safe),
+    /// recoloring every curve.
+    pub fn cycle_palette(&mut self) {
+        self.palette_idx = (self.palette_idx + 1) % PALETTE_COUNT;
+        let pal = palette(self.palette_idx);
+        for (i, c) in self.curves.iter_mut().enumerate() {
+            c.color = pal[i % pal.len()];
+        }
+        self.status_note = Some(if self.palette_idx == 0 {
+            "palette: Mocha accents".to_string()
+        } else {
+            "palette: colorblind-safe".to_string()
+        });
     }
 
     /// Plot-area inner rect derived from the last rendered frame, or `None`
@@ -1078,6 +1394,11 @@ fn display_expr(s: &str) -> String {
 pub fn render(app: &mut App, frame: &mut Frame) {
     app.last_area = frame.area();
     let layout = compute_layout(frame.area());
+    // M5: equal-aspect mode rescales the y span to match the x span before
+    // anything (plot, trace, mouse) uses the viewport.
+    if app.equal_aspect {
+        app.enforce_aspect(layout.plot_inner);
+    }
     render_header(app, frame, layout.header);
     render_sidebar(app, frame, layout.sidebar);
     render_plot(frame, layout.plot, app);
@@ -1532,7 +1853,7 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
                     vp,
                     x,
                     0.0,
-                    '◇',
+                    marker_glyphs(app.markers_ascii)[0],
                     Style::default().fg(curve.color),
                 );
             }
@@ -1559,7 +1880,7 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
                         vp,
                         x,
                         y,
-                        '◆',
+                        marker_glyphs(app.markers_ascii)[1],
                         Style::default().fg(ca.color),
                     );
                 }
@@ -1693,7 +2014,13 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                             .bg(app.theme.canvas())
                             .add_modifier(Modifier::BOLD),
                     };
-                    draw_dot_label(buf, inner, vp, &marker);
+                    draw_dot_label(
+                        buf,
+                        inner,
+                        vp,
+                        &marker,
+                        marker_glyphs(app.markers_ascii)[2],
+                    );
                 }
             }
             parser::Parsed::Implicit(expr) => {
@@ -1737,7 +2064,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                             vp,
                             x,
                             y,
-                            '●',
+                            marker_glyphs(app.markers_ascii)[2],
                             Style::default().fg(curve.color).bg(app.theme.canvas()),
                         );
                     }
@@ -1848,7 +2175,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                                 vp,
                                 hole_x,
                                 hole_y,
-                                '○',
+                                marker_glyphs(app.markers_ascii)[3],
                                 Style::default()
                                     .fg(curve.color)
                                     .bg(app.theme.canvas()),
@@ -2324,11 +2651,17 @@ struct DotLabel<'a> {
 
 /// Draw a [`DotLabel`]: filled dot at the world position, label preferred
 /// upper-right of the dot, flipped to fit.
-fn draw_dot_label(buf: &mut Buffer, inner: Rect, vp: &Viewport, m: &DotLabel<'_>) {
+fn draw_dot_label(
+    buf: &mut Buffer,
+    inner: Rect,
+    vp: &Viewport,
+    m: &DotLabel<'_>,
+    glyph: char,
+) {
     let col = vp.world_to_cell_x(inner, m.x);
     let row = vp.world_to_cell_y(inner, m.y);
     if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
-        cell.set_char('●');
+        cell.set_char(glyph);
         paint_cell(cell, m.dot);
     }
     let tw = m.text.chars().count() as u16;
@@ -2369,7 +2702,13 @@ fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
             .bg(app.theme.canvas())
             .add_modifier(Modifier::BOLD),
     };
-    draw_dot_label(buf, inner, &app.viewport, &marker);
+    draw_dot_label(
+        buf,
+        inner,
+        &app.viewport,
+        &marker,
+        marker_glyphs(app.markers_ascii)[2],
+    );
 }
 
 /// Compact number formatting for trace labels: up to 3 decimals with
@@ -2429,6 +2768,21 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
     } else {
+        // M5: a transient status note (save/load/export feedback) replaces
+        // the key hints when present.
+        if let Some(note) = &app.status_note {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(" {note}"),
+                    Style::default()
+                        .fg(ACCENT_COLOR)
+                        .add_modifier(Modifier::BOLD),
+                )))
+                .style(bar),
+                area,
+            );
+            return;
+        }
         // Key hints: keycaps in the accent color, descriptions dim.
         let keys = [
             ("i", "add"),
@@ -2485,8 +2839,9 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 36 rows: fits the M6 Calculus section without clipping.
-    let height = area.height.min(36);
+    // 40 rows: fits the M5 session/export keys plus the M6 Calculus
+    // section without clipping.
+    let height = area.height.min(40);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -2525,8 +2880,8 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  q / Esc quit"),
         Line::from(""),
         section(" Mouse"),
-        item("  hover traces the nearest curve, click pins"),
-        item("  drag sweeps the trace · wheel zooms"),
+        item("  hover traces · click pins/selects · wheel zooms"),
+        item("  drag pans the view · sidebar clicks select"),
         Line::from(""),
         section(" Expressions"),
         item("  y = f(x):  x^2, sin(x), 1/(x-2)"),
@@ -2550,12 +2905,200 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  [ ] adjust ±0.1 · , . switch parameter"),
         item("  ◇ root · ◆ intersection (marked automatically)"),
         Line::from(""),
+        section(" Session"),
+        item("  s save · o load (~/.local/share/graphrat/)"),
+        item("  x export data list → graphrat.csv"),
+        item("  c palette · = equal aspect"),
+        Line::from(""),
         Line::from(Span::styled(
             " Press h or Esc to close",
             Style::default().fg(DIM_TEXT),
         )),
     ];
     frame.render_widget(Paragraph::new(text).block(block), card);
+}
+
+/// Default session file: `$HOME/.local/share/graphrat/session.gr`, or
+/// `graphrat-session.gr` in the working directory when `$HOME` is unset.
+pub fn default_session_path() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            std::path::Path::new(&h)
+                .join(".local/share/graphrat/session.gr")
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("graphrat-session.gr"))
+}
+
+/// Write the app state to `path` (M5 session save).
+///
+/// Format: one directive per line under a versioned header. Curve inputs
+/// are the remainder of their line, so they may contain spaces but never
+/// newlines. Parameters are written sorted for deterministic output.
+pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let pal = palette(app.palette_idx);
+    let mut out = String::new();
+    out.push_str("graphrat-session 1\n");
+    out.push_str(&format!(
+        "viewport {} {} {} {}\n",
+        app.viewport.x_min, app.viewport.x_max, app.viewport.y_min, app.viewport.y_max
+    ));
+    out.push_str(&format!("palette {}\n", app.palette_idx));
+    out.push_str(&format!("equal_aspect {}\n", u8::from(app.equal_aspect)));
+    let mut params: Vec<_> = app.params.iter().collect();
+    params.sort_by_key(|(name, _)| *name);
+    for (name, value) in params {
+        out.push_str(&format!("param {name} {value}\n"));
+    }
+    for c in &app.curves {
+        let color_idx = pal.iter().position(|p| *p == c.color).unwrap_or(0);
+        out.push_str(&format!("curve {} {color_idx} {}\n", u8::from(c.visible), c.input));
+    }
+    out.push_str(&format!("selected {}\n", app.selected));
+    std::fs::write(path, out)
+}
+
+/// Restore app state from a session file written by [`save_session`].
+///
+/// Curves are re-parsed from their source text. Everything is validated
+/// before anything is applied, so a bad file leaves the app untouched.
+pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut viewport: Option<Viewport> = None;
+    let mut palette_idx = 0usize;
+    let mut equal_aspect = false;
+    let mut params: Vec<(String, f64)> = Vec::new();
+    let mut curves: Vec<(bool, usize, String)> = Vec::new();
+    let mut selected = 0usize;
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| format!("line {}: {what}", i + 1);
+        let mut f = line.split_whitespace();
+        match f.next().unwrap_or_default() {
+            "graphrat-session" => {
+                if f.next() != Some("1") {
+                    return Err(bad("unsupported session version"));
+                }
+            }
+            "viewport" => {
+                let nums: Result<Vec<f64>, _> = f.by_ref().take(4).map(str::parse).collect();
+                let nums = nums.map_err(|e| bad(&format!("viewport: {e}")))?;
+                if nums.len() < 4 {
+                    return Err(bad("viewport needs 4 numbers"));
+                }
+                viewport = Some(Viewport {
+                    x_min: nums[0],
+                    x_max: nums[1],
+                    y_min: nums[2],
+                    y_max: nums[3],
+                });
+            }
+            "palette" => {
+                palette_idx = f
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| bad("palette index"))?;
+            }
+            "equal_aspect" => {
+                equal_aspect = f.next() == Some("1");
+            }
+            "selected" => {
+                selected = f
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| bad("selected index"))?;
+            }
+            "param" => {
+                let name = f.next().ok_or_else(|| bad("param name"))?.to_string();
+                let value: f64 = f
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| bad("param value"))?;
+                params.push((name, value));
+            }
+            "curve" => {
+                // "curve <visible> <color_idx> <input...>" — split into at
+                // most 4 parts so the input keeps its internal spaces.
+                let mut parts = line.splitn(4, ' ');
+                parts.next();
+                let visible = parts.next() == Some("1");
+                let color_idx: usize = parts
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| bad("curve color"))?;
+                let input = parts.next().unwrap_or("").to_string();
+                if input.is_empty() {
+                    return Err(bad("curve with empty input"));
+                }
+                curves.push((visible, color_idx, input));
+            }
+            other => return Err(bad(&format!("unknown directive {other:?}"))),
+        }
+    }
+    // Validate every curve before touching app state.
+    for (_, _, input) in &curves {
+        parser::parse_curve(input).map_err(|e| format!("curve {input:?}: {e}"))?;
+    }
+    // Apply.
+    app.curves.clear();
+    app.params.clear();
+    for (name, value) in params {
+        app.params.insert(name, value);
+    }
+    if let Some(vp) = viewport {
+        app.viewport = vp;
+    }
+    app.palette_idx = palette_idx;
+    app.equal_aspect = equal_aspect;
+    let pal = palette(palette_idx);
+    for (visible, color_idx, input) in curves {
+        app.add_expression(&input)
+            .map_err(|e| format!("curve {input:?}: {e}"))?;
+        let last = app.curves.len() - 1;
+        app.curves[last].visible = visible;
+        app.curves[last].color = pal[color_idx % pal.len()];
+    }
+    app.selected = selected.min(app.curves.len().saturating_sub(1));
+    app.param_idx = 0;
+    app.trace = None;
+    app.drag = None;
+    app.input_mode = false;
+    app.editing = None;
+    app.input_buffer.clear();
+    app.input_caret = 0;
+    app.history_idx = None;
+    app.last_error = None;
+    Ok(())
+}
+
+/// Export the most recent visible data list as CSV (`x,y` rows, header
+/// included). Returns the number of points written; errors when no visible
+/// list exists.
+pub fn export_csv(app: &App, path: &std::path::Path) -> Result<usize, String> {
+    let data = app
+        .curves
+        .iter()
+        .rev()
+        .find_map(|c| match &c.kind {
+            parser::Parsed::List(vals) if c.visible => Some(vals.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| "no visible data list to export".to_string())?;
+    let mut out = String::from("x,y\n");
+    for (i, y) in data.iter().enumerate() {
+        out.push_str(&format!("{},{}\n", i + 1, y));
+    }
+    std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(data.len())
 }
 
 #[cfg(test)]
@@ -3173,7 +3716,7 @@ mod tests {
 
     #[test]
     fn config_parses_theme_section() {
-        let t = config::parse(
+        let cfg = config::parse(
             r##"
 [theme]
 transparent = true
@@ -3185,16 +3728,65 @@ unknown = 42
 "##,
         )
         .unwrap();
+        let t = &cfg.theme;
         assert!(t.transparent);
         assert_eq!(t.canvas_bg, Color::Rgb(0, 0, 0));
         assert_eq!(t.panel_bg, Color::Reset);
         assert_eq!(t.bar_bg, Color::Rgb(0x12, 0x34, 0x56));
         assert_eq!(t.select_bg, Color::Rgb(255, 255, 255));
+        assert!(!cfg.markers_ascii, "markers default to unicode");
 
         // Missing [theme] → defaults; malformed input → error.
-        assert_eq!(config::parse("[other]\nx = 1\n").unwrap(), Theme::default());
+        let other = config::parse("[other]\nx = 1\n").unwrap();
+        assert_eq!(other.theme, Theme::default());
+        assert!(!other.markers_ascii);
         assert!(config::parse("[theme]\ntransparent = \"yes\"\n").is_err());
         assert!(config::parse("not toml {{{\n").is_err());
+    }
+
+    #[test]
+    fn config_parses_ui_markers_section() {
+        // M5: [ui] markers = "ascii" swaps in the ASCII marker fallback.
+        let cfg = config::parse("[ui]\nmarkers = \"ascii\"\n").unwrap();
+        assert!(cfg.markers_ascii);
+        assert_eq!(cfg.theme, Theme::default());
+        let cfg = config::parse("[theme]\ntransparent = false\n[ui]\nmarkers = \"unicode\"\n")
+            .unwrap();
+        assert!(!cfg.markers_ascii);
+        assert!(config::parse("[ui]\nmarkers = \"asci\"\n").is_err());
+        assert!(config::parse("[ui]\nmarkers = 3\n").is_err());
+        assert_eq!(
+            marker_glyphs(true),
+            ['r', 'i', '*', 'o'],
+            "ascii fallback glyphs"
+        );
+        assert_eq!(marker_glyphs(false)[0], '◇');
+    }
+
+    #[test]
+    fn m5_ascii_markers_render_without_diamonds() {
+        // With markers_ascii on, roots/intersections use the ASCII set and
+        // no unicode marker glyphs remain in the plot.
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("x^2 - 1").expect("add");
+        app.add_expression("sin(x)").expect("add");
+        app.markers_ascii = true;
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let roots = count_in_plot(&buf, 80, 24, |c| c.symbol() == "r");
+        let inters = count_in_plot(&buf, 80, 24, |c| c.symbol() == "i");
+        assert!(roots > 0, "ascii root markers drawn");
+        assert!(inters > 0, "ascii intersection markers drawn");
+        let diamonds =
+            count_in_plot(&buf, 80, 24, |c| c.symbol() == "◇" || c.symbol() == "◆");
+        assert_eq!(diamonds, 0, "no unicode diamonds in ascii mode");
+        // Default mode still draws the unicode markers.
+        let mut uni = App::default();
+        uni.delete_last();
+        uni.add_expression("x^2 - 1").expect("add");
+        uni.add_expression("sin(x)").expect("add");
+        let buf = render_to_buffer(&mut uni, 80, 24);
+        assert!(count_in_plot(&buf, 80, 24, |c| c.symbol() == "◇") > 0);
     }
 
     // ---- M2: curve kinds (points, polar, parametric) ----
@@ -3813,5 +4405,232 @@ unknown = 42
         assert!(text.contains("Analysis"), "analysis section rendered");
         assert!(text.contains("data list"), "list syntax documented");
         assert!(text.contains("sliders"), "slider keys documented");
+    }
+
+    // ---- M5: polish — sessions, CSV export, palettes, aspect, mouse ----
+
+    /// Per-test temp directory under the system temp dir, removed on drop.
+    struct TmpDir(std::path::PathBuf);
+    impl TmpDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("graphrat-m5-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            TmpDir(dir)
+        }
+    }
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn m5_session_round_trip() {
+        let tmp = TmpDir::new("roundtrip");
+        let path = tmp.0.join("session.gr");
+        let mut app = App::empty();
+        app.add_expression("sin(x)").expect("sine");
+        app.add_expression("a*x^2").expect("slider");
+        app.add_expression("[1, 2, 3]").expect("list");
+        app.set_param("a", 2.5);
+        app.curves[1].visible = false;
+        app.viewport.x_min = -5.0;
+        app.viewport.x_max = 15.0;
+        app.cycle_palette(); // -> palette 1, recolors every curve
+        app.equal_aspect = true;
+        app.selected = 2;
+        let colors: Vec<_> = app.curves.iter().map(|c| c.color).collect();
+
+        save_session(&app, &path).expect("save");
+        let mut loaded = App::empty();
+        load_session(&mut loaded, &path).expect("load");
+
+        assert_eq!(loaded.curves.len(), 3);
+        let inputs: Vec<&str> = loaded.curves.iter().map(|c| c.input.as_str()).collect();
+        assert_eq!(inputs, ["sin(x)", "a*x^2", "[1, 2, 3]"]);
+        assert!(loaded.curves[0].visible);
+        assert!(!loaded.curves[1].visible, "hidden curve stays hidden");
+        assert!(loaded.curves[2].visible);
+        let loaded_colors: Vec<_> = loaded.curves.iter().map(|c| c.color).collect();
+        assert_eq!(loaded_colors, colors, "palette-1 colors restored");
+        assert_eq!(loaded.params.get("a"), Some(&2.5));
+        assert_eq!((loaded.viewport.x_min, loaded.viewport.x_max), (-5.0, 15.0));
+        assert_eq!((loaded.viewport.y_min, loaded.viewport.y_max), (-10.0, 10.0));
+        assert_eq!(loaded.palette_idx, 1);
+        assert!(loaded.equal_aspect);
+        assert_eq!(loaded.selected, 2, "selected curve restored");
+    }
+
+    #[test]
+    fn m5_session_bad_file_rejected_without_touching_app() {
+        let tmp = TmpDir::new("badfile");
+        let path = tmp.0.join("session.gr");
+        std::fs::write(&path, "graphrat-session 1\nbogus directive\n").unwrap();
+        let mut app = App::empty();
+        app.add_expression("sin(x)").expect("add");
+        let err = load_session(&mut app, &path).expect_err("bogus directive rejected");
+        assert!(err.contains("unknown directive"), "{err}");
+        assert_eq!(app.curves.len(), 1, "app untouched after failed load");
+    }
+
+    #[test]
+    fn m5_session_selected_out_of_range_clamped() {
+        let tmp = TmpDir::new("clamp");
+        let path = tmp.0.join("session.gr");
+        std::fs::write(
+            &path,
+            "graphrat-session 1\ncurve 1 0 sin(x)\nselected 99\n",
+        )
+        .unwrap();
+        let mut app = App::empty();
+        load_session(&mut app, &path).expect("load");
+        assert_eq!(app.selected, 0, "out-of-range selection clamped");
+    }
+
+    #[test]
+    fn m5_export_csv_writes_points() {
+        let tmp = TmpDir::new("csv");
+        let path = tmp.0.join("data.csv");
+        let mut app = App::empty();
+        app.add_expression("[1, 2, 7, 10]").expect("list");
+        let n = export_csv(&app, &path).expect("export");
+        assert_eq!(n, 4);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "x,y\n1,1\n2,2\n3,7\n4,10\n");
+        // A workspace without a visible data list is an error, not a crash.
+        let mut no_list = App::empty();
+        no_list.add_expression("sin(x)").expect("add");
+        assert!(export_csv(&no_list, &path).is_err());
+    }
+
+    #[test]
+    fn m5_cycle_palette_recolors_and_wraps() {
+        let mut app = App::empty();
+        app.add_expression("sin(x)").expect("add");
+        app.add_expression("x^2").expect("add");
+        let first: Vec<_> = app.curves.iter().map(|c| c.color).collect();
+        assert_eq!(app.palette_idx, 0);
+        app.cycle_palette();
+        assert_eq!(app.palette_idx, 1);
+        let second: Vec<_> = app.curves.iter().map(|c| c.color).collect();
+        assert_ne!(first, second, "palette switch recolors curves");
+        assert_eq!(app.status_note.as_deref(), Some("palette: colorblind-safe"));
+        app.cycle_palette();
+        assert_eq!(app.palette_idx, 0, "palette wraps");
+        let third: Vec<_> = app.curves.iter().map(|c| c.color).collect();
+        assert_eq!(first, third);
+    }
+
+    #[test]
+    fn m5_equal_aspect_matches_cell_ratio() {
+        let mut app = App::empty();
+        app.add_expression("sin(x)").expect("add");
+        // x span 20 across 40 cols -> y span 20*20/40 = 10 across 20 rows.
+        app.enforce_aspect(Rect::new(0, 0, 40, 20));
+        assert!((app.viewport.y_span() - 10.0).abs() < 1e-9);
+        assert!(
+            ((app.viewport.y_min + app.viewport.y_max) / 2.0).abs() < 1e-9,
+            "y center preserved"
+        );
+    }
+
+    #[test]
+    fn m5_mouse_drag_pans_viewport() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("sin(x)").expect("add");
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        let inner = compute_layout(Rect::new(0, 0, 80, 24)).plot_inner;
+        let col = inner.x + inner.width / 2;
+        let row = inner.y + inner.height / 2;
+        let (x0, y0) = (app.viewport.x_min, app.viewport.y_min);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.drag.is_some());
+        // Drag 6 cells right, 4 up: content follows the cursor, so the
+        // viewport moves left and down.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col + 6,
+            row: row - 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.viewport.x_min < x0, "drag right pans viewport left");
+        assert!(app.viewport.y_min < y0, "drag up pans viewport down");
+        assert!(app.trace.is_none(), "dragging clears the trace");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col + 6,
+            row: row - 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.drag.is_none());
+    }
+
+    #[test]
+    fn m5_click_near_curve_selects_it() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("x^2 - 8").expect("add");
+        app.add_expression("sin(x)").expect("add");
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        app.selected = 0;
+        let inner = compute_layout(Rect::new(0, 0, 80, 24)).plot_inner;
+        // Click exactly on the sin(x) peak near x = pi/2.
+        let col = inner.x + app.viewport.world_to_cell_x(inner, std::f64::consts::FRAC_PI_2);
+        let row = inner.y + app.viewport.world_to_cell_y(inner, 1.0);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.selected, 1, "click selected the traced curve");
+        assert!(app.drag.is_none());
+    }
+
+    #[test]
+    fn m5_sidebar_click_selects_and_adds() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("sin(x)").expect("add");
+        app.add_expression("x^2").expect("add");
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        let sidebar = compute_layout(Rect::new(0, 0, 80, 24)).sidebar;
+        let col = sidebar.x + 2;
+        // First curve row (inner row 0, below the top border).
+        let row = sidebar.y + 1;
+        assert_eq!(app.sidebar_hit(col, row), Some(SidebarHit::Curve(0)));
+        app.selected = 1;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.selected, 0, "sidebar click selects the curve");
+        // The add affordance lives at the bottom of the list.
+        let add_row = (sidebar.y..sidebar.y + sidebar.height)
+            .find(|&r| app.sidebar_hit(col, r) == Some(SidebarHit::Add))
+            .expect("add row exists");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row: add_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.input_mode, "add row starts a new expression");
     }
 }

@@ -40,6 +40,11 @@ just rust and a terminal.
   differences). Bound indices stay local: a slider named `k` never leaks
   into `sum(k=1..n, ...)`, and `d/dx int(t^2, t, 0, x)` plots the
   accumulation function x³/3.
+- **Sessions & export** — `s`/`o` save and reload the whole workspace
+  (curves, parameters, viewport, palette, selection) to
+  `~/.local/share/graphrat/session.gr`; `x` exports the last data list to
+  `graphrat.csv`. Color palettes cycle with `c` (including a colorblind-safe
+  set); `=` toggles equal-aspect plotting.
 - **Multi-curve plotting** — each expression gets its own Desmos-palette
   color; toggle visibility, edit, delete, and cycle selection from the
   sidebar.
@@ -59,7 +64,8 @@ just rust and a terminal.
 - **Modal help overlay** — dimmed backdrop, centered rounded card, compact
   key/mouse/expression reference.
 - **Mouse support** — hover or click near a curve to trace the nearest
-  point and read its `(x, y)`; scroll to zoom. Keyboard remains fully
+  point and read its `(x, y)`; drag to pan; click a sidebar row to select
+  it (second click starts editing); scroll to zoom. Keyboard remains fully
   sufficient (and faster) for everything.
 - **Viewport controls** — arrows pan, `+`/`-` zoom (or scroll), `g` resets.
 - **Input UX** — no forced `y =` prompt (any curve form types directly),
@@ -357,9 +363,16 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | arrows (view) | pan |
 | `+` / `-` | zoom in / out |
 | mouse scroll | zoom in / out |
+| mouse drag | pan the view |
 | mouse hover / click | trace nearest curve point `(x, y)` |
+| mouse click on sidebar | select that curve (row 2 = start editing) |
 | `[` / `]` | adjust active slider parameter ±0.1 |
 | `,` / `.` | switch to previous / next slider parameter |
+| `s` | save session to `~/.local/share/graphrat/session.gr` |
+| `o` | load session from the same file |
+| `x` | export the last data list to `graphrat.csv` |
+| `c` | cycle color palette (Desmos, colorblind-safe, …) |
+| `=` | toggle equal aspect (1:1 world units on screen) |
 | `g` | reset view |
 | `h` | toggle help |
 | `Esc` | clear trace → close help → quit |
@@ -379,12 +392,19 @@ canvas_bg = "#11111b"  # crust    — plot surface (deepest layer)
 panel_bg = "#1e1e2e"   # base     — sidebar + help card
 bar_bg = "#181825"     # mantle   — header + status bars
 select_bg = "#313244"  # surface0 — selected sidebar row
+
+[ui]
+markers = "unicode"    # "ascii" falls back to r/i/*/o marker glyphs
 ```
 
 Colors accept `#rgb`, `#rrggbb`, or `"default"` (terminal default). Curves
-cycle through the Mocha accents (blue, red, green, mauve, peach, teal).
-`--config <path>` points at an alternate config file. The help modal keeps
-a solid card in transparent mode so curves don't bleed through its text.
+cycle through the Mocha accents (blue, red, green, mauve, peach, teal);
+press `c` to switch to the colorblind-safe Okabe–Ito palette.
+`markers = "ascii"` replaces the analysis glyphs (◇ root, ◆ intersection,
+● point, ○ hole) with plain ASCII (`r`, `i`, `*`, `o`) for terminals or
+fonts that can't render them. `--config <path>` points at an alternate
+config file. The help modal keeps a solid card in transparent mode so
+curves don't bleed through its text.
 
 ## Build and run
 
