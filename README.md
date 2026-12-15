@@ -2,11 +2,11 @@
 
 An extremely lightweight Desmos-style graphing calculator for the terminal.
 
-> **Status: M0 + M1 + UI overhaul complete.** Expression parser,
-> multi-curve plotting, viewport controls, mouse tracing, and a btop/tuicord
-> inspired interface — header bar, highlighted expression list, layered dark
-> theme, responsive full-terminal layout, and a modal help overlay. All in a
-> single static binary with no runtime dependencies.
+> **Status: M0–M3 complete.** Expression parser, multi-curve plotting,
+> viewport controls, mouse tracing, points/polar/parametric curves, implicit
+> equations, inequality shading, and `{...}` domain restrictions — plus a
+> btop/tuicord inspired interface. All in a single static binary with no
+> runtime dependencies.
 
 ## Why
 
@@ -23,8 +23,12 @@ just rust and a terminal.
   `^`, functions (`sin cos tan exp ln log sqrt abs floor ceil asin acos atan`),
   constants (`pi`, `e`), and parse errors surfaced in the status bar.
 - **Curve kinds** — explicit `y = f(x)`, points `(2, 3)`, polar `r = f(theta)`,
-  and parametric `(x(t), y(t))`; points render as labeled markers and snap
-  to the mouse trace. See [Curve types](#curve-types).
+  parametric `(x(t), y(t))`, implicit `x^2+y^2=1` (marching squares), and
+  inequalities `y > x^2` (shaded region + dashed boundary); points render as
+  labeled markers and snap to the mouse trace. See [Curve types](#curve-types).
+- **Domain restrictions** — any curve takes a trailing `{...}` condition:
+  `x^2 {x >= 0}`, piecewise `-1 <= x <= 1`, holes `(x^2-4)/(x-2) {x != 2}`
+  (open-circle markers at removable discontinuities).
 - **Multi-curve plotting** — each expression gets its own Desmos-palette
   color; toggle visibility, edit, delete, and cycle selection from the
   sidebar.
@@ -59,6 +63,9 @@ just rust and a terminal.
 | point | `(2, 3)`, `(pi, e)` | labeled `●` marker; hover snaps to it |
 | polar | `r = cos(2theta)` | `theta` in `[-4pi, 4pi]`; roses, cardioids, lemniscates |
 | parametric | `(cos(t), sin(t))` | `t` in `[-4pi, 4pi]`; circles, spirals, Lissajous |
+| implicit | `x^2+y^2=1`, `y = x^3-x` | F = lhs − rhs = 0 via marching squares; any two-variable equation |
+| inequality | `y > x^2`, `y <= sin(x)` | region shaded `░`, boundary dashed for strict `<`/`>` |
+| restriction | `x^2 {x >= 0}`, `(x^2-4)/(x-2) {x != 2}` | trailing `{...}` on any form; piecewise ranges and holes too |
 
 Variables are scoped per form: `theta` only appears in polar right-hand
 sides, `t` only in parametric components, and tuple points take constants
@@ -76,13 +83,13 @@ Rendered headlessly — these are the actual terminal output of the app, no
 screenshots. Regenerate with `cargo run --example dump -- all` (print every
 scenario) or `cargo run --example dump -- readme` (print this section).
 Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
-`wide`, `m2`. For a full-color showcase of the theme (24-bit ANSI):
+`wide`, `m2`, `m3`. For a full-color showcase of the theme (24-bit ANSI):
 `cargo run --example dump -- ansi | less -R`.
 
 ### default — sin(x), x², 1/x in the Desmos palette
 
 ```text
- graphrat v0.6.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.7.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ││────────────────────────▝▙───────10─▐──────────▜▘────────────────────────│
 │ ● x^2                 │││      │      │      │   ▐▖  │      ▐      │  ▗▌   │      │      │      ││
@@ -110,7 +117,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### trace — mouse click near the sin(x) peak snaps to the curve, shows (x, y)
 
 ```text
- graphrat v0.6.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.7.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ││────────────────────────▝▙───────10─▐──────────▜▘────────────────────────│
 │ ● x^2                 │││      │      │      │   ▐▖  │      ▐      │  ▗▌   │      │      │      ││
@@ -138,7 +145,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### help — key + mouse help overlay
 
 ```text
- graphrat v0.6.0   ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
+ graphrat v0.7.0   ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
 ╭ Expressions · 3 ─│────╮╭──────────────────────────────────────────────────────│──────────────────╮
 │ ● sin(x)         │ Navigation───────────────────▝▙───────10─▐──────────▜▘─────│──────────────────│
 │ ● x^2            │  Arrows pan · +/- zoom · g reset view    ▐      │  ▗▌   │  │   │      │      ││
@@ -156,17 +163,17 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 │                  │  point (a, b):  (2, 3), (pi, e)   │     ▙│      │       │  │   │      │      ││
 │                  │  polar r = f(theta):  r=cos(2theta)───-4▐──────────────────│──────────────────│
 │                  │  parametric:  (cos(t), sin(t))    │     ▐│      │       │  │   │      │      ││
-│                  │  funcs sin cos tan exp ln sqrt abs ...-6▐──────────────────│──────────────────│
-│                  │  consts pi e · implicit mul: 2x, 3(x+1) ▝▌      │       │  │   │      │      ││
-│                  │  pi/theta display as π/θ · paste π θ works─────────────────│──────────────────│
-│                  │  2^3^2 = 2^(3^2)  (^ right-assoc)────-10─▌─────────────────│──────────────────│
+│                  │  implicit:  x^2+y^2=1  ·  y>x^2 shades-6▐──────────────────│──────────────────│
+│                  │  restrict:  x^2 {x>=0}  ·  piecewise { -1<=x<=1 }       │  │   │      │      ││
+│                  │  funcs sin cos tan exp ln sqrt abs ...-8─▌─────────────────│──────────────────│
+│                  │  consts pi e · implicit mul: 2x, 3(x+1)0─▌─────────────────│──────────────────│
 ╰──────────────────╰────────────────────────────────────────────────────────────╯──────────────────╯
  i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom
 ```
 ### wide — fills a larger terminal: header bar, sidebar, status bar
 
 ```text
- graphrat v0.6.0                                                                                          x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.7.0                                                                                          x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 4 ────────────────╮╭───────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)                        ││───────────────────────────────────▙────────────10──▌──────────────▜▟──────────────────────────────────│
 │ ● x^2                           │││         │         │         │    ▐▖    │         │▌        │    ▗▐▘   │         │         │         ││
@@ -206,7 +213,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m2 — parametric circle, polar cardioid, point (2, 3)
 
 ```text
- graphrat v0.6.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.7.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● (cos(t), sin(t))    ││─────────────────────────────────10──────────────────────────────────────│
 │ ● r=1+sin(θ)          │││      │      │      │       │      │      │       │      │      │      ││
@@ -227,6 +234,34 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 │                       ││─────────────────────────────────-6──────────────────────────────────────│
 │                       │││      │      │      │       │      │      │       │      │      │      ││
 │                       ││─────────────────────────────────-8──────────────────────────────────────│
+│                       ││────────────────────────────────-10──────────────────────────────────────│
+╰───────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
+ i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom
+```
+### m3 — implicit circle, shaded inequality (dashed boundary), line with a hole at (2, 4)
+
+```text
+ graphrat v0.7.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
+│ ● x^2+y^2=1           ││───────────────────────▝▌░░░░░░░░10░░░░░░░░░░░░░░─────────────▄▜▀▀───────│
+│ ● y>x^2-2             │││      │      │      │  ▘░░░░░░░░░░░░░░░░░░░░░░░▌  │      ▄▄▟▀▘  │      ││
+│ ● (x^2-4)/(x-2) {x !… ││─────────────────────────▄░░░░░░░░8░░░░░░░░░░░░▝▘─────▗▄▜▀▘──────────────│
+│ + Add Expression      │││      │      │      │   ▐▖░░░░░░░░░░░░░░░░░░░░    ▄▜▀▀   │      │      ││
+│                       ││───────────────────────────░░░░░░░6░░░░░░░░░░░▟▄▄▟▀▘─────────────────────│
+│                       │││      │      │      │     ▙░░░░░░░░░░░░░░░▗▄▜▀▘   │      │      │      ││
+│                       ││───────────────────────────▝░░░░░░4░░░░░▄▜▀○▗▖───────────────────────────│
+│                       │││      │      │      │      ▗▖░░░░░░▗▄▟▀▘░░░▀      │      │      │      ││
+│                       ││─────────────────────────────▛░░▗▄2▀▀░░░░░▗──────────────────────────────│
+│                       │││      │      │      │       ▄▄▟▀░░░░░░░░▗▟│       │      │      │      ││
+│                       ││─────────────────────────▗▄▟▀▘─▀▙░░░░░░░░▝───────────────────────────────│
+│                       ││-10    -8     -6     -4▜▀▀   -2 ▝▘0░░▄▄▟   2       4      6      8      ││
+│                       ││──────────────────▄▄▟▀───────────-2──────────────────────────────────────│
+│                       │││      │      ▗▄▟▀▘  │       │      │      │       │      │      │      ││
+│                       ││──────────▗▄▜▀▀──────────────────-4──────────────────────────────────────│
+│                       │││      ▄▄▟▀   │      │       │      │      │       │      │      │      ││
+│                       ││───▗▄▟▀▘─────────────────────────-6──────────────────────────────────────│
+│                       ││▄▜▀▀   │      │      │       │      │      │       │      │      │      ││
+│                       ││▘────────────────────────────────-8──────────────────────────────────────│
 │                       ││────────────────────────────────-10──────────────────────────────────────│
 ╰───────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
  i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom

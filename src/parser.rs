@@ -1,4 +1,4 @@
-//! Expression parser for graphrat (M1 + M2).
+//! Expression parser for graphrat (M1–M3).
 //!
 //! A Pratt (top-down operator precedence) parser producing an AST, with
 //! Desmos-style syntax:
@@ -9,10 +9,13 @@
 //!   floor ceil asin acos atan
 //! - constants `pi` and `e`; the variable `x`
 //!
-//! Curve forms (M2, [`parse_curve`]): explicit `y = f(x)` (or bare `f(x)`),
-//! points `(a, b)` of constants, polar `r = f(theta)`, and parametric
-//! `(x(t), y(t))` — `theta` is only valid inside polar expressions, `t`
-//! only inside parametric components.
+//! Curve forms ([`parse_curve`]): explicit `y = f(x)` (or bare `f(x)`),
+//! points `(a, b)` of constants, polar `r = f(theta)`, parametric
+//! `(x(t), y(t))`, implicit `F(x, y) = 0` equations (e.g. `x^2+y^2=1`),
+//! inequalities (`y > x^2`), and `{...}` restrictions on any form
+//! (`x^2 {x >= 0}`, piecewise `x^2 {-1 <= x <= 1}`, holes `{x != 1}`).
+//! `theta` is only valid inside polar expressions, `t` only inside
+//! parametric components; `y` only inside equations/inequalities.
 //!
 //! Implicit multiplication binds at the `*` level, so `x^2x` parses as
 //! `(x^2)*x` (the `^` grabs `2` first because implicit-mul binds looser).
@@ -37,7 +40,7 @@ pub enum Expr {
     Call(String, Vec<Expr>),
 }
 
-/// What a top-level expression describes (M2). The curve model keys
+/// What a top-level expression describes (M3). The curve model keys
 /// rendering, tracing, and sampling off this.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Parsed {
@@ -49,6 +52,56 @@ pub enum Parsed {
     Polar(Expr),
     /// Parametric curve (x(t), y(t)), sampled over t in [-4pi, 4pi].
     Parametric(Expr, Expr),
+    /// Implicit curve F(x, y) = 0 (e.g. `x^2+y^2=1`), drawn with marching
+    /// squares over the visible region.
+    Implicit(Expr),
+    /// Inequality `lhs <op> rhs`: the region where it holds is shaded and
+    /// the boundary `lhs - rhs = 0` is drawn (dashed when `<`/`>`).
+    Inequality(Expr, CmpOp, Expr),
+    /// Any form with a trailing `{...}` restriction, e.g. `x^2 {x >= 0}`
+    /// or the piecewise `x^2 {-1 <= x <= 1}`.
+    Constrained(Box<Parsed>, Constraint),
+}
+
+/// Comparison operators for inequalities and `{...}` restrictions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Ne,
+}
+
+impl CmpOp {
+    /// Evaluate `lhs op rhs`. NaN operands make every comparison false (the
+    /// `Ne` tolerance is NaN too), so undefined points stay out of shaded
+    /// regions and restricted curves.
+    pub fn test(self, lhs: f64, rhs: f64) -> bool {
+        match self {
+            CmpOp::Lt => lhs < rhs,
+            CmpOp::Le => lhs <= rhs,
+            CmpOp::Gt => lhs > rhs,
+            CmpOp::Ge => lhs >= rhs,
+            CmpOp::Ne => (lhs - rhs).abs() > 1e-12,
+        }
+    }
+}
+
+/// A `{...}` restriction: one or more comparisons that must all hold at the
+/// sample point. Chained forms like `{-1 <= x <= 1}` become two checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Constraint {
+    pub checks: Vec<(Expr, CmpOp, Expr)>,
+}
+
+impl Constraint {
+    /// True when every comparison holds at (x, y).
+    pub fn holds(&self, x: f64, y: f64) -> bool {
+        self.checks
+            .iter()
+            .all(|(lhs, op, rhs)| op.test(eval2(lhs, x, y), eval2(rhs, x, y)))
+    }
 }
 
 /// Parse failure with a byte position into the input.
@@ -113,6 +166,31 @@ enum TokenKind {
     RParen,
     Comma,
     Eq,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Ne,
+    LBrace,
+    RBrace,
+}
+
+impl TokenKind {
+    /// The comparison this operator token represents, if any.
+    fn as_cmp(&self) -> Option<CmpOp> {
+        match self {
+            TokenKind::Lt => Some(CmpOp::Lt),
+            TokenKind::Le => Some(CmpOp::Le),
+            TokenKind::Gt => Some(CmpOp::Gt),
+            TokenKind::Ge => Some(CmpOp::Ge),
+            TokenKind::Ne => Some(CmpOp::Ne),
+            _ => None,
+        }
+    }
+
+    fn is_cmp(&self) -> bool {
+        self.as_cmp().is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +262,37 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             });
             continue;
         }
+        // Comparisons: `<`, `>`, and their `=`-attached forms; `!=`.
+        if c == '<' || c == '>' {
+            let attached = matches!(chars.peek(), Some((_, '=')));
+            if attached {
+                chars.next();
+            }
+            let kind = match (c, attached) {
+                ('<', true) => TokenKind::Le,
+                ('<', false) => TokenKind::Lt,
+                ('>', true) => TokenKind::Ge,
+                ('>', false) => TokenKind::Gt,
+                _ => unreachable!("handled above"),
+            };
+            tokens.push(Token { kind, pos: i });
+            continue;
+        }
+        if c == '!' {
+            if matches!(chars.peek(), Some((_, '='))) {
+                chars.next();
+                tokens.push(Token {
+                    kind: TokenKind::Ne,
+                    pos: i,
+                });
+            } else {
+                return Err(ParseError {
+                    message: "use '!=' for not-equal".into(),
+                    position: i,
+                });
+            }
+            continue;
+        }
         let kind = match c {
             '+' => TokenKind::Plus,
             '-' => TokenKind::Minus,
@@ -194,6 +303,8 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             ')' => TokenKind::RParen,
             ',' => TokenKind::Comma,
             '=' => TokenKind::Eq,
+            '{' => TokenKind::LBrace,
+            '}' => TokenKind::RBrace,
             _ => {
                 return Err(ParseError {
                     message: format!("unexpected character '{c}'"),
@@ -413,12 +524,17 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
     parse_with(tokenize(input)?, &[], input.len())
 }
 
-/// Parse a full top-level expression and classify it (M2):
+/// Parse a full top-level expression and classify it (M3):
 ///
 /// - `y = f(x)` or bare `f(x)` -> [`Parsed::Explicit`]
 /// - `r = f(theta)`            -> [`Parsed::Polar`]
 /// - `(a, b)` of constants     -> [`Parsed::Point`]
 /// - `(x(t), y(t))` in `t`     -> [`Parsed::Parametric`]
+/// - any equation with both variables, e.g. `x^2+y^2=1`
+///   -> [`Parsed::Implicit`] (F = lhs - rhs = 0)
+/// - top-level comparison, e.g. `y > x^2` -> [`Parsed::Inequality`]
+/// - any form with a trailing `{...}` restriction, e.g. `x^2 {x >= 0}`
+///   or the piecewise `x^2 {-1 <= x <= 1}` -> [`Parsed::Constrained`]
 pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
@@ -427,29 +543,158 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
             position: 0,
         });
     }
+    let (expr_tokens, restriction) = extract_restriction(tokens, input.len())?;
+    if expr_tokens.is_empty() {
+        return Err(ParseError {
+            message: "expression is empty before the restriction '{...}'".into(),
+            position: 0,
+        });
+    }
+    let parsed = parse_form(&expr_tokens, input.len())?;
+    Ok(match restriction {
+        Some(c) => Parsed::Constrained(Box::new(parsed), c),
+        None => parsed,
+    })
+}
 
+/// Split a trailing depth-0 `{...}` restriction off the token stream. The
+/// braces must come last; everything inside becomes a [`Constraint`].
+fn extract_restriction(
+    tokens: Vec<Token>,
+    input_len: usize,
+) -> Result<(Vec<Token>, Option<Constraint>), ParseError> {
+    let mut depth = 0i32;
+    let mut open = None;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth -= 1,
+            TokenKind::LBrace if depth == 0 => {
+                open = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return Ok((tokens, None));
+    };
+    let mut depth = 0i32;
+    let mut close = None;
+    for (i, t) in tokens[open..].iter().enumerate() {
+        match t.kind {
+            TokenKind::LBrace => depth += 1,
+            TokenKind::RBrace => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return Err(ParseError {
+            message: "unclosed '{' in restriction".into(),
+            position: tokens[open].pos,
+        });
+    };
+    if close + 1 != tokens.len() {
+        return Err(ParseError {
+            message: "restriction '{...}' must come last".into(),
+            position: tokens[close + 1].pos,
+        });
+    }
+    let inner = tokens[open + 1..close].to_vec();
+    let constraint = parse_constraint(&inner, input_len)?;
+    Ok((tokens[..open].to_vec(), Some(constraint)))
+}
+
+/// Parse the inside of a `{...}` restriction: one comparison, or a chained
+/// pair sharing a middle value (`-1 <= x <= 1` becomes two checks). All
+/// curve variables (x, y, theta, t) are accepted; a name that is not a
+/// variable of the curve evaluates to NaN, which fails the comparison.
+fn parse_constraint(toks: &[Token], input_len: usize) -> Result<Constraint, ParseError> {
+    if toks.is_empty() {
+        return Err(ParseError {
+            message: "restriction is empty — e.g. {x > 0}".into(),
+            position: 0,
+        });
+    }
+    let mut checks = Vec::new();
+    let mut rest = toks;
+    let mut lhs: Option<Expr> = None;
+    let mut op: Option<CmpOp> = None;
+    while let Some(p) = top_level_pos(rest, TokenKind::is_cmp) {
+        let value = parse_with(rest[..p].to_vec(), &["x", "y", "theta", "t"], input_len)?;
+        match (lhs.take(), op) {
+            (Some(prev_lhs), Some(prev_op)) => {
+                // Chained: `value` closes the previous comparison and
+                // becomes the left side of the next one.
+                checks.push((prev_lhs, prev_op, value.clone()));
+                lhs = Some(value);
+            }
+            _ => lhs = Some(value),
+        }
+        op = Some(rest[p].kind.as_cmp().expect("is_cmp checked"));
+        rest = &rest[p + 1..];
+    }
+    let (Some(lhs), Some(op)) = (lhs, op) else {
+        return Err(ParseError {
+            message: "restriction needs a comparison, e.g. {x > 0}".into(),
+            position: toks[0].pos,
+        });
+    };
+    let rhs = parse_with(rest.to_vec(), &["x", "y", "theta", "t"], input_len)?;
+    checks.push((lhs, op, rhs));
+    Ok(Constraint { checks })
+}
+
+/// Index of the first token satisfying `pred` outside any parentheses.
+fn top_level_pos(toks: &[Token], pred: impl Fn(&TokenKind) -> bool) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate() {
+        match t.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth -= 1,
+            _ => {
+                if depth == 0 && pred(&t.kind) {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Classify the expression part of a curve (everything before any
+/// `{...}` restriction).
+fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
     // `lhs = rhs` form: `y = f(x)` (explicit) or `r = f(theta)` (polar).
     if let Some(Token {
         kind: TokenKind::Ident(lhs),
         ..
-    }) = tokens.first()
+    }) = toks.first()
     {
         if matches!(
-            tokens.get(1),
+            toks.get(1),
             Some(Token {
                 kind: TokenKind::Eq,
                 ..
             })
         ) {
-            let rhs = &tokens[2..];
-            return match lhs.as_str() {
-                "y" => Ok(Parsed::Explicit(parse_with(
-                    rhs.to_vec(),
-                    &[],
-                    input.len(),
-                )?)),
+            let rhs = &toks[2..];
+            match lhs.as_str() {
+                "y" => {
+                    return Ok(Parsed::Explicit(parse_with(
+                        rhs.to_vec(),
+                        &[],
+                        input_len,
+                    )?))
+                }
                 "r" => {
-                    let expr = parse_with(rhs.to_vec(), &["theta"], input.len())?;
+                    let expr = parse_with(rhs.to_vec(), &["theta"], input_len)?;
                     let mut vars = Vec::new();
                     collect_vars(&expr, &mut vars);
                     let bad: Vec<&str> = vars
@@ -462,28 +707,25 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
                             message: format!(
                                 "polar r = f(theta) takes theta as its variable (found {bad:?})"
                             ),
-                            position: tokens[0].pos,
+                            position: toks[0].pos,
                         });
                     }
-                    Ok(Parsed::Polar(expr))
+                    return Ok(Parsed::Polar(expr));
                 }
-                other => Err(ParseError {
-                    message: format!(
-                        "unsupported left-hand side '{other}' (use y = for f(x), r = for polar)"
-                    ),
-                    position: tokens[0].pos,
-                }),
-            };
+                // Any other `lhs = rhs` (e.g. `x=3`) is an implicit equation
+                // and falls through to the equation handling below.
+                _ => {}
+            }
         }
     }
 
     // Parenthesized tuple form: `(a, b)` point or `(x(t), y(t))` parametric.
-    if tokens[0].kind == TokenKind::LParen {
+    if toks[0].kind == TokenKind::LParen {
         // Scan for the first comma at depth 1 and the matching close paren.
         let mut depth = 1usize; // we are inside the opening paren
         let mut comma = None;
         let mut close = None;
-        for (i, tok) in tokens.iter().enumerate().skip(1) {
+        for (i, tok) in toks.iter().enumerate().skip(1) {
             match tok.kind {
                 TokenKind::LParen => depth += 1,
                 TokenKind::RParen => {
@@ -498,14 +740,14 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
             }
         }
         if let (Some(comma), Some(close)) = (comma, close) {
-            if close + 1 != tokens.len() {
+            if close + 1 != toks.len() {
                 return Err(ParseError {
                     message: "unexpected trailing input".into(),
-                    position: tokens[close + 1].pos,
+                    position: toks[close + 1].pos,
                 });
             }
-            let left = parse_with(tokens[1..comma].to_vec(), &["t"], input.len())?;
-            let right = parse_with(tokens[comma + 1..close].to_vec(), &["t"], input.len())?;
+            let left = parse_with(toks[1..comma].to_vec(), &["t"], input_len)?;
+            let right = parse_with(toks[comma + 1..close].to_vec(), &["t"], input_len)?;
             let mut vars = Vec::new();
             collect_vars(&left, &mut vars);
             collect_vars(&right, &mut vars);
@@ -534,8 +776,75 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
         }
     }
 
+    // Top-level comparison -> inequality (M3): `y > x^2`, `x^2+y^2 < 4`.
+    if let Some(p) = top_level_pos(toks, TokenKind::is_cmp) {
+        let op = toks[p].kind.as_cmp().expect("is_cmp checked");
+        if p == 0 {
+            return Err(ParseError {
+                message: "comparison is missing a left side".into(),
+                position: toks[p].pos,
+            });
+        }
+        if top_level_pos(&toks[p + 1..], TokenKind::is_cmp).is_some() {
+            return Err(ParseError {
+                message: "chained comparison — wrap restrictions in braces, e.g. {2 < x < 5}"
+                    .into(),
+                position: toks[p].pos,
+            });
+        }
+        let lhs = parse_with(toks[..p].to_vec(), &["x", "y"], input_len)?;
+        let rhs = parse_with(toks[p + 1..].to_vec(), &["x", "y"], input_len)?;
+        return Ok(Parsed::Inequality(lhs, op, rhs));
+    }
+
+    // Top-level '=' -> implicit equation F(x, y) = 0 (M3), normalized to
+    // lhs - rhs = 0. Both sides may use x and y (e.g. `x^2+y^2=1`).
+    let mut depth = 0i32;
+    let mut eq_positions = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth -= 1,
+            TokenKind::Eq if depth == 0 => eq_positions.push(i),
+            _ => {}
+        }
+    }
+    match eq_positions.len() {
+        1 => {
+            let p = eq_positions[0];
+            if p == 0 || p + 1 == toks.len() {
+                return Err(ParseError {
+                    message: "equation needs both sides".into(),
+                    position: toks[p].pos,
+                });
+            }
+            let lhs = parse_with(toks[..p].to_vec(), &["x", "y"], input_len)?;
+            let rhs = parse_with(toks[p + 1..].to_vec(), &["x", "y"], input_len)?;
+            return Ok(Parsed::Implicit(Expr::Sub(Box::new(lhs), Box::new(rhs))));
+        }
+        n if n > 1 => {
+            return Err(ParseError {
+                message: "equations take exactly one '='".into(),
+                position: toks[eq_positions[1]].pos,
+            });
+        }
+        _ => {}
+    }
+
+    // Bare `y` without an equation: point at the valid forms.
+    if let Some(i) = toks
+        .iter()
+        .position(|t| matches!(&t.kind, TokenKind::Ident(n) if n == "y"))
+    {
+        return Err(ParseError {
+            message: "'y' is only valid inside equations: y = f(x), F(x, y) = 0, or F(x, y) < 0"
+                .into(),
+            position: toks[i].pos,
+        });
+    }
+
     // Bare explicit expression: f(x).
-    Ok(Parsed::Explicit(parse_with(tokens, &[], input.len())?))
+    Ok(Parsed::Explicit(parse_with(toks.to_vec(), &[], input_len)?))
 }
 
 /// Parse a token slice as one complete expression (nothing trailing), with
@@ -614,6 +923,36 @@ pub fn eval_var(expr: &Expr, name: &str, value: f64) -> f64 {
 /// Evaluate a parsed expression at `x` (the explicit-curve variable).
 pub fn eval(expr: &Expr, x: f64) -> f64 {
     eval_var(expr, "x", x)
+}
+
+/// Evaluate an expression at both `x` and `y` (implicit curves, inequality
+/// shading, restrictions). `pi`/`e` resolve as constants; unknown names are
+/// NaN, like [`eval_var`].
+pub fn eval2(expr: &Expr, x: f64, y: f64) -> f64 {
+    match expr {
+        Expr::Num(n) => *n,
+        Expr::Var(n) => match n.as_str() {
+            "x" => x,
+            "y" => y,
+            "pi" => std::f64::consts::PI,
+            "e" => std::f64::consts::E,
+            _ => f64::NAN, // unreachable: validated at parse time
+        },
+        Expr::Neg(a) => -eval2(a, x, y),
+        Expr::Add(a, b) => eval2(a, x, y) + eval2(b, x, y),
+        Expr::Sub(a, b) => eval2(a, x, y) - eval2(b, x, y),
+        Expr::Mul(a, b) => eval2(a, x, y) * eval2(b, x, y),
+        Expr::Div(a, b) => eval2(a, x, y) / eval2(b, x, y),
+        Expr::Pow(a, b) => eval2(a, x, y).powf(eval2(b, x, y)),
+        Expr::Call(fname, args) => {
+            let v = eval2(&args[0], x, y);
+            FUNCTIONS
+                .iter()
+                .find(|(n, _)| *n == fname.as_str())
+                .map(|(_, f)| f(v))
+                .unwrap_or(f64::NAN)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -961,5 +1300,122 @@ mod tests {
         assert!(matches!(q, Parsed::Polar(_)));
         // A word that merely starts with π is not an alias.
         assert!(parse("πx").is_err() || format!("{:?}", parse("πx")).contains("unknown"));
+    }
+
+    #[test]
+    fn implicit_equations() {
+        // Any equation with both variables normalizes to F = lhs - rhs = 0.
+        let circle = curve("x^2+y^2=1");
+        assert!(matches!(circle, Parsed::Implicit(_)));
+        assert!(matches!(curve("y^2=x"), Parsed::Implicit(_)));
+        assert!(matches!(curve("x y=1"), Parsed::Implicit(_)));
+        assert!(matches!(curve("x=3"), Parsed::Implicit(_)));
+        // y = / r = prefixes still win.
+        assert!(matches!(curve("y=x^2"), Parsed::Explicit(_)));
+        assert!(matches!(curve("r=1+sin(theta)"), Parsed::Polar(_)));
+        // theta/t are not allowed in equations.
+        assert!(parse_curve("x^2+y^2=theta").is_err());
+        // Multiple '=' is rejected (via a non-prefix form).
+        let err = parse_curve("1=2=3").unwrap_err().message;
+        assert!(err.contains("exactly one"), "{err}");
+    }
+
+    #[test]
+    fn inequalities() {
+        use Parsed::Inequality;
+        assert!(matches!(curve("y>x^2"), Inequality(_, CmpOp::Gt, _)));
+        assert!(matches!(
+            curve("x^2+y^2<4"),
+            Inequality(_, CmpOp::Lt, _)
+        ));
+        assert!(matches!(
+            curve("y>=sin(x)"),
+            Inequality(_, CmpOp::Ge, _)
+        ));
+        assert!(matches!(curve("x<=3"), Inequality(_, CmpOp::Le, _)));
+        assert!(matches!(curve("y!=x"), Inequality(_, CmpOp::Ne, _)));
+        // Chained comparisons point at the brace form.
+        let err = parse_curve("2<x<5").unwrap_err().message;
+        assert!(err.contains("{2 < x < 5}"), "{err}");
+        // Missing sides.
+        assert!(parse_curve("<5").is_err());
+        assert!(parse_curve("x>").is_err());
+        // A lone '!' is not an operator.
+        assert!(parse_curve("!x").unwrap_err().message.contains("'!='"));
+    }
+
+    #[test]
+    fn restrictions() {
+        // Simple restriction wraps the form.
+        let c = curve("x^2 {x >= 0}");
+        let Parsed::Constrained(inner, constraint) = c else {
+            panic!("expected Constrained, got {c:?}")
+        };
+        assert!(matches!(*inner, Parsed::Explicit(_)));
+        assert_eq!(constraint.checks.len(), 1);
+        assert!(constraint.holds(1.0, 1.0));
+        assert!(!constraint.holds(-1.0, 1.0));
+        // Chained restriction becomes two checks.
+        let c = curve("x^2 {-1<=x<=1}");
+        let Parsed::Constrained(_, constraint) = c else {
+            panic!("expected Constrained")
+        };
+        assert_eq!(constraint.checks.len(), 2);
+        assert!(constraint.holds(0.0, 0.0));
+        assert!(constraint.holds(1.0, 99.0));
+        assert!(!constraint.holds(1.5, 0.0));
+        assert!(!constraint.holds(-1.5, 0.0));
+        // Hole restriction.
+        let c = curve("(x^2-1)/(x-1) {x != 1}");
+        let Parsed::Constrained(_, constraint) = c else {
+            panic!("expected Constrained")
+        };
+        assert!(constraint.holds(0.0, 1.0));
+        assert!(!constraint.holds(1.0, 2.0));
+        // Restrictions on polar/parametric forms work too (theta/t allowed).
+        assert!(matches!(curve("r=1 {theta<pi}"), Parsed::Constrained(..)));
+        assert!(matches!(curve("(cos(t),sin(t)) {t>=0}"), Parsed::Constrained(..)));
+        // A restriction naming a variable the curve does not use parses;
+        // the name evaluates to NaN, which fails the comparison.
+        assert!(parse_curve("x^2 {theta>0}").is_ok());
+    }
+
+    #[test]
+    fn restriction_errors() {
+        let unclosed = parse_curve("x^2 {x>0").unwrap_err().message;
+        assert!(unclosed.contains("unclosed"), "{unclosed}");
+        let empty = parse_curve("x^2 {}").unwrap_err().message;
+        assert!(empty.contains("empty"), "{empty}");
+        let no_cmp = parse_curve("x^2 {x}").unwrap_err().message;
+        assert!(no_cmp.contains("comparison"), "{no_cmp}");
+        let trailing = parse_curve("x^2 {x>0} x").unwrap_err().message;
+        assert!(trailing.contains("must come last"), "{trailing}");
+        let bare = parse_curve("{x>0} x^2").unwrap_err().message;
+        assert!(bare.contains("must come last"), "{bare}");
+    }
+
+    #[test]
+    fn bare_y_points_at_equation_forms() {
+        let err = parse_curve("x+y").unwrap_err().message;
+        assert!(err.contains("y = f(x)"), "{err}");
+        assert!(err.contains("F(x, y) = 0"), "{err}");
+    }
+
+    #[test]
+    fn eval2_and_cmpops() {
+        // eval2 needs x and y, so build the expressions via equation forms.
+        let Parsed::Implicit(e) = curve("x^2+y^2=0") else {
+            panic!("expected implicit")
+        };
+        assert!((eval2(&e, 3.0, 4.0) - 25.0).abs() < 1e-12);
+        let Parsed::Implicit(e) = curve("x-y=0") else {
+            panic!("expected implicit")
+        };
+        assert!((eval2(&e, 3.0, 1.0) - 2.0).abs() < 1e-12);
+        // NaN operands make every comparison false.
+        assert!(!CmpOp::Lt.test(f64::NAN, 1.0));
+        assert!(!CmpOp::Ne.test(f64::NAN, 1.0));
+        assert!(CmpOp::Ne.test(2.0, 1.0));
+        assert!(!CmpOp::Ne.test(1.0, 1.0 + 1e-15));
     }
 }

@@ -136,6 +136,30 @@ impl Curve {
                 Some((parser::eval_var(xe, "t", v), parser::eval_var(ye, "t", v)))
             }
             parser::Parsed::Point(..) => None,
+            parser::Parsed::Implicit(_) | parser::Parsed::Inequality(..) => None,
+            parser::Parsed::Constrained(inner, restriction) => {
+                // Sample the inner form, then drop points the restriction
+                // excludes.
+                let point = match inner.as_ref() {
+                    parser::Parsed::Explicit(expr) => (v, parser::eval(expr, v)),
+                    parser::Parsed::Polar(expr) => {
+                        let r = parser::eval_var(expr, "theta", v);
+                        (r * v.cos(), r * v.sin())
+                    }
+                    parser::Parsed::Parametric(xe, ye) => (
+                        parser::eval_var(xe, "t", v),
+                        parser::eval_var(ye, "t", v),
+                    ),
+                    parser::Parsed::Point(..)
+                    | parser::Parsed::Implicit(_)
+                    | parser::Parsed::Inequality(..)
+                    | parser::Parsed::Constrained(..) => return None,
+                };
+                (point.0.is_finite()
+                    && point.1.is_finite()
+                    && restriction.holds(point.0, point.1))
+                    .then_some(point)
+            }
         }
     }
 
@@ -870,6 +894,22 @@ impl App {
                     }
                 }
                 parser::Parsed::Polar(..) | parser::Parsed::Parametric(..) => {}
+                parser::Parsed::Implicit(..) | parser::Parsed::Inequality(..) => {}
+                parser::Parsed::Constrained(inner_kind, restriction) => {
+                    // Trace the inner explicit part, skipping points the
+                    // restriction excludes.
+                    if let parser::Parsed::Explicit(expr) = inner_kind.as_ref() {
+                        let y = parser::eval(expr, wx);
+                        if !y.is_finite() || !restriction.holds(wx, y) {
+                            continue;
+                        }
+                        let d =
+                            (y - wy).abs() * f64::from(inner.height) / self.viewport.y_span();
+                        if best.is_none_or(|(_, bd, _)| d < bd) {
+                            best = Some((i, d, (wx, y)));
+                        }
+                    }
+                }
             }
         }
         match best {
@@ -1262,12 +1302,15 @@ fn rasterize_series(
 
 /// Plot every visible curve into `buf` within the plot area `inner`:
 /// explicit curves sample along x, polar/parametric curves sample over
-/// theta, t in [-4pi, 4pi], and points render as labeled markers.
+/// theta, t in [-4pi, 4pi], implicit curves use marching squares,
+/// inequalities shade their region plus a (dashed when strict) boundary,
+/// and points render as labeled markers. `{...}` restrictions mask samples.
 fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
     let vp = &app.viewport;
     let x_samples = usize::from(inner.width) * 3;
     for curve in app.curves.iter().filter(|c| c.visible) {
-        match &curve.kind {
+        let (kind, restriction) = curve_parts(&curve.kind);
+        match kind {
             parser::Parsed::Point(..) => {
                 if let Some((x, y)) = curve.as_point() {
                     let text = format!("({}, {})", fmt_num(x), fmt_num(y));
@@ -1284,29 +1327,396 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                     draw_dot_label(buf, inner, vp, &marker);
                 }
             }
+            parser::Parsed::Implicit(expr) => {
+                let f = |x: f64, y: f64| parser::eval2(expr, x, y);
+                let segments = marching_squares(&f, vp, inner);
+                let points = segment_points(&segments, restriction);
+                rasterize_series(buf, inner, vp, curve.color, points.into_iter());
+            }
+            parser::Parsed::Inequality(lhs, op, rhs) => {
+                // Shade the region where the comparison holds (Ne: boundary
+                // only — there is no side to fill).
+                if *op != parser::CmpOp::Ne {
+                    shade_region(buf, inner, vp, curve.color, kind, restriction);
+                }
+                // Boundary F = lhs - rhs = 0; strict inequalities draw a
+                // dashed (gapped) boundary, non-strict a solid one.
+                let f_expr = parser::Expr::Sub(Box::new(lhs.clone()), Box::new(rhs.clone()));
+                let f = |x: f64, y: f64| parser::eval2(&f_expr, x, y);
+                let segments = marching_squares(&f, vp, inner);
+                let dashed = matches!(op, parser::CmpOp::Lt | parser::CmpOp::Gt);
+                let points = if dashed {
+                    // Dash by arc length: 2 cells on, 2 cells off.
+                    let cell = (vp.x_span() / f64::from(inner.width)
+                        + vp.y_span() / f64::from(inner.height))
+                        / 2.0;
+                    dashed_points(&segments, restriction, 2.0 * cell, 4.0 * cell)
+                } else {
+                    segment_points(&segments, restriction)
+                };
+                rasterize_series(buf, inner, vp, curve.color, points.into_iter());
+            }
             kind => {
                 let points: Box<dyn Iterator<Item = (f64, f64)>> = match kind {
                     parser::Parsed::Explicit(expr) => Box::new((0..=x_samples).map(|i| {
                         let x = vp.x_min + vp.x_span() * (i as f64) / (x_samples as f64);
-                        (x, parser::eval(expr, x))
+                        let y = parser::eval(expr, x);
+                        match restriction {
+                            Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
+                            _ => (x, y),
+                        }
                     })),
                     parser::Parsed::Polar(expr) => Box::new((0..=PARAM_SAMPLES).map(|i| {
                         let th =
                             -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
                         let r = parser::eval_var(expr, "theta", th);
-                        (r * th.cos(), r * th.sin())
+                        let (x, y) = (r * th.cos(), r * th.sin());
+                        match restriction {
+                            Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
+                            _ => (x, y),
+                        }
                     })),
                     parser::Parsed::Parametric(xe, ye) => Box::new((0..=PARAM_SAMPLES).map(|i| {
                         let t =
                             -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
-                        (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t))
+                        let (x, y) = (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
+                        match restriction {
+                            Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
+                            _ => (x, y),
+                        }
                     })),
-                    parser::Parsed::Point(..) => unreachable!("handled above"),
+                    parser::Parsed::Point(..)
+                    | parser::Parsed::Implicit(..)
+                    | parser::Parsed::Inequality(..) => unreachable!("handled above"),
+                    parser::Parsed::Constrained(..) => unreachable!("unwrapped by curve_parts"),
                 };
                 rasterize_series(buf, inner, vp, curve.color, points);
+                // `x != c` restrictions mark removable holes with an open
+                // circle at the two-sided limit position.
+                if let (parser::Parsed::Explicit(expr), Some(c)) = (kind, restriction) {
+                    for (lhs, op, rhs) in &c.checks {
+                        if *op != parser::CmpOp::Ne {
+                            continue;
+                        }
+                        let hole_x = match (lhs, rhs) {
+                            (parser::Expr::Var(n), parser::Expr::Num(k)) if n == "x" => *k,
+                            (parser::Expr::Num(k), parser::Expr::Var(n)) if n == "x" => *k,
+                            _ => continue,
+                        };
+                        let Some(hole_y) = removable_limit(expr, hole_x, vp) else {
+                            continue;
+                        };
+                        let on_screen = hole_x >= vp.x_min
+                            && hole_x <= vp.x_max
+                            && hole_y >= vp.y_min
+                            && hole_y <= vp.y_max;
+                        if on_screen {
+                            draw_marker(
+                                buf,
+                                inner,
+                                vp,
+                                hole_x,
+                                hole_y,
+                                '○',
+                                Style::default()
+                                    .fg(curve.color)
+                                    .bg(app.theme.canvas()),
+                            );
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+/// Split a [`parser::Parsed`] into its inner form and trailing restriction.
+fn curve_parts(
+    kind: &parser::Parsed,
+) -> (&parser::Parsed, Option<&parser::Constraint>) {
+    match kind {
+        parser::Parsed::Constrained(inner, restriction) => (inner.as_ref(), Some(restriction)),
+        other => (other, None),
+    }
+}
+
+/// Marching squares: zero-crossing segments of `f` over the plot grid.
+/// Samples f at cell corners, linearly interpolates the crossing on each
+/// straddling edge, and resolves the two ambiguous diagonal cases (5/10)
+/// with the cell-center sample. Cells touching a NaN corner are skipped.
+fn marching_squares(
+    f: &dyn Fn(f64, f64) -> f64,
+    vp: &Viewport,
+    inner: Rect,
+) -> Vec<[(f64, f64); 2]> {
+    let w = usize::from(inner.width);
+    let h = usize::from(inner.height);
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    // Corner samples on a (w+1) x (h+1) lattice; row 0 is the top edge.
+    let mut val = vec![f64::NAN; (w + 1) * (h + 1)];
+    for j in 0..=h {
+        let y = vp.y_max - vp.y_span() * (j as f64) / (h as f64);
+        for i in 0..=w {
+            let x = vp.x_min + vp.x_span() * (i as f64) / (w as f64);
+            val[j * (w + 1) + i] = f(x, y);
+        }
+    }
+    let at = |i: usize, j: usize| val[j * (w + 1) + i];
+    let mut segments = Vec::new();
+    for j in 0..h {
+        for i in 0..w {
+            let (tl, tr, bl, br) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
+            if tl.is_nan() || tr.is_nan() || bl.is_nan() || br.is_nan() {
+                continue;
+            }
+            // Bit flags for the positive side: 1=TL, 2=TR, 4=BR, 8=BL.
+            let mut case = 0u8;
+            if tl > 0.0 {
+                case |= 1;
+            }
+            if tr > 0.0 {
+                case |= 2;
+            }
+            if br > 0.0 {
+                case |= 4;
+            }
+            if bl > 0.0 {
+                case |= 8;
+            }
+            if case == 0 || case == 15 {
+                continue;
+            }
+            // Cell edges in world coordinates.
+            let x0 = vp.x_min + vp.x_span() * (i as f64) / (w as f64);
+            let x1 = vp.x_min + vp.x_span() * ((i + 1) as f64) / (w as f64);
+            let y0 = vp.y_max - vp.y_span() * (j as f64) / (h as f64);
+            let y1 = vp.y_max - vp.y_span() * ((j + 1) as f64) / (h as f64);
+            // Edge crossings by linear interpolation; only edges whose
+            // endpoints straddle zero are used by each case.
+            let top = || (x0 + (x1 - x0) * tl / (tl - tr), y0);
+            let right = || (x1, y0 + (y1 - y0) * tr / (tr - br));
+            let bottom = || (x0 + (x1 - x0) * bl / (bl - br), y1);
+            let left = || (x0, y0 + (y1 - y0) * tl / (tl - bl));
+            match case {
+                // Single-corner cases (and their complements) cut that corner.
+                1 | 14 => segments.push([left(), top()]),
+                2 | 13 => segments.push([top(), right()]),
+                3 | 12 => segments.push([left(), right()]),
+                4 | 11 => segments.push([right(), bottom()]),
+                6 | 9 => segments.push([top(), bottom()]),
+                7 | 8 => segments.push([left(), bottom()]),
+                // Diagonal cases: resolve with the center sample. When the
+                // center matches one diagonal, that diagonal stays connected
+                // and the contour isolates the other two corners.
+                5 => {
+                    if (tl + tr + bl + br) / 4.0 > 0.0 {
+                        segments.push([top(), right()]);
+                        segments.push([left(), bottom()]);
+                    } else {
+                        segments.push([left(), top()]);
+                        segments.push([right(), bottom()]);
+                    }
+                }
+                _ => {
+                    // case 10 (TR/BL positive diagonal).
+                    if (tl + tr + bl + br) / 4.0 > 0.0 {
+                        segments.push([left(), top()]);
+                        segments.push([right(), bottom()]);
+                    } else {
+                        segments.push([top(), right()]);
+                        segments.push([left(), bottom()]);
+                    }
+                }
+            }
+        }
+    }
+    segments
+}
+
+/// Turn marching-squares segments into a rasterizable point stream: NaN
+/// separators between segments, restriction filtering by midpoint.
+fn segment_points(
+    segments: &[[(f64, f64); 2]],
+    restriction: Option<&parser::Constraint>,
+) -> Vec<(f64, f64)> {
+    let mut points = Vec::new();
+    for seg in segments {
+        if !segment_allowed(seg, restriction) {
+            continue;
+        }
+        points.push(seg[0]);
+        points.push(seg[1]);
+        points.push((f64::NAN, f64::NAN)); // separator
+    }
+    points
+}
+
+/// Midpoint restriction filter for one marching-squares segment.
+fn segment_allowed(seg: &[(f64, f64); 2], restriction: Option<&parser::Constraint>) -> bool {
+    match restriction {
+        Some(c) => {
+            let mid_x = (seg[0].0 + seg[1].0) / 2.0;
+            let mid_y = (seg[0].1 + seg[1].1) / 2.0;
+            c.holds(mid_x, mid_y)
+        }
+        None => true,
+    }
+}
+
+/// Dashed boundary stream (strict inequalities): chain segments into
+/// polylines — adjacent cells compute identical edge crossings, so
+/// endpoints match exactly — then resample each polyline at a fine step
+/// and keep only the runs where `arc_length mod period < dash`, with NaN
+/// between dashes.
+fn dashed_points(
+    segments: &[[(f64, f64); 2]],
+    restriction: Option<&parser::Constraint>,
+    dash: f64,
+    period: f64,
+) -> Vec<(f64, f64)> {
+    use std::collections::HashMap;
+    let key = |p: (f64, f64)| (p.0.to_bits(), p.1.to_bits());
+    let mut by_end: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        if !segment_allowed(seg, restriction) {
+            continue;
+        }
+        by_end.entry(key(seg[0])).or_default().push(idx);
+        by_end.entry(key(seg[1])).or_default().push(idx);
+    }
+    let mut used = vec![false; segments.len()];
+    let mut points = Vec::new();
+    let step = dash / 4.0;
+    for start in 0..segments.len() {
+        if used[start] || !segment_allowed(&segments[start], restriction) {
+            continue;
+        }
+        used[start] = true;
+        // Extend the polyline forward and backward from the seed segment.
+        let mut path: Vec<(f64, f64)> = vec![segments[start][0], segments[start][1]];
+        loop {
+            let last = *path.last().unwrap();
+            let next = by_end
+                .get(&key(last))
+                .and_then(|ids| ids.iter().copied().find(|id| !used[*id]));
+            let Some(next) = next else { break };
+            used[next] = true;
+            let seg = segments[next];
+            path.push(if key(seg[0]) == key(last) { seg[1] } else { seg[0] });
+        }
+        loop {
+            let first = path[0];
+            let prev = by_end
+                .get(&key(first))
+                .and_then(|ids| ids.iter().copied().find(|id| !used[*id]));
+            let Some(prev) = prev else { break };
+            used[prev] = true;
+            let seg = segments[prev];
+            path.insert(0, if key(seg[1]) == key(first) { seg[0] } else { seg[1] });
+        }
+        // Resample by arc length, keeping dash-length runs.
+        let mut s = 0.0; // arc length at the start of the current window
+        let mut in_dash = false;
+        for w in path.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            if len == 0.0 {
+                continue;
+            }
+            let mut t = 0.0;
+            while t <= len {
+                let phase = (s + t) % period;
+                let frac = t / len;
+                let p = (a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac);
+                if phase < dash {
+                    points.push(p);
+                    in_dash = true;
+                } else if in_dash {
+                    points.push((f64::NAN, f64::NAN));
+                    in_dash = false;
+                }
+                t += step;
+            }
+            s += len;
+        }
+        if in_dash {
+            points.push((f64::NAN, f64::NAN));
+        }
+    }
+    points
+}
+
+/// Shade every cell whose center satisfies `lhs op rhs` (inequality fill).
+fn shade_region(
+    buf: &mut Buffer,
+    inner: Rect,
+    vp: &Viewport,
+    color: Color,
+    kind: &parser::Parsed,
+    restriction: Option<&parser::Constraint>,
+) {
+    let (lhs, op, rhs) = match kind {
+        parser::Parsed::Inequality(lhs, op, rhs) => (lhs, *op, rhs),
+        _ => return,
+    };
+    let style = Style::default().fg(color).add_modifier(Modifier::DIM);
+    for row in 0..inner.height {
+        for col in 0..inner.width {
+            let (wx, wy) = vp.cell_to_world(inner, col, row);
+            if !op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy)) {
+                continue;
+            }
+            if let Some(c) = restriction {
+                if !c.holds(wx, wy) {
+                    continue;
+                }
+            }
+            if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
+                cell.set_char('░');
+                paint_cell(cell, style);
+            }
+        }
+    }
+}
+
+/// Draw a single glyph at a world position (open-circle hole markers).
+fn draw_marker(
+    buf: &mut Buffer,
+    inner: Rect,
+    vp: &Viewport,
+    x: f64,
+    y: f64,
+    ch: char,
+    style: Style,
+) {
+    let col = vp.world_to_cell_x(inner, x);
+    let row = vp.world_to_cell_y(inner, y);
+    if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
+        cell.set_char(ch);
+        paint_cell(cell, style);
+    }
+}
+
+/// Estimate the two-sided limit of `expr` at `x` for hole markers: finite
+/// and converging on both sides means a removable discontinuity; anything
+/// else (asymptotes blow up as h shrinks, jumps stay fixed) is not a hole.
+fn removable_limit(expr: &parser::Expr, x: f64, vp: &Viewport) -> Option<f64> {
+    let h = vp.x_span() / 10_000.0;
+    let left = parser::eval(expr, x - h);
+    let right = parser::eval(expr, x + h);
+    if !left.is_finite() || !right.is_finite() {
+        return None;
+    }
+    // A smooth function differs by O(h·slope) across ±h; an asymptote
+    // differs by O(1/h); a jump differs by the (fixed) jump size. Tolerate
+    // anything growing no faster than linearly in h.
+    let scale = left.abs().max(right.abs()).max(1.0);
+    if (left - right).abs() > 100.0 * h * scale {
+        return None; // jump or asymptote, not a hole
+    }
+    Some((left + right) / 2.0)
 }
 
 /// Mark quadrant coverage of a clipped world-space segment (32 samples).
@@ -1681,6 +2091,8 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  point (a, b):  (2, 3), (pi, e)"),
         item("  polar r = f(theta):  r=cos(2theta)"),
         item("  parametric:  (cos(t), sin(t))"),
+        item("  implicit:  x^2+y^2=1  ·  y>x^2 shades"),
+        item("  restrict:  x^2 {x>=0}  ·  piecewise { -1<=x<=1 }"),
         item("  funcs sin cos tan exp ln sqrt abs ..."),
         item("  consts pi e · implicit mul: 2x, 3(x+1)"),
         item("  pi/theta display as π/θ · paste π θ works"),
@@ -2543,4 +2955,152 @@ unknown = 42
         assert!(all.contains("2π"), "sidebar shows 2π");
         assert!(!all.contains("2pi"), "raw '2pi' not displayed");
     }
+
+    #[test]
+    fn implicit_circle_renders() {
+        // M3 acceptance: x^2+y^2=1 renders the unit circle via marching squares.
+        let (buf, inner) = render_single("x^2+y^2=1", 60, 24);
+        assert_unit_circle_painted(&buf, inner, &App::default().viewport);
+    }
+
+    #[test]
+    fn implicit_vertical_line_renders() {
+        // x=3 is a valid implicit equation (vertical line).
+        let (buf, inner) = render_single("x=3", 60, 24);
+        let vp = &App::default().viewport;
+        for wy in [-5.0, 0.0, 5.0] {
+            let col = inner.x + vp.world_to_cell_x(inner, 3.0);
+            let row = inner.y + vp.world_to_cell_y(inner, wy);
+            let cell = buf.cell((col, row)).expect("cell in bounds");
+            assert_eq!(cell.fg, CURVE_COLORS[0], "vertical line missing at y={wy}");
+        }
+    }
+
+    #[test]
+    fn inequality_shades_holding_region() {
+        // y > x^2: above the parabola is shaded with '░', below is not.
+        let (buf, inner) = render_single("y>x^2", 60, 24);
+        let vp = &App::default().viewport;
+        let above = buf
+            .cell((
+                inner.x + vp.world_to_cell_x(inner, 0.0),
+                inner.y + vp.world_to_cell_y(inner, 5.0),
+            ))
+            .expect("cell in bounds");
+        assert_eq!(above.symbol(), "░", "region above parabola shaded");
+        assert_eq!(above.fg, CURVE_COLORS[0]);
+        let below = buf
+            .cell((
+                inner.x + vp.world_to_cell_x(inner, 0.0),
+                inner.y + vp.world_to_cell_y(inner, -5.0),
+            ))
+            .expect("cell in bounds");
+        assert_ne!(below.symbol(), "░", "region below parabola not shaded");
+    }
+
+    #[test]
+    fn strict_inequality_boundary_is_dashed() {
+        // y > x: the boundary y=x has gaps (strict), unlike a dense curve.
+        let (buf, inner) = render_single("y>x", 60, 24);
+        let vp = &App::default().viewport;
+        let mut gaps = 0;
+        for i in -9..9 {
+            let wx = i as f64;
+            let col = inner.x + vp.world_to_cell_x(inner, wx);
+            let row = inner.y + vp.world_to_cell_y(inner, wx);
+            let cell = buf.cell((col, row)).expect("cell in bounds");
+            if cell.fg != CURVE_COLORS[0] {
+                gaps += 1;
+            }
+        }
+        assert!(gaps >= 2, "strict boundary should have gaps, found {gaps}");
+    }
+
+    #[test]
+    fn restriction_masks_domain() {
+        // x^2 {x>=0}: left half is masked out.
+        let (buf, inner) = render_single("x^2 {x>=0}", 60, 24);
+        let vp = &App::default().viewport;
+        let painted = buf
+            .cell((
+                inner.x + vp.world_to_cell_x(inner, 2.0),
+                inner.y + vp.world_to_cell_y(inner, 4.0),
+            ))
+            .expect("cell in bounds");
+        assert_eq!(painted.fg, CURVE_COLORS[0], "right half drawn");
+        let masked = buf
+            .cell((
+                inner.x + vp.world_to_cell_x(inner, -2.0),
+                inner.y + vp.world_to_cell_y(inner, 4.0),
+            ))
+            .expect("cell in bounds");
+        assert_ne!(masked.fg, CURVE_COLORS[0], "left half masked");
+    }
+
+    #[test]
+    fn piecewise_restriction_keeps_middle_only() {
+        // x^2 {-1<=x<=1}: only the middle segment is drawn.
+        let (buf, inner) = render_single("x^2 {-1<=x<=1}", 60, 24);
+        let vp = &App::default().viewport;
+        let middle = buf
+            .cell((
+                inner.x + vp.world_to_cell_x(inner, 0.0),
+                inner.y + vp.world_to_cell_y(inner, 0.0),
+            ))
+            .expect("cell in bounds");
+        assert_eq!(middle.fg, CURVE_COLORS[0], "middle kept");
+        let outside = buf
+            .cell((
+                inner.x + vp.world_to_cell_x(inner, 2.0),
+                inner.y + vp.world_to_cell_y(inner, 4.0),
+            ))
+            .expect("cell in bounds");
+        assert_ne!(outside.fg, CURVE_COLORS[0], "outside dropped");
+    }
+
+    #[test]
+    fn hole_restriction_draws_open_circle() {
+        // (x^2-1)/(x-1) {x != 1}: line y=x+1 with an open circle at (1, 2).
+        let (buf, inner) = render_single("(x^2-1)/(x-1) {x != 1}", 60, 24);
+        let vp = &App::default().viewport;
+        let hole = buf
+            .cell((
+                inner.x + vp.world_to_cell_x(inner, 1.0),
+                inner.y + vp.world_to_cell_y(inner, 2.0),
+            ))
+            .expect("cell in bounds");
+        assert_eq!(hole.symbol(), "○", "open circle at the hole");
+        assert_eq!(hole.fg, CURVE_COLORS[0]);
+        // The rest of the line still draws.
+        let line = buf
+            .cell((
+                inner.x + vp.world_to_cell_x(inner, 2.0),
+                inner.y + vp.world_to_cell_y(inner, 3.0),
+            ))
+            .expect("cell in bounds");
+        assert_eq!(line.fg, CURVE_COLORS[0], "line continues past the hole");
+    }
+
+    #[test]
+    fn marching_squares_finds_zero_set() {
+        // f = x: the zero set is the vertical line x=0.
+        let vp = Viewport::default();
+        let inner = Rect::new(0, 0, 20, 10);
+        let segments = marching_squares(&|x: f64, _: f64| x, &vp, inner);
+        assert!(!segments.is_empty(), "zero set found");
+        for seg in &segments {
+            assert!(seg[0].0.abs() < 0.5 && seg[1].0.abs() < 0.5, "on x=0: {seg:?}");
+        }
+        // f = x*y (saddle): zero set is both axes; NaN corners are skipped.
+        let segments = marching_squares(&|x: f64, y: f64| x * y, &vp, inner);
+        assert!(segments.len() >= 2, "saddle zero set: {}", segments.len());
+        // f with NaN domain: cells touching NaN are skipped, not panicked.
+        let segments = marching_squares(
+            &|x: f64, _: f64| if x < 0.0 { f64::NAN } else { x },
+            &vp,
+            inner,
+        );
+        assert!(segments.iter().all(|s| s[0].0 >= 0.0 && s[1].0 >= 0.0));
+    }
+
 }

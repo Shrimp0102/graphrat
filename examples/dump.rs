@@ -264,8 +264,21 @@ fn scenario_m2() -> (String, String) {
     )
 }
 
+fn scenario_m3() -> (String, String) {
+    let mut app = App::default();
+    app.delete_last(); // drop the seeded sin(x)
+    app.add_expression("x^2+y^2=1").expect("circle");
+    app.add_expression("y>x^2-2").expect("shaded region");
+    app.add_expression("(x^2-4)/(x-2) {x != 2}").expect("line with hole");
+    (
+        "m3 — implicit circle, shaded inequality (dashed boundary), line with a hole at (2, 4)"
+            .to_string(),
+        render_ascii(&mut app),
+    )
+}
+
 fn main() {
-    let scenarios: [Scenario; 9] = [
+    let scenarios: [Scenario; 10] = [
         ("default", scenario_default),
         ("zoom", scenario_zoom),
         ("trace", scenario_trace),
@@ -275,6 +288,7 @@ fn main() {
         ("help", scenario_help),
         ("wide", scenario_wide),
         ("m2", scenario_m2),
+        ("m3", scenario_m3),
     ];
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -291,7 +305,7 @@ fn main() {
         Some("readme") => {
             // Markdown section for README.md: the showcase scenarios.
             for (name, f) in scenarios {
-                if matches!(name, "default" | "trace" | "wide" | "help" | "m2") {
+                if matches!(name, "default" | "trace" | "wide" | "help" | "m2" | "m3") {
                     let (title, art) = f();
                     println!("### {title}\n\n```text\n{art}```");
                 }
