@@ -1,0 +1,16 @@
+[package]
+name = "graphrat"
+version = "0.1.0"
+edition = "2021"
+description = "An extremely lightweight Desmos-style graphing calculator for the terminal"
+license = "MIT"
+readme = "README.md"
+keywords = ["graphing", "calculator", "tui", "math", "terminal"]
+categories = ["command-line-utilities", "mathematics"]
+
+[dependencies]
+ratatui = "0.30"
+
+[profile.release]
+lto = true
+strip = true
