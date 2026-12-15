@@ -12,7 +12,7 @@ use parser::Expr;
 use std::collections::BTreeMap;
 
 use ratatui::{
-    buffer::Buffer,
+    buffer::{Buffer, Cell},
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind},
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -122,27 +122,94 @@ pub struct Curve {
     pub visible: bool,
 }
 
-/// Per-expression color cycle — Desmos palette.
+/// Per-expression color cycle — Desmos hues, brightened for dark terminals.
 pub const CURVE_COLORS: [Color; 6] = [
-    Color::Rgb(0x2d, 0x70, 0xb3), // blue
-    Color::Rgb(0xc7, 0x44, 0x40), // red
-    Color::Rgb(0x38, 0x8c, 0x46), // green
-    Color::Rgb(0x60, 0x42, 0xa6), // purple
-    Color::Rgb(0xfa, 0x7e, 0x19), // orange
-    Color::Rgb(0x15, 0xa3, 0xa3), // teal
+    Color::Rgb(74, 144, 221),  // blue
+    Color::Rgb(224, 92, 85),   // red
+    Color::Rgb(86, 176, 100),  // green
+    Color::Rgb(139, 109, 214), // purple
+    Color::Rgb(250, 126, 25),  // orange
+    Color::Rgb(56, 178, 178),  // teal
 ];
 
-/// Muted Desmos-like grays — readable on dark terminals, still visible on
-/// light ones.
-const GRID_COLOR: Color = Color::Rgb(52, 52, 58);
-const AXIS_COLOR: Color = Color::Rgb(116, 116, 124);
-const LABEL_COLOR: Color = Color::Rgb(150, 150, 158);
-const BORDER_COLOR: Color = Color::Rgb(70, 70, 78);
-const TRACE_LABEL_COLOR: Color = Color::Rgb(226, 226, 230);
-const ERROR_COLOR: Color = Color::Rgb(0xc7, 0x44, 0x40);
+/// Muted grays — tuned for the dark canvas below.
+const GRID_COLOR: Color = Color::Rgb(56, 56, 64);
+const AXIS_COLOR: Color = Color::Rgb(128, 128, 140);
+const LABEL_COLOR: Color = Color::Rgb(170, 170, 180);
+const BORDER_COLOR: Color = Color::Rgb(80, 80, 94);
+const TRACE_LABEL_COLOR: Color = Color::Rgb(235, 235, 240);
+const ERROR_COLOR: Color = Color::Rgb(224, 92, 85);
+const TEXT_COLOR: Color = Color::Rgb(228, 228, 234);
+const DIM_TEXT: Color = Color::Rgb(120, 120, 132);
 
-/// Sidebar width in cells (shared by layout and mouse mapping).
-pub const SIDEBAR_WIDTH: u16 = 26;
+/// Layered dark theme (btop-style depth): plot canvas sits deepest, panels
+/// one step up, header/status bars another. Labels borrow the canvas color
+/// as a halo background so they stay readable over grid lines and curves.
+const CANVAS_BG: Color = Color::Rgb(16, 16, 20);
+const PANEL_BG: Color = Color::Rgb(24, 24, 30);
+const BAR_BG: Color = Color::Rgb(32, 32, 40);
+const SELECT_BG: Color = Color::Rgb(50, 50, 64);
+const BACKDROP_BG: Color = Color::Rgb(8, 8, 10);
+const HELP_BG: Color = Color::Rgb(22, 22, 27);
+
+/// Sidebar width in cells: a quarter of the terminal, clamped so the plot
+/// always keeps at least 20 columns (shared by layout and mouse mapping).
+pub fn sidebar_width(terminal_width: u16) -> u16 {
+    (terminal_width / 4)
+        .clamp(16, 40)
+        .min(terminal_width.saturating_sub(20))
+}
+
+/// Responsive UI regions — every rect derived from the terminal size, so the
+/// app fills any window from a phone-sized pane up to ultrawide (btop-style,
+/// no fixed dimensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiLayout {
+    pub header: Rect,
+    pub sidebar: Rect,
+    pub plot: Rect,
+    pub plot_inner: Rect,
+    pub status: Rect,
+}
+
+/// Compute the full UI layout for a terminal area. Degrades gracefully on
+/// tiny terminals (rects collapse to zero rather than panicking).
+pub fn compute_layout(area: Rect) -> UiLayout {
+    let header = Rect::new(area.x, area.y, area.width, area.height.min(1));
+    let status = Rect::new(
+        area.x,
+        area.y + area.height.saturating_sub(1),
+        area.width,
+        area.height.min(1),
+    );
+    let body = Rect::new(
+        area.x,
+        header.y + header.height,
+        area.width,
+        area.height.saturating_sub(header.height + status.height),
+    );
+    let sw = sidebar_width(area.width).min(body.width);
+    let sidebar = Rect::new(body.x, body.y, sw, body.height);
+    let plot = Rect::new(
+        body.x + sw,
+        body.y,
+        body.width.saturating_sub(sw),
+        body.height,
+    );
+    let plot_inner = Rect::new(
+        plot.x.saturating_add(1),
+        plot.y.saturating_add(1),
+        plot.width.saturating_sub(2),
+        plot.height.saturating_sub(2),
+    );
+    UiLayout {
+        header,
+        sidebar,
+        plot,
+        plot_inner,
+        status,
+    }
+}
 
 /// Top-level application state.
 #[derive(Debug)]
@@ -167,7 +234,18 @@ pub struct App {
 
 impl Default for App {
     fn default() -> Self {
-        let mut app = Self {
+        let mut app = Self::empty();
+        // Seed with the demo curve so first launch shows something.
+        let _ = app.add_expression("sin(x)");
+        app
+    }
+}
+
+impl App {
+    /// App with no curves — the CLI starts here when expressions are passed
+    /// on the command line (`graphrat "x^2" "sin(x)"`).
+    pub fn empty() -> Self {
+        Self {
             viewport: Viewport::default(),
             help_visible: false,
             curves: Vec::new(),
@@ -178,10 +256,7 @@ impl Default for App {
             last_error: None,
             trace: None,
             last_area: Rect::default(),
-        };
-        // Seed with the demo curve so first launch shows something.
-        let _ = app.add_expression("sin(x)");
-        app
+        }
     }
 }
 
@@ -414,26 +489,11 @@ impl App {
         }
     }
 
-    /// Plot-area inner rect derived from the last rendered frame
-    /// (sidebar | plot block | 1-cell border), or `None` if too small.
+    /// Plot-area inner rect derived from the last rendered frame, or `None`
+    /// if the terminal is too small.
     fn plot_inner(&self) -> Option<Rect> {
-        let area = self.last_area;
-        if area.width <= SIDEBAR_WIDTH + 2 || area.height <= 3 {
-            return None;
-        }
-        let body_h = area.height - 1; // last row is the status bar
-        let plot = Rect::new(
-            area.x + SIDEBAR_WIDTH,
-            area.y,
-            area.width - SIDEBAR_WIDTH,
-            body_h,
-        );
-        Some(Rect::new(
-            plot.x + 1,
-            plot.y + 1,
-            plot.width - 2,
-            plot.height - 2,
-        ))
+        let inner = compute_layout(self.last_area).plot_inner;
+        (inner.width >= 2 && inner.height >= 2).then_some(inner)
     }
 
     /// Snap the trace to the visible curve nearest the cursor (within ~2
@@ -476,20 +536,60 @@ impl App {
     }
 }
 
-/// Render the whole UI: sidebar, plot area, status bar (Desmos layout).
+/// Render the whole UI: header bar, expressions sidebar, plot canvas, status
+/// bar, and the help modal. Every region comes from [`compute_layout`], so
+/// the app fills the entire terminal at any resolution.
 pub fn render(app: &mut App, frame: &mut Frame) {
     app.last_area = frame.area();
-    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(frame.area());
-    let body = Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)])
-        .split(chunks[0]);
-
-    render_sidebar(frame, body[0], app);
-    render_plot(frame, body[1], app);
-    render_status(app, frame, chunks[1]);
-
+    let layout = compute_layout(frame.area());
+    render_header(app, frame, layout.header);
+    render_sidebar(app, frame, layout.sidebar);
+    render_plot(frame, layout.plot, app);
+    render_status(app, frame, layout.status);
     if app.help_visible {
         render_help(frame);
     }
+}
+
+/// Top bar: wordmark + version left, live viewport extents right (btop-style
+/// header on a raised bar background).
+fn render_header(app: &App, frame: &mut Frame, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let vp = &app.viewport;
+    let view = format!(
+        " x [{:.1}, {:.1}]   y [{:.1}, {:.1}] ",
+        vp.x_min, vp.x_max, vp.y_min, vp.y_max
+    );
+    let bar = Style::default().bg(BAR_BG);
+    let chunks = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(view.chars().count() as u16),
+    ])
+    .split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                " graphrat ",
+                Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("v{}", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(DIM_TEXT),
+            ),
+        ]))
+        .style(bar),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            view,
+            Style::default().fg(AXIS_COLOR),
+        )))
+        .style(bar),
+        chunks[1],
+    );
 }
 
 /// Truncate `s` to at most `max` chars, marking truncation with an ellipsis.
@@ -502,56 +602,91 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
+/// Expressions panel (tuicord/btop style): rounded box with a titled border,
+/// one row per curve with a color swatch, full-row highlight on the selected
+/// entry, dimmed hidden curves, a windowed list for long stacks, and an
+/// always-visible add affordance at the bottom (Desmos-style).
+fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let n = app.curves.len();
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(BORDER_COLOR));
-    let inner_w = usize::from(block.inner(area).width);
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "graphrat",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-    ];
-    if app.curves.is_empty() {
+        .border_style(Style::default().fg(BORDER_COLOR))
+        .style(Style::default().bg(PANEL_BG))
+        .title_top(
+            Line::from(format!(" Expressions · {n} ")).style(
+                Style::default()
+                    .fg(LABEL_COLOR)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    let selected = app.selected.min(n.saturating_sub(1));
+    // Reserve the last row for the add affordance.
+    let list_h = inner.height.saturating_sub(1) as usize;
+    // Window the list so the selected row is always visible.
+    let start = if n <= list_h {
+        0
+    } else {
+        selected
+            .saturating_sub(list_h.saturating_sub(1))
+            .min(n - list_h)
+    };
+    let mut lines: Vec<Line> = Vec::with_capacity(list_h + 2);
+    if n == 0 {
         lines.push(Line::from(Span::styled(
-            "(none — press i)",
-            Style::default().fg(Color::DarkGray),
+            " (no expressions yet)",
+            Style::default().fg(DIM_TEXT),
         )));
     }
-    let selected = app.selected_idx();
-    for (i, curve) in app.curves.iter().enumerate() {
-        let marker = if selected == Some(i) { "▸" } else { " " };
-        // Hidden curves dim to gray (Desmos grays them out too).
-        let style = if curve.visible {
+    for (i, curve) in app.curves.iter().enumerate().skip(start).take(list_h) {
+        let is_sel = i == app.selected;
+        let base = Style::default().bg(if is_sel { SELECT_BG } else { Color::Reset });
+        // Visibility swatch: filled dot when shown, hollow when hidden.
+        let swatch = if curve.visible { '●' } else { '○' };
+        let swatch_style = (if curve.visible {
             Style::default().fg(curve.color)
         } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{marker} {}",
-                truncate_chars(&curve.input, inner_w.saturating_sub(2))
-            ),
-            style,
-        )));
+            Style::default().fg(DIM_TEXT)
+        })
+        .patch(base);
+        let text_style = (if !curve.visible {
+            Style::default().fg(DIM_TEXT)
+        } else if is_sel {
+            Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT_COLOR)
+        })
+        .patch(base);
+        let expr = truncate_chars(&curve.input, usize::from(inner.width).saturating_sub(4));
+        let expr_len = expr.chars().count() as u16;
+        let mut spans = vec![
+            Span::styled(format!(" {swatch} "), swatch_style),
+            Span::styled(expr, text_style),
+        ];
+        if is_sel {
+            // Pad to the full inner width so the highlight spans the row.
+            let pad = inner.width.saturating_sub(3 + expr_len);
+            spans.push(Span::styled(" ".repeat(pad as usize), base));
+        }
+        lines.push(Line::from(spans));
     }
-    lines.push(Line::from(""));
-    for hint in [
-        "i add · e edit · v hide",
-        "d del · Tab select",
-        "h help · q quit",
-        "mouse trace · wheel zoom",
-    ] {
-        lines.push(Line::from(Span::styled(
-            hint,
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let hint = if inner.width >= 22 {
+        " + Add Expression "
+    } else {
+        " + Add "
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_chars(hint, usize::from(inner.width)),
+        Style::default().fg(DIM_TEXT),
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Clip a world-space segment to the viewport rectangle (Liang–Barsky).
@@ -588,6 +723,9 @@ fn clip_segment(x1: f64, y1: f64, x2: f64, y2: f64, vp: &Viewport) -> Option<(f6
 }
 
 fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
+    if area.is_empty() {
+        return;
+    }
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER_COLOR));
@@ -597,10 +735,32 @@ fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let buf = frame.buffer_mut();
+    // Canvas fill: the plot surface sits one shade deeper than the panels
+    // (btop-style layering) and doubles as the halo background for labels.
+    let canvas = Style::default().bg(CANVAS_BG);
+    for y in inner.y..inner.y + inner.height {
+        for x in inner.x..inner.x + inner.width {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_style(canvas);
+            }
+        }
+    }
     draw_grid(buf, inner, &app.viewport);
     plot_curves(buf, inner, app);
     draw_tick_labels(buf, inner, app);
     draw_trace(buf, inner, app);
+}
+
+/// Merge `patch` onto a buffer cell (fg/bg/modifier only where set), so the
+/// canvas background set by [`render_plot`] survives hand-drawn glyphs.
+fn paint_cell(cell: &mut Cell, patch: Style) {
+    if let Some(fg) = patch.fg {
+        cell.fg = fg;
+    }
+    if let Some(bg) = patch.bg {
+        cell.bg = bg;
+    }
+    cell.modifier |= patch.add_modifier;
 }
 
 /// Faint graph-paper grid with brighter axes (Desmos-like).
@@ -615,7 +775,7 @@ fn draw_grid(buf: &mut Buffer, inner: Rect, vp: &Viewport) {
         for row in inner.y..inner.y + inner.height {
             if let Some(cell) = buf.cell_mut((inner.x + col, row)) {
                 cell.set_char('│');
-                cell.set_style(style);
+                paint_cell(cell, style);
             }
         }
         gx += step_x;
@@ -628,7 +788,7 @@ fn draw_grid(buf: &mut Buffer, inner: Rect, vp: &Viewport) {
         for col in inner.x..inner.x + inner.width {
             if let Some(cell) = buf.cell_mut((col, inner.y + row)) {
                 cell.set_char('─');
-                cell.set_style(style);
+                paint_cell(cell, style);
             }
         }
         gy += step_y;
@@ -692,7 +852,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
         for (&(col, row), &mask) in &coverage {
             if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
                 cell.set_char(block_glyph(mask));
-                cell.set_style(style);
+                paint_cell(cell, style);
             }
         }
     }
@@ -841,7 +1001,9 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
     if labels.is_empty() {
         return;
     }
-    let style = Style::default().fg(LABEL_COLOR);
+    // Halo background: labels stay readable where they cross grid lines or
+    // curves (Desmos paints its axis labels on an opaque backing too).
+    let style = Style::default().fg(LABEL_COLOR).bg(CANVAS_BG);
     for (x, y, text) in labels {
         for (i, ch) in text.chars().enumerate() {
             let cx = x + i as u16;
@@ -850,7 +1012,7 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
             }
             if let Some(cell) = buf.cell_mut((cx, y)) {
                 cell.set_char(ch);
-                cell.set_style(style);
+                paint_cell(cell, style);
             }
         }
     }
@@ -867,10 +1029,10 @@ fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
     let vp = &app.viewport;
     let col = vp.world_to_cell_x(inner, x);
     let row = vp.world_to_cell_y(inner, y);
-    let style = Style::default().fg(curve.color);
+    let style = Style::default().fg(curve.color).bg(CANVAS_BG);
     if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
         cell.set_char('●');
-        cell.set_style(style);
+        paint_cell(cell, style);
     }
     // Coordinate label, preferred upper-right of the dot, flipped to fit.
     let text = format!("({}, {})", fmt_num(x), fmt_num(y));
@@ -881,7 +1043,10 @@ fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
         col.saturating_sub(tw + 1)
     };
     let ly = row.saturating_sub(1);
-    let label_style = Style::default().fg(TRACE_LABEL_COLOR);
+    let label_style = Style::default()
+        .fg(TRACE_LABEL_COLOR)
+        .bg(CANVAS_BG)
+        .add_modifier(Modifier::BOLD);
     for (i, ch) in text.chars().enumerate() {
         let cx = lx + i as u16;
         if cx >= inner.width {
@@ -889,7 +1054,7 @@ fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
         }
         if let Some(cell) = buf.cell_mut((inner.x + cx, inner.y + ly)) {
             cell.set_char(ch);
-            cell.set_style(label_style);
+            paint_cell(cell, label_style);
         }
     }
 }
@@ -906,88 +1071,109 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
+/// Bottom bar (btop-style): key hints when idle, the Desmos "y =" input line
+/// while typing, parse errors in red. Viewport extents live in the header.
 fn render_status(app: &App, frame: &mut Frame, area: Rect) {
-    let vp = &app.viewport;
+    if area.is_empty() {
+        return;
+    }
+    let bar = Style::default().bg(BAR_BG);
     if app.input_mode {
-        // Desmos-style "y =" input line.
-        let mut line_spans = vec![
-            Span::styled(" y = ", Style::default().fg(Color::White)),
-            Span::raw(app.input_buffer.clone()),
+        // Desmos-style "y =" input line with a caret hint.
+        let mut spans = vec![
+            Span::styled(
+                " y = ",
+                Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(app.input_buffer.clone(), Style::default().fg(TEXT_COLOR)),
         ];
         match &app.last_error {
-            Some(err) => line_spans.push(Span::styled(
-                format!("   ✕ {err}"),
-                Style::default().fg(ERROR_COLOR),
+            Some(err) => spans.push(Span::styled(
+                format!("  ✕ {err}"),
+                Style::default()
+                    .fg(ERROR_COLOR)
+                    .add_modifier(Modifier::BOLD),
             )),
-            None => line_spans.push(Span::styled(
-                "   Enter commits · Esc cancels",
-                Style::default().fg(Color::DarkGray),
-            )),
+            None => {
+                spans.push(Span::styled("▏", Style::default().fg(DIM_TEXT)));
+                spans.push(Span::styled(
+                    "  Enter commits · Esc cancels",
+                    Style::default().fg(DIM_TEXT),
+                ));
+            }
         }
-        frame.render_widget(Paragraph::new(Line::from(line_spans)), area);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
     } else {
-        let hints = " i add · e edit · v hide · Tab select · h help · q quit";
-        let view = format!(
-            "x [{:.1}, {:.1}]  y [{:.1}, {:.1}]",
-            vp.x_min, vp.x_max, vp.y_min, vp.y_max
-        );
-        let pad = area
-            .width
-            .saturating_sub(hints.chars().count() as u16 + view.chars().count() as u16);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(hints, Style::default().fg(Color::DarkGray)),
-                Span::raw(" ".repeat(pad as usize)),
-                Span::styled(view, Style::default().fg(AXIS_COLOR)),
-            ])),
-            area,
-        );
+        let hints = " i add · e edit · v hide · d delete · Tab select · h help · q quit ";
+        let mut spans = vec![Span::styled(hints, Style::default().fg(DIM_TEXT))];
+        // Mouse hints only when there is room (never wrap the bar).
+        let mouse = " hover trace · wheel zoom ";
+        let hint_len = hints.chars().count();
+        let mouse_len = mouse.chars().count();
+        if area.width as usize >= hint_len + mouse_len + 4 {
+            let pad = area.width as usize - hint_len - mouse_len;
+            spans.push(Span::raw(" ".repeat(pad)));
+            spans.push(Span::styled(mouse, Style::default().fg(DIM_TEXT)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
     }
 }
 
+/// Help overlay: dimmed backdrop with a centered rounded card (tuicord-style
+/// modal), clamped so it always fits the terminal.
 fn render_help(frame: &mut Frame) {
-    let area = Rect {
-        x: frame.area().width / 5,
-        y: frame.area().height / 8,
-        width: frame.area().width * 3 / 5,
-        height: frame.area().height * 7 / 8,
+    let area = frame.area();
+    // Backdrop dims everything behind the modal so it pops.
+    frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
+    let width = area.width.min(62);
+    let height = area.height.min(23);
+    let card = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 3,
+        width,
+        height,
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_COLOR))
+        .style(Style::default().bg(HELP_BG))
+        .title(Line::from(" graphrat help ").centered())
+        .title_style(Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD));
+    let section = |title: &str| {
+        Line::from(Span::styled(
+            title.to_string(),
+            Style::default()
+                .fg(LABEL_COLOR)
+                .add_modifier(Modifier::BOLD),
+        ))
+    };
+    let item = |text: &str| {
+        Line::from(Span::styled(
+            text.to_string(),
+            Style::default().fg(DIM_TEXT),
+        ))
     };
     let text = vec![
-        Line::from(Span::styled(
-            "graphrat help",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )),
         Line::from(""),
-        Line::from("Navigation"),
-        Line::from("  arrows pan · +- zoom · g reset · h help"),
-        Line::from("  i add · e edit · v toggle · d delete"),
-        Line::from("  Tab/Shift-Tab select · Enter commit"),
-        Line::from("  Esc: trace → help → quit · q quit"),
+        section(" Navigation"),
+        item("  Arrows pan · +/- zoom · g reset view"),
+        item("  Tab select · i add · e edit selected"),
+        item("  v hide/show · d delete · h help"),
+        item("  q / Esc quit"),
         Line::from(""),
-        Line::from("Mouse"),
-        Line::from("  hover / click a curve → trace (x, y)"),
-        Line::from("  scroll → zoom in / out"),
+        section(" Mouse"),
+        item("  hover traces the nearest curve, click pins"),
+        item("  drag sweeps the trace · wheel zooms"),
         Line::from(""),
-        Line::from("Expressions"),
-        Line::from("  f(x) in x:  x^2, sin(x), 2x+1, 1/(x-2)"),
-        Line::from("  funcs: sin cos tan exp ln log sqrt abs"),
-        Line::from("         floor ceil asin acos atan"),
-        Line::from("  consts: pi e · implicit mul: 2x, 3(x+1)"),
-        Line::from("         (x+1)(x-1) · -x^2 = -(x^2)"),
-        Line::from("  2^3^2 = 2^(3^2) (^ right-assoc)"),
+        section(" Expressions"),
+        item("  y = f(x) in x:  x^2, sin(x), 1/(x-2)"),
+        item("  funcs sin cos tan exp ln sqrt abs ..."),
+        item("  consts pi e · implicit mul: 2x, 3(x+1)"),
+        item("  2^3^2 = 2^(3^2)  (^ right-assoc)"),
+        Line::from(""),
+        item(" Press h or Esc to close"),
     ];
-    frame.render_widget(
-        Paragraph::new(text).block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(BORDER_COLOR))
-                .title(" help ")
-                .style(Style::default().bg(Color::Rgb(22, 22, 26))),
-        ),
-        area,
-    );
+    frame.render_widget(Paragraph::new(text).block(block), card);
 }
 
 #[cfg(test)]
@@ -1215,10 +1401,13 @@ mod tests {
         };
         let curve_color = app.curves[0].color;
         let buf = render_to_buffer(&mut app, 100, 24);
-        // Collect plot-area columns (x >= 27: 26-col sidebar + border)
-        // containing curve-colored pixels.
-        let mut cols: Vec<u16> = (27..100)
-            .filter(|x| (0..24).any(|y| buf.content()[(y * 100 + x) as usize].fg == curve_color))
+        // Collect plot-area columns containing curve-colored pixels.
+        let l = compute_layout(Rect::new(0, 0, 100, 24));
+        let mut cols: Vec<u16> = (l.plot_inner.x..l.plot_inner.x + l.plot_inner.width)
+            .filter(|x| {
+                (l.plot_inner.y..l.plot_inner.y + l.plot_inner.height)
+                    .any(|y| buf.content()[(y * 100 + x) as usize].fg == curve_color)
+            })
             .collect();
         assert!(!cols.is_empty(), "curve should render");
         cols.sort();
@@ -1334,9 +1523,10 @@ mod tests {
     fn tick_labels_render_in_plot_area() {
         let mut app = App::default(); // default viewport, demo sin(x)
         let buf = render_to_buffer(&mut app, 100, 24);
-        // Scan plot-area rows (skip status row and sidebar columns).
-        let found = (2..23).any(|y| {
-            let row: String = (27..100)
+        // Scan plot-area rows (skip header/status rows and sidebar columns).
+        let l = compute_layout(Rect::new(0, 0, 100, 24));
+        let found = (l.plot_inner.y..l.plot_inner.y + l.plot_inner.height).any(|y| {
+            let row: String = (l.plot_inner.x..l.plot_inner.x + l.plot_inner.width)
                 .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol()))
                 .collect();
             row.contains("10")
@@ -1349,7 +1539,7 @@ mod tests {
         let mut app = App::default(); // sin(x)
         let _buf = render_to_buffer(&mut app, 100, 24); // sets last_area
                                                         // "Click" on the sin curve near x = 1.
-        let inner = Rect::new(27, 1, 72, 21);
+        let inner = compute_layout(Rect::new(0, 0, 100, 24)).plot_inner;
         let col = inner.x + app.viewport.world_to_cell_x(inner, 1.0);
         let y = parser::eval(&app.curves[0].expr, 1.0);
         let row = inner.y + app.viewport.world_to_cell_y(inner, y);
@@ -1407,7 +1597,7 @@ mod tests {
         let mut app = App::default();
         app.add_expression("x^2").expect("x^2");
         let buf = render_to_buffer(&mut app, 100, 24);
-        let inner = Rect::new(27, 1, 72, 21);
+        let inner = compute_layout(Rect::new(0, 0, 100, 24)).plot_inner;
         let color = app.curves[1].color; // x^2 (curves[0] is the default sin)
         let fg = |x: u16, y: u16| buf.content()[(y * 100 + x) as usize].fg == color;
 
@@ -1424,5 +1614,103 @@ mod tests {
         let painted_far = (col_far.saturating_sub(1)..=col_far + 1)
             .any(|x| (inner.y..=inner.y + 2).any(|y| fg(x, y)));
         assert!(!painted_far, "x^2 must be clipped above y_max at x = -5");
+    }
+
+    #[test]
+    fn layout_is_responsive_and_fills_terminal() {
+        // Wide terminal: sidebar capped at 40, plot takes the rest.
+        let l = compute_layout(Rect::new(0, 0, 200, 50));
+        assert_eq!(l.header.width, 200);
+        assert_eq!(l.sidebar.width, 40);
+        assert_eq!(l.plot.width, 160);
+        assert_eq!(l.status.y + l.status.height, 50);
+        assert_eq!(l.header.y + l.header.height, l.sidebar.y);
+        // Narrow terminal: the plot keeps at least 20 columns.
+        let l = compute_layout(Rect::new(0, 0, 40, 12));
+        assert!(l.plot.width >= 20, "plot squeezed: {}", l.plot.width);
+        // Degenerate sizes collapse without panicking.
+        let l = compute_layout(Rect::new(0, 0, 0, 0));
+        assert!(l.plot.width == 0 && l.plot.height == 0);
+        // Renders at extreme sizes without panicking.
+        let mut app = App::default();
+        let _ = render_to_buffer(&mut app, 200, 50);
+        let _ = render_to_buffer(&mut app, 40, 12);
+        let _ = render_to_buffer(&mut app, 20, 6);
+    }
+
+    #[test]
+    fn sidebar_selection_highlight_and_swatches() {
+        let mut app = App::default();
+        app.add_expression("x^2").unwrap();
+        app.selected = 1;
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let l = compute_layout(Rect::new(0, 0, 100, 24));
+        // The selected row (second curve) carries the selection background
+        // across the full inner sidebar width (borders excluded).
+        let row_y = l.sidebar.y + 1 + app.selected as u16; // +1: block border
+        let inner_x = l.sidebar.x + 1..l.sidebar.x + l.sidebar.width - 1;
+        let highlighted = inner_x.into_iter().all(|x| {
+            buf.cell((x, row_y))
+                .map(|c| c.bg == SELECT_BG)
+                .unwrap_or(false)
+        });
+        assert!(highlighted, "selected row should carry SELECT_BG");
+        // Visibility swatches render for both curves.
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains('●'), "visible-curve swatch rendered");
+    }
+
+    #[test]
+    fn tick_labels_carry_canvas_halo() {
+        let mut app = App::default();
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let l = compute_layout(Rect::new(0, 0, 100, 24));
+        // Digit cells (tick labels) inside the plot sit on the canvas halo,
+        // keeping them readable over grid lines and curves.
+        let halo = (l.plot_inner.y..l.plot_inner.y + l.plot_inner.height).any(|y| {
+            (l.plot_inner.x..l.plot_inner.x + l.plot_inner.width).any(|x| {
+                buf.cell((x, y))
+                    .map(|c| {
+                        c.symbol()
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch.is_ascii_digit())
+                            && c.bg == CANVAS_BG
+                    })
+                    .unwrap_or(false)
+            })
+        });
+        assert!(halo, "tick label digits should sit on the canvas halo");
+    }
+
+    #[test]
+    fn help_modal_renders_backdrop_and_card() {
+        let mut app = App {
+            help_visible: true,
+            ..Default::default()
+        };
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("graphrat help"), "help card title rendered");
+        // The backdrop dims cells outside the centered card.
+        assert!(
+            buf.content().iter().any(|c| c.bg == BACKDROP_BG),
+            "help backdrop rendered"
+        );
+    }
+
+    #[test]
+    fn header_shows_wordmark_and_viewport() {
+        let mut app = App::default();
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let l = compute_layout(Rect::new(0, 0, 100, 24));
+        let header: String = (l.header.x..l.header.x + l.header.width)
+            .filter_map(|x| buf.cell((x, l.header.y)).map(|c| c.symbol()))
+            .collect();
+        assert!(header.contains("graphrat"), "wordmark in header");
+        assert!(
+            header.contains("x [-10.0, 10.0]"),
+            "viewport extents in header"
+        );
     }
 }

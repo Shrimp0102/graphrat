@@ -10,7 +10,7 @@
 //!   cargo run --example dump -- all          # print every scenario
 //!   cargo run --example dump -- readme       # print the README demo section
 
-use graphrat::{render, App, SIDEBAR_WIDTH};
+use graphrat::{compute_layout, render, App};
 use ratatui::{
     backend::TestBackend,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
@@ -24,14 +24,19 @@ const HEIGHT: u16 = 24;
 /// A named demo scenario: name + builder returning (title, ascii art).
 type Scenario = (&'static str, fn() -> (String, String));
 
-/// Render `app` headlessly and return the terminal as plain text.
+/// Render `app` headlessly at the demo size and return the terminal as text.
 fn render_ascii(app: &mut App) -> String {
-    let mut term = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("test backend");
+    render_ascii_size(app, WIDTH, HEIGHT)
+}
+
+/// Render `app` headlessly at an explicit size.
+fn render_ascii_size(app: &mut App, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     term.draw(|f| render(app, f)).expect("draw");
     let buf = term.backend().buffer().clone();
     let mut out = String::new();
-    for y in 0..HEIGHT {
-        let row: String = (0..WIDTH).map(|x| buf[(x, y)].symbol()).collect();
+    for y in 0..height {
+        let row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
         out.push_str(row.trim_end());
         out.push('\n');
     }
@@ -68,9 +73,9 @@ fn three_curves() -> App {
     app
 }
 
-/// Plot inner rect for a WIDTH x HEIGHT frame (sidebar + borders + status).
+/// Plot inner rect for a WIDTH x HEIGHT frame (header + sidebar + borders).
 fn plot_inner() -> Rect {
-    Rect::new(SIDEBAR_WIDTH + 1, 1, WIDTH - SIDEBAR_WIDTH - 2, HEIGHT - 3)
+    compute_layout(Rect::new(0, 0, WIDTH, HEIGHT)).plot_inner
 }
 
 fn scenario_default() -> (String, String) {
@@ -148,8 +153,17 @@ fn scenario_help() -> (String, String) {
     )
 }
 
+fn scenario_wide() -> (String, String) {
+    let mut app = three_curves();
+    app.add_expression("2^x").expect("2^x");
+    (
+        "wide — fills a larger terminal: header bar, sidebar, status bar".to_string(),
+        render_ascii_size(&mut app, 140, 36),
+    )
+}
+
 fn main() {
-    let scenarios: [Scenario; 7] = [
+    let scenarios: [Scenario; 8] = [
         ("default", scenario_default),
         ("zoom", scenario_zoom),
         ("trace", scenario_trace),
@@ -157,6 +171,7 @@ fn main() {
         ("hidden", scenario_hidden),
         ("error", scenario_error),
         ("help", scenario_help),
+        ("wide", scenario_wide),
     ];
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -173,7 +188,7 @@ fn main() {
         Some("readme") => {
             // Markdown section for README.md: the showcase scenarios.
             for (name, f) in scenarios {
-                if matches!(name, "default" | "trace" | "help") {
+                if matches!(name, "default" | "trace" | "wide" | "help") {
                     let (title, art) = f();
                     println!("### {title}\n\n```text\n{art}```");
                 }
