@@ -564,10 +564,11 @@ fn label_row(vp: &Viewport, inner: Rect, y: f64) -> Option<u16> {
 }
 
 /// Grid step with power-of-two doubling; shared by the canvas grid and the
-/// tick labels so they always agree.
+/// tick labels so they always agree. The threshold keeps roughly ≤ 12 grid
+/// lines per axis so curves stay readable at any zoom level.
 fn grid_step(span: f64) -> f64 {
     let mut s = 1.0;
-    while span / s > 40.0 {
+    while span / s > 12.0 {
         s *= 2.0;
     }
     s
@@ -597,7 +598,11 @@ fn draw_tick_labels(frame: &mut Frame, area: Rect, app: &App) {
         while gx <= vp.x_max {
             if gx.abs() > step_x / 2.0 {
                 if let Some(col) = label_col(vp, inner, gx) {
-                    labels.push((col, label_at, format!("{}", gx.round() as i64)));
+                    let text = format!("{}", gx.round() as i64);
+                    // Skip labels that would overflow the plot edge.
+                    if col + (text.len() as u16) < inner.x + inner.width {
+                        labels.push((col, label_at, text));
+                    }
                 }
             }
             gx += step_x;
@@ -622,7 +627,8 @@ fn draw_tick_labels(frame: &mut Frame, area: Rect, app: &App) {
                     let col = if on_left {
                         axis_col.saturating_sub(text.len() as u16 + 1)
                     } else {
-                        (axis_col + 1).min(inner.x + inner.width.saturating_sub(text.len() as u16))
+                        (axis_col + 1)
+                            .min(inner.x + inner.width.saturating_sub(text.len() as u16 + 1))
                     };
                     labels.push((col, row, text));
                 }

@@ -65,8 +65,8 @@ fn scenario_default() -> (String, String) {
 
 fn scenario_zoom() -> (String, String) {
     let mut app = three_curves();
-    // Zoom in four steps: y-axis tick labels appear at this density.
-    for _ in 0..4 {
+    // Zoom in three steps: y-axis tick labels appear at this density.
+    for _ in 0..3 {
         app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
     }
     (
