@@ -308,8 +308,22 @@ fn scenario_m6() -> (String, String) {
     )
 }
 
+/// The "paper" scenario: fractions stack like on paper, and constant
+/// expressions (definite integrals, numeric sums) show "= value" in the
+/// sidebar instead of being plotted as flat lines.
+fn scenario_paper() -> (String, String) {
+    let mut app = App::default(); // seeds sin(x)
+    app.add_expression("(x^2+1)/(x-2)").expect("fraction");
+    app.add_expression("int(x^2, x, 0, 2)").expect("integral");
+    app.add_expression("sum(k=1..4, k^2)").expect("sum");
+    (
+        "paper — stacked fractions; constants show = value, not plotted".to_string(),
+        render_ascii(&mut app),
+    )
+}
+
 fn main() {
-    let scenarios: [Scenario; 12] = [
+    let scenarios: [Scenario; 13] = [
         ("default", scenario_default),
         ("zoom", scenario_zoom),
         ("trace", scenario_trace),
@@ -322,6 +336,7 @@ fn main() {
         ("m3", scenario_m3),
         ("m4", scenario_m4),
         ("m6", scenario_m6),
+        ("paper", scenario_paper),
     ];
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -340,7 +355,7 @@ fn main() {
             for (name, f) in scenarios {
                 if matches!(
                     name,
-                    "default" | "trace" | "wide" | "help" | "m2" | "m3" | "m4" | "m6"
+                    "default" | "trace" | "wide" | "help" | "m2" | "m3" | "m4" | "m6" | "paper"
                 ) {
                     let (title, art) = f();
                     println!("### {title}\n\n```text\n{art}```");

@@ -130,9 +130,10 @@ fn prec(e: &Expr) -> u8 {
 }
 
 /// Render `e`, wrapping it in parentheses when its precedence is below
-/// `min_prec`.
-fn child(e: &Expr, min_prec: u8) -> Blk {
-    let b = expr_block(e);
+/// `min_prec`. `stack_ops` selects the operator-stacking mode (see
+/// [`expr_block_ops`]).
+fn child_ops(e: &Expr, min_prec: u8, stack_ops: bool) -> Blk {
+    let b = expr_block_ops(e, stack_ops);
     if prec(e) < min_prec {
         parens(&b)
     } else {
@@ -263,41 +264,68 @@ fn cmp_sym(op: CmpOp) -> &'static str {
 
 /// Render an expression as a (possibly multi-line) display block.
 fn expr_block(e: &Expr) -> Blk {
+    expr_block_ops(e, true)
+}
+
+/// Render `e` as a (possibly multi-line) display block. `stack_ops` selects
+/// whether the big operators (∑, ∏, ∫) get stacked limits; `false` collapses
+/// them to single-line forms for compact displays. Fractions always stack —
+/// that is the paper look.
+fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
     match e {
         Expr::Num(n) => Blk::text(&fmt_num(*n)),
         Expr::Var(name) => Blk::text(&display_name(name)),
         Expr::Neg(a) => {
-            let mut b = child(a, 2);
+            let mut b = child_ops(a, 2, stack_ops);
             // Prepend − to the first line.
             if let Some(first) = b.lines.first_mut() {
                 *first = format!("−{first}");
             }
             b
         }
-        Expr::Add(a, b) => hstack(&child(a, 1), &child(b, 1), " + "),
-        Expr::Sub(a, b) => hstack(&child(a, 1), &child(b, 2), " − "),
+        Expr::Add(a, b) => hstack(
+            &child_ops(a, 1, stack_ops),
+            &child_ops(b, 1, stack_ops),
+            " + ",
+        ),
+        Expr::Sub(a, b) => hstack(
+            &child_ops(a, 1, stack_ops),
+            &child_ops(b, 2, stack_ops),
+            " − ",
+        ),
         Expr::Mul(a, b) => {
             // Desmos juxtaposes a numeric coefficient with a variable
             // (2x); everything else gets an explicit middot.
             let juxtapose =
                 matches!(**a, Expr::Num(_)) && matches!(**b, Expr::Var(_) | Expr::Fact(_));
             if juxtapose {
-                hstack(&child(a, 3), &child(b, 3), "")
+                hstack(
+                    &child_ops(a, 3, stack_ops),
+                    &child_ops(b, 3, stack_ops),
+                    "",
+                )
             } else {
-                hstack(&child(a, 2), &child(b, 2), "·")
+                hstack(
+                    &child_ops(a, 2, stack_ops),
+                    &child_ops(b, 2, stack_ops),
+                    "·",
+                )
             }
         }
         Expr::Div(a, b) => {
             // The bar itself provides the grouping — Desmos does not add
             // redundant parentheses inside stacked fractions.
-            fraction(&expr_block(a), &expr_block(b))
+            fraction(
+                &expr_block_ops(a, stack_ops),
+                &expr_block_ops(b, stack_ops),
+            )
         }
         Expr::Pow(a, b) => {
-            let base = child(a, 3);
+            let base = child_ops(a, 3, stack_ops);
             // Try an inline superscript exponent for single-line exponents;
             // otherwise fall back to a single-line base^(exp) — never stack a
             // fraction inside an exponent.
-            let exp_blk = expr_block(b);
+            let exp_blk = expr_block_ops(b, stack_ops);
             let sup = if exp_blk.height() == 1 {
                 superscript(&exp_blk.lines[0])
             } else {
@@ -316,14 +344,14 @@ fn expr_block(e: &Expr) -> Blk {
         }
         Expr::Call(name, args) => call_block(name, args),
         Expr::Fact(a) => {
-            let mut b = child(a, 3);
+            let mut b = child_ops(a, 3, stack_ops);
             if let Some(last) = b.lines.last_mut() {
                 last.push('!');
             }
             b
         }
         Expr::Percent(a) => {
-            let mut b = child(a, 3);
+            let mut b = child_ops(a, 3, stack_ops);
             if let Some(last) = b.lines.last_mut() {
                 last.push('%');
             }
@@ -334,41 +362,74 @@ fn expr_block(e: &Expr) -> Blk {
             from,
             to,
             body,
-        } => big_operator("∑", var, from, to, body),
+        } => {
+            if stack_ops {
+                big_operator("∑", var, from, to, body)
+            } else {
+                // Compact: one line — ∑(k=1..4, k²). The bounds stay
+                // readable without eating two extra rows.
+                Blk::text(&inline(e))
+            }
+        }
         Expr::Prod {
             var,
             from,
             to,
             body,
-        } => big_operator("∏", var, from, to, body),
-        Expr::Integral {
-            var: _,
-            from,
-            to,
-            body,
         } => {
-            // ∫ with bounds stacked around the symbol, body to the right.
-            let f = inline(from);
-            let t = inline(to);
-            let w = "∫"
-                .chars()
-                .count()
-                .max(f.chars().count())
-                .max(t.chars().count());
-            let left = Blk {
-                lines: vec![center_str(&t, w), "∫".to_string(), center_str(&f, w)],
-            };
-            hstack(&left, &expr_block(body), " ")
+            if stack_ops {
+                big_operator("∏", var, from, to, body)
+            } else {
+                Blk::text(&inline(e))
+            }
+        }
+        Expr::Integral { var, from, to, body } => {
+            if stack_ops {
+                // ∫ with bounds stacked around the symbol, body to the right.
+                let f = inline(from);
+                let t = inline(to);
+                let w = "∫"
+                    .chars()
+                    .count()
+                    .max(f.chars().count())
+                    .max(t.chars().count());
+                let left = Blk {
+                    lines: vec![center_str(&t, w), "∫".to_string(), center_str(&f, w)],
+                };
+                hstack(&left, &expr_block_ops(body, stack_ops), " ")
+            } else {
+                // Compact: paper form on one line — ∫₀¹ x² dx when the
+                // bounds fit sub/superscripts, else ∫(x², x, 0, 1).
+                Blk::text(&integral_inline(var, body, from, to))
+            }
         }
         Expr::Deriv { var, body } => {
-            // Leibniz fraction d/dx followed by the body.
+            // Leibniz fraction d/dx followed by the body. It is a fraction,
+            // so it stacks in both modes.
             let frac = fraction(&Blk::text("d"), &Blk::text(&format!("d{var}")));
-            hstack(&frac, &expr_block(body), " ")
+            hstack(&frac, &expr_block_ops(body, stack_ops), " ")
         }
         Expr::ListLit(items) => {
             let parts: Vec<String> = items.iter().map(inline).collect();
             Blk::text(&format!("[{}]", parts.join(", ")))
         }
+    }
+}
+
+/// Paper-form single-line integral: `∫₀¹ x² dx` when the bounds map to
+/// sub/superscripts, else the argument-list form `∫(x², x, 0, 1)`.
+fn integral_inline(var: &str, body: &Expr, from: &Expr, to: &Expr) -> String {
+    match (subscript(&inline(from)), superscript(&inline(to))) {
+        (Some(lo), Some(hi)) => {
+            format!("∫{lo}{hi} {} d{}", inline(body), display_name(var))
+        }
+        _ => format!(
+            "∫({}, {}, {}, {})",
+            inline(body),
+            display_name(var),
+            inline(from),
+            inline(to)
+        ),
     }
 }
 
@@ -504,20 +565,33 @@ fn inline(e: &Expr) -> String {
 /// for forms that do not pretty-render faithfully (implicit curves, data
 /// lists, regressions).
 pub fn curve_lines(parsed: &Parsed, fallback: &str) -> Vec<String> {
+    curve_lines_ops(parsed, fallback, true)
+}
+
+/// Compact display lines: fractions stack (the paper look) but the big
+/// operators (∑, ∏, ∫) collapse to single-line forms — `∫₀¹ x² dx`,
+/// `∑(k=1..4, k²)` — so the sidebar stays short even when expressions get
+/// tall. Used by the expressions list.
+pub fn compact_curve(parsed: &Parsed, fallback: &str) -> Vec<String> {
+    curve_lines_ops(parsed, fallback, false)
+}
+
+fn curve_lines_ops(parsed: &Parsed, fallback: &str, stack_ops: bool) -> Vec<String> {
     match parsed {
-        Parsed::Explicit(e) => expr_block(e).lines,
-        Parsed::Polar(e) => hstack(&Blk::text("r ="), &expr_block(e), " ").lines,
+        Parsed::Explicit(e) => expr_block_ops(e, stack_ops).lines,
+        Parsed::Polar(e) => hstack(&Blk::text("r ="), &expr_block_ops(e, stack_ops), " ").lines,
         Parsed::Point(x, y) => vec![format!("({}, {})", inline(x), inline(y))],
         Parsed::Parametric(x, y) => {
-            let inner = hstack(&expr_block(x), &expr_block(y), ", ");
+            let inner =
+                hstack(&expr_block_ops(x, stack_ops), &expr_block_ops(y, stack_ops), ", ");
             parens(&inner).lines
         }
         Parsed::Inequality(l, op, r) => {
             let gap = format!(" {} ", cmp_sym(*op));
-            hstack(&expr_block(l), &expr_block(r), &gap).lines
+            hstack(&expr_block_ops(l, stack_ops), &expr_block_ops(r, stack_ops), &gap).lines
         }
         Parsed::Constrained(inner, c) => {
-            let mut lines = curve_lines(inner, fallback);
+            let mut lines = curve_lines_ops(inner, fallback, stack_ops);
             let checks: Vec<String> = c
                 .checks
                 .iter()
@@ -672,6 +746,52 @@ mod tests {
         assert!(l[1].starts_with('─'));
         assert_eq!(l[2].trim(), "dx");
         assert!(l.iter().any(|x| x.contains("x²")));
+    }
+
+    fn compact_of(src: &str) -> Vec<String> {
+        let p = parse_curve(src).expect(src);
+        crate::pretty::compact_curve(&p, src)
+    }
+
+    #[test]
+    fn compact_stacks_fractions() {
+        // The paper look survives compact mode: (x+1)/(x-1) stacks.
+        let l = compact_of("(x+1)/(x-1)");
+        assert_eq!(l.len(), 3);
+        assert!(l[1].contains("─"));
+        assert!(l[0].contains("x + 1"));
+        assert!(l[2].contains("x − 1"));
+    }
+
+    #[test]
+    fn compact_sum_is_one_line() {
+        let l = compact_of("sum(k=1..4, k^2)");
+        assert_eq!(l, vec!["∑(k=1..4, k²)"]);
+    }
+
+    #[test]
+    fn compact_integral_paper_form() {
+        // Numeric bounds become sub/superscripts: ∫₀¹ x² dx.
+        let l = compact_of("int(x^2, x, 0, 1)");
+        assert_eq!(l, vec!["∫₀¹ x² dx"]);
+        // Non-mappable bounds fall back to the argument-list form.
+        let l = compact_of("int(sin(x), x, 0, pi)");
+        assert_eq!(l, vec!["∫(sin(x), x, 0, π)"]);
+    }
+
+    #[test]
+    fn compact_derivative_still_stacks() {
+        // d/dx is a fraction — it stacks even in compact mode.
+        let l = compact_of("d/dx(x^2)");
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0].trim(), "d");
+    }
+
+    #[test]
+    fn compact_nested_fraction_in_sum() {
+        // Sum body stays on one line; the fraction inside renders inline.
+        let l = compact_of("sum(k=1..3, k/x)");
+        assert_eq!(l, vec!["∑(k=1..3, k/x)"]);
     }
 
     #[test]

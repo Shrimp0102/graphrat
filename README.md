@@ -9,8 +9,10 @@ An extremely lightweight Desmos-style graphing calculator for the terminal.
 > shading, `{...}` domain restrictions, data lists with least-squares
 > regression, slider parameters, automatic root/intersection markers,
 > **user-defined variables and functions** (`a = 3`, `g(x) = x^2`),
-> **Desmos-style visual math** (stacked fractions, ∑/∏/∫ with bounds, stacked
-> exponents), the full Greek alphabet, and `√`/`∫`/`∑`/`∏` symbol input —
+> **Desmos-style visual math** (paper-stacked fractions, ∑/∏/∫ with bounds,
+> stacked exponents, Tab slot templates for sums/products/integrals, constants
+> shown as `= value` instead of plotted), the full Greek alphabet, and
+> `√`/`∫`/`∑`/`∏` symbol input —
 > plus a btop/tuicord inspired interface. All in a single static binary with
 > no runtime dependencies.
 
@@ -47,7 +49,13 @@ just rust and a terminal.
 - **Calculus** — summation (`sum(k=1..100, k)`), definite integrals
   (`int(sin(x), x, 0, pi)`, composite Simpson with Richardson refinement),
   and derivatives (`d/dx (x^3-3x)` or postfix `(x^3-3x)'`, central
-  differences). Bound indices stay local: a slider named `k` never leaks
+  differences). Type `sum`, `prod`, or `int` and press `Tab` to expand a
+  Desmos-style slot template — walk the slots with `Tab` and fill bounds
+  and body like a form; the committed text stays valid math even
+  half-filled. Expressions that evaluate to a constant (definite
+  integrals, numeric sums) show their answer inline in the sidebar
+  (`∫₀² x² dx = 2.667`) instead of plotting a flat line to hunt for.
+  Bound indices stay local: a slider named `k` never leaks
   into `sum(k=1..n, ...)`, and `d/dx int(t^2, t, 0, x)` plots the
   accumulation function x³/3.
 - **User definitions** — `a = 3` defines a variable, `g(x) = x^2` defines a
@@ -55,12 +63,14 @@ just rust and a terminal.
   live when a definition changes, nest arbitrarily (`h(x) = g(2x)`), and
   error safely on circular definitions. Single-letter names only (a–z, A–Z,
   Greek), reserved names (`x y r t theta phi pi e tau`) excluded.
-- **Visual math rendering** — the sidebar renders expressions the way
-  Desmos typesets them, one compact row per curve: fractions inline
-  (`(x+1)/(x−1)`), `∑`/`∏`/`∫` symbols, exponents as superscripts (`x²`),
-  subscripts (`log₂`), radicals (`√x`), Greek letters (π, θ) — each row
-  colored with its curve's color, with windowing so long stacks stay
-  visible.
+- **Visual math rendering** — the sidebar typesets expressions the way
+  they look on paper: fractions stack over multiple compact lines
+  (numerator, bar, denominator), `∑`/`∏`/`∫` collapse to one line
+  (`∫₀¹ x² dx`), exponents render as superscripts (`x²`), subscripts
+  (`log₂`), radicals (`√x`), and Greek letters (π, θ) — and constant
+  expressions (definite integrals, numeric sums) show their answer
+  inline (`= 2.667`). Each row is colored with its curve's color, with
+  windowing so long stacks stay visible.
 - **Sessions & export** — `s`/`o` save and reload the whole workspace
   (curves, parameters, viewport, palette, selection) to
   `~/.local/share/graphrat/session.gr`; `x` exports the last data list to
@@ -133,26 +143,26 @@ tokenizes as `pi`, `θ` as `theta`.
 ## Demos
 
 Rendered headlessly — these are the actual terminal output of the app, no
-screenshots. Braille-smooth curves, compact one-row expressions, automatic
-roots ◇ / intersections ◆ / extrema ▴▾. Regenerate with
-`cargo run --example dump -- all` (print every
+screenshots. Braille-smooth curves, paper-stacked fractions, constants
+shown as `= value`, automatic roots ◇ / intersections ◆ / extrema ▴▾.
+Regenerate with `cargo run --example dump -- all` (print every
 scenario) or `cargo run --example dump -- readme` (print this section).
 Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
-`wide`, `m2`, `m3`, `m4`, `m6`. For a full-color showcase of the theme
+`wide`, `m2`, `m3`, `m4`, `m6`, `paper`. For a full-color showcase of the theme
 (24-bit ANSI):
 `cargo run --example dump -- ansi | less -R`.
 
 ### default — sin(x), x², 1/x in the Desmos palette
 
 ```text
- graphrat v0.11.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│────────────────────────⠈⣇───────10─⢸──────────⣸⠁────────────────────────│
 │ ● x²                  ┃││      │      │      │   ⠸⡄  │      ⢸      │  ⢠⠇   │      │      │      ││
-│ ● 1/x                 ┃│──────────────────────────⢳───────8─⠸⡄────────⡜──────────────────────────│
-│ + Add Expression      ┃││      │      │      │    ⠈⣇ │      │⡇     │ ⣸⠁    │      │      │      ││
-│                       ┃│───────────────────────────⠸⡄─────6──⡇──────⢠⠇───────────────────────────│
-│                       ┃││      │      │      │      ⢹⡀      │⡇     ⢀⡏      │      │      │      ││
+│ ● 1                   ┃│──────────────────────────⢳───────8─⠸⡄────────⡜──────────────────────────│
+│   ─                   ┃││      │      │      │    ⠈⣇ │      │⡇     │ ⣸⠁    │      │      │      ││
+│   x                   ┃│───────────────────────────⠸⡄─────6──⡇──────⢠⠇───────────────────────────│
+│ + Add Expression      ┃││      │      │      │      ⢹⡀      │⡇     ⢀⡏      │      │      │      ││
 │                       ┃│─────────────────────────────⢳⡀───4──⢱────⢀⡞─────────────────────────────│
 │                       ┃││      │      │      │       │⠳⡄    │⠸⡄  ⢠⠞│       │      │      │      ││
 │                       ┃│───────────────────────────────⠙⣆─2───⠹⣄⡀⠋───────────────────────────────│
@@ -173,14 +183,14 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### trace — mouse click near the sin(x) peak snaps to the curve, shows (x, y)
 
 ```text
- graphrat v0.11.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│────────────────────────⠈⣇───────10─⢸──────────⣸⠁────────────────────────│
 │ ● x²                  ┃││      │      │      │   ⠸⡄  │      ⢸      │  ⢠⠇   │      │      │      ││
-│ ● 1/x                 ┃│──────────────────────────⢳───────8─⠸⡄────────⡜──────────────────────────│
-│ + Add Expression      ┃││      │      │      │    ⠈⣇ │      │⡇     │ ⣸⠁    │      │      │      ││
-│                       ┃│───────────────────────────⠸⡄─────6──⡇──────⢠⠇───────────────────────────│
-│                       ┃││      │      │      │      ⢹⡀      │⡇     ⢀⡏      │      │      │      ││
+│ ● 1                   ┃│──────────────────────────⢳───────8─⠸⡄────────⡜──────────────────────────│
+│   ─                   ┃││      │      │      │    ⠈⣇ │      │⡇     │ ⣸⠁    │      │      │      ││
+│   x                   ┃│───────────────────────────⠸⡄─────6──⡇──────⢠⠇───────────────────────────│
+│ + Add Expression      ┃││      │      │      │      ⢹⡀      │⡇     ⢀⡏      │      │      │      ││
 │                       ┃│─────────────────────────────⢳⡀───4──⢱────⢀⡞─────────────────────────────│
 │                       ┃││      │      │      │       │⠳⡄    │⠸⡄  ⢠⠞│       │      │      │      ││
 │                       ┃│───────────────────────────────⠙⣆─2───⠹⣄⡀⠋──(1.644, 0.608)───────────────│
@@ -201,14 +211,14 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### help — key + mouse help overlay
 
 ```text
- graphrat v0.11.0  ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
+ graphrat v0.12.0  ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
 ╭ Expressions · 3 ─│────╮╭──────────────────────────────────────────────────────│──────────────────╮
 │ ● sin(x)         │ Navigation───────────────────⠈⣇───────10─⢸──────────⣸⠁─────│──────────────────│
 │ ● x²             │  Arrows pan · +/- zoom · g reset view    ⢸      │  ⢠⠇   │  │   │      │      ││
-│ ● 1/x            │  Tab select · i add · e edit selected──8─⠸⡄────────⡜───────│──────────────────│
-│ + Add Expression │  while typing: ←→ move caret · ↑↓ history│⡇     │ ⣸⠁    │  │   │      │      ││
-│                  │  v hide/show · d delete · h help⠸⡄─────6──⡇──────⢠⠇────────│──────────────────│
-│                  │  q / Esc quit      │      │      ⢹⡀      │⡇     ⢀⡏      │  │   │      │      ││
+│ ● 1              │  Tab select · i add · e edit selected──8─⠸⡄────────⡜───────│──────────────────│
+│   ─              │  while typing: ←→ caret · ↑↓ history · Tab templates    │  │   │      │      ││
+│   x              │  v hide/show · d delete · h help⠸⡄─────6──⡇──────⢠⠇────────│──────────────────│
+│ + Add Expression │  q / Esc quit      │      │      ⢹⡀      │⡇     ⢀⡏      │  │   │      │      ││
 │                  │    ┃│─────────────────────────────⢳⡀───4──⢱────⢀⡞──────────│──────────────────│
 │                  │ Mouse│      │      │      │       │⠳⡄    │⠸⡄  ⢠⠞│       │  │   │      │      ││
 │                  │  hover traces · click pins/selects · wheel zooms───────────│──────────────────│
@@ -229,15 +239,15 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### wide — fills a larger terminal: header bar, sidebar, status bar
 
 ```text
- graphrat v0.11.0                                                                                     rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.12.0                                                                                     rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 4 ────────────────╮╭───────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)                        ┃│───────────────────────────────────⢧────────────10──⡇──────────────⡼⡏──────────────────────────────────│
 │ ● x²                            ┃││         │         │         │    ⠸⡄    │         │⡇        │    ⢠⢰⠁   │         │         │         ││
-│ ● 1/x                           ┃││         │         │         │     ⢳    │         │⡇        │    ⡞⡏    │         │         │         ││
-│ ● 2^(x)                         ┃│────────────────────────────────────⠘⡆───────────8──⡇────────────⢰⣸⠁───────────────────────────────────│
-│ + Add Expression                ┃││         │         │         │      ⢹   │         │⡇        │   ⢀⠇     │         │         │         ││
-│                                 ┃││         │         │         │       ⣇  │         │⡇        │  ⣸⡞      │         │         │         ││
-│                                 ┃│──────────────────────────────────────⠸⡄─────────6──⡇──────────⢠⣸⠁─────────────────────────────────────│
+│ ● 1                             ┃││         │         │         │     ⢳    │         │⡇        │    ⡞⡏    │         │         │         ││
+│   ─                             ┃│────────────────────────────────────⠘⡆───────────8──⡇────────────⢰⣸⠁───────────────────────────────────│
+│   x                             ┃││         │         │         │      ⢹   │         │⡇        │   ⢀⠇     │         │         │         ││
+│ ● 2^(x)                         ┃││         │         │         │       ⣇  │         │⡇        │  ⣸⡞      │         │         │         ││
+│ + Add Expression                ┃│──────────────────────────────────────⠸⡄─────────6──⡇──────────⢠⣸⠁─────────────────────────────────────│
 │                                 ┃││         │         │         │        ⢳ │         │⢣        │ ⣰⠃       │         │         │         ││
 │                                 ┃││         │         │         │        ⠈⢧│         │⢸        │⣰⠃        │         │         │         ││
 │                                 ┃│────────────────────────────────────────⠘⣆───────4──⢸────────◆⠃────────────────────────────────────────│
@@ -269,7 +279,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m2 — parametric circle, polar cardioid, point (2, 3)
 
 ```text
- graphrat v0.11.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● (cos(t), sin(t))    ┃│─────────────────────────────────10──────────────────────────────────────│
 │ ● r = 1 + sin(θ)      ┃││      │      │      │       │      │      │       │      │      │      ││
@@ -297,14 +307,14 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m3 — implicit circle, shaded inequality (dashed boundary), line with a hole at (2, 4)
 
 ```text
- graphrat v0.11.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
-│ ● x² + y² − 1         ┃│───────────────────────⠘⡆░░░░░░░░10░░░░░░░░░░░░░░─────────────⣠⠴⠚⠉───────│
+│ ● x^2+y^2=1           ┃│───────────────────────⠘⡆░░░░░░░░10░░░░░░░░░░░░░░─────────────⣠⠴⠚⠉───────│
 │ ● y > x² − 2          ┃││      │      │      │  ⠁░░░░░░░░░░░░░░░░░░░░░░░⡆  │      ⣀⡤⠖⠋⠁  │      ││
-│ ● (x² − 4)/(x − 2)  … ┃│─────────────────────────⣄░░░░░░░░8░░░░░░░░░░░░⠘⠁─────⢀⣠⠴⠋⠁──────────────│
-│ + Add Expression      ┃││      │      │      │   ⠸⠄░░░░░░░░░░░░░░░░░░░░    ⣀⡴⠚⠉   │      │      ││
-│                       ┃│───────────────────────────░░░░░░░6░░░░░░░░░░░⡞⣀⡤⠖⠋⠁─────────────────────│
-│                       ┃││      │      │      │     ⣇░░░░░░░░░░░░░░░⢀⣠⠴⠚⠁   │      │      │      ││
+│ ● x² − 4              ┃│─────────────────────────⣄░░░░░░░░8░░░░░░░░░░░░⠘⠁─────⢀⣠⠴⠋⠁──────────────│
+│   ──────              ┃││      │      │      │   ⠸⠄░░░░░░░░░░░░░░░░░░░░    ⣀⡴⠚⠉   │      │      ││
+│   x − 2   {x ≠ 2}     ┃│───────────────────────────░░░░░░░6░░░░░░░░░░░⡞⣀⡤⠖⠋⠁─────────────────────│
+│ + Add Expression      ┃││      │      │      │     ⣇░░░░░░░░░░░░░░░⢀⣠⠴⠚⠁   │      │      │      ││
 │                       ┃│───────────────────────────⠈░░░░░░4░░░░░⣀⡴⠚○⢠⠄───────────────────────────│
 │                       ┃││      │      │      │      ⢠⡀░░░░░░⢀⡤⠖⠋⠁░░░⠋      │      │      │      ││
 │                       ┃│─────────────────────────────⠳░░⢀⣠2⠚⠉░░░░░⢀──────────────────────────────│
@@ -325,7 +335,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m4 — data list ●, least-squares fit y~mx+b, slider parabola 0.5x²-2 with root markers ◇
 
 ```text
- graphrat v0.11.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● [1, 2, 7, 10]       ┃│──────────────────⠘⡄─────────────10───────────────⡴⠃─⢠⠇──────────────────│
 │ ● y~mx+b              ┃││      │      │    ⢹⡀│       │      │      │     ⡼⠁│⢀⡏    │      │      ││
@@ -353,14 +363,14 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m6 — sin(x), its derivative d/dx sin(x) = cos(x), and its accumulation int(sin(x), x, 0, x) = 1-cos(x)
 
 ```text
- graphrat v0.11.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│─────────────────────────────────10──────────────────────────────────────│
-│ ● d/dx(sin(x))        ┃││      │      │      │       │      │      │       │      │      │      ││
-│ ● ∫(sin(x), x, 0, x)  ┃│──────────────────────────────────8──────────────────────────────────────│
+│ ● d                   ┃││      │      │      │       │      │      │       │      │      │      ││
+│   ── sin(x)           ┃│──────────────────────────────────8──────────────────────────────────────│
+│   dx                  ┃││      │      │      │       │      │      │       │      │      │      ││
+│ ● ∫(sin(x), x, 0, x)  ┃│──────────────────────────────────6──────────────────────────────────────│
 │ + Add Expression      ┃││      │      │      │       │      │      │       │      │      │      ││
-│                       ┃│──────────────────────────────────6──────────────────────────────────────│
-│                       ┃││      │      │      │       │      │      │       │      │      │      ││
 │                       ┃│──────────────────────────────────4──────────────────────────────────────│
 │                       ┃││ ▴    │      │      │   ▴   │      │      │   ▴   │      │      │    ▴ ││
 │                       ┃│⠉⠉⠉⠉⠙⠲⢤⣀─────▴─────⣀⡤⠖⠋⠉⠉⠉⠉⠙⠲⢤⣀───2───────⣀⡤⠖⠋⠉⠉⠉⠉⠙⠲⢤⣀─────▴─────⣀⡤⠖⠋⠉⠉⠉⠉│
@@ -378,6 +388,34 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ╰───────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
  i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom
 ```
+### paper — stacked fractions; constants show = value, not plotted
+
+```text
+ graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+╭ Expressions · 4 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
+│ ● sin(x)              ┃│─────────────────────────────────10────────────⠙⣄────────⣀⡤⠴⠚⠉⠁──────────│
+│ ● x² + 1              ┃││      │      │      │       │      │      │    ⠈⠙⠒▾⠴⠒⠒⠋⠉⠁│      │      ││
+│   ──────              ┃│──────────────────────────────────8──────────────────────────────────────│
+│   x − 2               ┃││      │      │      │       │      │      │       │      │      │      ││
+│ ● ∫₀² x² dx = 2.667   ┃│──────────────────────────────────6──────────────────────────────────────│
+│ ● ∑(k=1..4, k²) = 30  ┃││      │      │      │       │      │      │       │      │      │      ││
+│ + Add Expression      ┃│──────────────────────────────────4──────────────────────────────────────│
+│                       ┃││      │      │      │       │      │      │       │      │      │      ││
+│                       ┃│──────────────────────────────────2──────────────────────────────────────│
+│                       ┃│⠦⣄⡀    │     ⢀⡠⠖⠚⠉⠉▴⠉⠙⠒⠦⣄⡀   │      ⢀⡤⠖⠚⠉⠉▴◆⠙⠒⠦⣄   │      │⣀⡤⠖⠚⠉⠉▴⠉⠙⠲⢤⣀ ││
+│                       ┃│──◇⠓⠦⣄⣀⣀⣀⣀⡤⠴⠚◇───────────◇⠲⠤⣄⣀◆⣀⡤⠤◆▴◇⠤⣄────◇───◇⠙⠲⠤⣄⣀⣀⣀⣀⡤⠴⠚◇──────────◇⠙⠶│
+│                       ┃│-10    -8     -6     -4  ⢀⣠⠴⠒-2   0 │ ⠈⢳⡀  2       4 ▾    6      8      ││
+│                       ┃│─────────────────────⣀⡤⠖⠋⠉───────-2─────⢳────────────────────────────────│
+│                       ┃││      │      │  ⣀⡤⠖⠋⠁       │      │   ⠘⡆ │       │      │      │      ││
+│                       ┃│─────────────⣀⡤⠖⠋⠁───────────────-4──────⢧───────────────────────────────│
+│                       ┃││      │ ⣀⡤⠖⠋⠁│      │       │      │    ⢸ │       │      │      │      ││
+│                       ┃│─────⣀⡤⠖⠋⠁───────────────────────-6──────⠸⡄──────────────────────────────│
+│                       ┃││⢀⣠⠖⠋⠁ │      │      │       │      │     ⡇│       │      │      │      ││
+│                       ┃│⠚⠉───────────────────────────────-8───────⡇──────────────────────────────│
+│                       ┃│────────────────────────────────-10───────⡇──────────────────────────────│
+╰───────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
+ i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom
+```
 
 ## Keys and mouse
 
@@ -389,6 +427,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | `d` | delete last curve |
 | `Tab` / `Shift-Tab` | cycle selected curve |
 | `Enter` | commit input |
+| `Tab` (while typing) | expand `sum`/`prod`/`int` into a slot template; walk slots |
 | `←` / `→` (while typing) | move caret in the input |
 | `↑` / `↓` (while typing) | recall input history |
 | `Home` / `End` (while typing) | jump to start / end of input |

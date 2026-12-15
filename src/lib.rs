@@ -187,6 +187,68 @@ impl Curve {
             _ => None,
         }
     }
+
+    /// The constant value of this curve when it evaluates to a number
+    /// instead of a function of x — a definite integral, a finite sum, or a
+    /// bare constant. [`free_x`] decides dependence structurally, so
+    /// `sin(pi*x)` stays a function even where sampled points could happen
+    /// to coincide, and bound variables of sum/prod/integral scope over
+    /// their bodies. Slider curves qualify once their values are
+    /// substituted into the expression. `None` for every other kind.
+    pub fn constant_value(&self) -> Option<f64> {
+        let expr = match &self.kind {
+            parser::Parsed::Explicit(e) => e,
+            _ => return None,
+        };
+        if free_x(expr) {
+            return None;
+        }
+        let v = parser::eval(expr, 0.0);
+        v.is_finite().then_some(v)
+    }
+}
+
+/// Whether `x` occurs free in `e` — that is, whether the expression's value
+/// depends on x. Binder variables of sum/prod/integral scope over their
+/// bodies, so `int(x^2, x, 0, 1)` is x-free (a constant) while `sin(pi*x)`
+/// is not. Derivatives are conservatively treated as x-dependent.
+fn free_x(e: &parser::Expr) -> bool {
+    free_x_bound(e, &[])
+}
+
+fn free_x_bound(e: &parser::Expr, bound: &[&str]) -> bool {
+    use parser::Expr;
+    match e {
+        Expr::Num(_) => false,
+        Expr::Var(name) => name == "x" && !bound.contains(&name.as_str()),
+        Expr::Neg(a) | Expr::Fact(a) | Expr::Percent(a) => free_x_bound(a, bound),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            free_x_bound(a, bound) || free_x_bound(b, bound)
+        }
+        Expr::Pow(a, b) => free_x_bound(a, bound) || free_x_bound(b, bound),
+        Expr::Call(_, args) => args.iter().any(|a| free_x_bound(a, bound)),
+        Expr::ListLit(items) => items.iter().any(|a| free_x_bound(a, bound)),
+        Expr::Sum { var, from, to, body } | Expr::Prod { var, from, to, body } => {
+            free_x_bound(from, bound)
+                || free_x_bound(to, bound)
+                || {
+                    let mut inner: Vec<&str> = bound.to_vec();
+                    inner.push(var);
+                    free_x_bound(body, &inner)
+                }
+        }
+        Expr::Integral { var, from, to, body } => {
+            free_x_bound(from, bound)
+                || free_x_bound(to, bound)
+                || {
+                    let mut inner: Vec<&str> = bound.to_vec();
+                    inner.push(var);
+                    free_x_bound(body, &inner)
+                }
+        }
+        // d/dx of anything is a function of x in general — stay conservative.
+        Expr::Deriv { var, body } => var == "x" || free_x_bound(body, bound),
+    }
 }
 
 /// UI accent — Mocha blue; also the first color in the curve cycle.
@@ -408,6 +470,14 @@ pub struct App {
     pub input_history: Vec<String>,
     /// Position in `input_history` while recalling; `None` = fresh entry.
     pub history_idx: Option<usize>,
+    /// Desmos-style template slot navigation: char indices of the slots in
+    /// an expanded sum/prod/int template; empty when no template is active.
+    pub template_slots: Vec<usize>,
+    /// Index of the slot the caret is currently parked in.
+    pub template_slot: usize,
+    /// The expanded template's head keyword ("sum", "prod", "int"); slot
+    /// positions are recomputed from its anchors after every buffer edit.
+    pub template_kind: Option<String>,
     /// Parse error from the last committed expression, if any.
     pub last_error: Option<String>,
     /// Mouse trace point: (curve index, world x, world y).
@@ -592,6 +662,9 @@ impl App {
             input_caret: 0,
             input_history: Vec::new(),
             history_idx: None,
+            template_slots: Vec::new(),
+            template_slot: 0,
+            template_kind: None,
             last_error: None,
             trace: None,
             last_area: Rect::default(),
@@ -1413,7 +1486,18 @@ impl App {
     /// Key handling while typing an expression. Text inserts at the caret;
     /// Left/Right move it, Up/Down recall committed history, Backspace and
     /// Delete are caret-aware (char-based, so pasted π/θ survive editing).
+    /// Tab expands `sum`/`prod`/`int` keywords into Desmos-style slot
+    /// templates and walks the slots.
     fn handle_input_key(&mut self, key: KeyEvent) -> Action {
+        // Any non-Tab key that is not a buffer edit leaves template mode;
+        // slot positions go stale the moment the skeleton changes around
+        // them (edits refresh instead — see `refresh_template_slots`).
+        if !matches!(
+            key.code,
+            KeyCode::Tab | KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+        ) {
+            self.clear_template();
+        }
         match key.code {
             KeyCode::Esc => {
                 self.exit_input();
@@ -1447,6 +1531,7 @@ impl App {
                                     self.push_history(&input);
                                     self.input_buffer.clear();
                                     self.input_caret = 0;
+                                    self.clear_template();
                                 }
                                 Err(e) => {
                                     // Keep the buffer so the user can fix it.
@@ -1462,6 +1547,7 @@ impl App {
                     let byte = self.byte_index(self.input_caret - 1);
                     self.input_buffer.remove(byte);
                     self.input_caret -= 1;
+                    self.refresh_template_slots();
                     self.last_error = None;
                 }
             }
@@ -1470,6 +1556,7 @@ impl App {
                 if self.input_caret < n {
                     let byte = self.byte_index(self.input_caret);
                     self.input_buffer.remove(byte);
+                    self.refresh_template_slots();
                     self.last_error = None;
                 }
             }
@@ -1480,12 +1567,27 @@ impl App {
             }
             KeyCode::Home => self.input_caret = 0,
             KeyCode::End => self.input_caret = self.input_buffer.chars().count(),
+            KeyCode::Tab => {
+                if self.template_slots.is_empty() {
+                    // Not in a template: try to expand the keyword under
+                    // the caret (sum/prod/int → slot skeleton).
+                    self.expand_template();
+                } else if self.template_slot + 1 < self.template_slots.len() {
+                    // Advance to the next slot.
+                    self.template_slot += 1;
+                    self.input_caret = self.template_slots[self.template_slot];
+                } else {
+                    // Past the last slot: end template mode.
+                    self.clear_template();
+                }
+            }
             KeyCode::Up => self.recall_history(true),
             KeyCode::Down => self.recall_history(false),
             KeyCode::Char(c) => {
                 let byte = self.byte_index(self.input_caret);
                 self.input_buffer.insert(byte, c);
                 self.input_caret += 1;
+                self.refresh_template_slots();
                 self.last_error = None;
             }
             _ => {}
@@ -1498,6 +1600,7 @@ impl App {
         self.input_mode = false;
         self.input_buffer.clear();
         self.input_caret = 0;
+        self.clear_template();
     }
 
     /// Byte offset of the `char_idx`-th char (clamped to the string end).
@@ -1507,6 +1610,119 @@ impl App {
             .nth(char_idx)
             .map(|(i, _)| i)
             .unwrap_or(self.input_buffer.len())
+    }
+
+    /// Char index of a byte offset (clamped to the string end).
+    fn char_index(&self, byte: usize) -> usize {
+        self.input_buffer[..byte.min(self.input_buffer.len())].chars().count()
+    }
+
+    /// Leave template mode (buffer stays as typed — a half-filled template
+    /// is still valid math).
+    fn clear_template(&mut self) {
+        self.template_kind = None;
+        self.template_slots.clear();
+        self.template_slot = 0;
+    }
+
+    /// Desmos-style template expansion: when the caret sits right after the
+    /// words `sum`, `prod`, `int`, or `integral`, Tab replaces the word with
+    /// a slot skeleton and parks the caret in the first slot; further Tab
+    /// presses walk the slots. Slot positions are structural anchors (see
+    /// [`Self::refresh_template_slots`]), so typing into a slot never
+    /// strands the navigation. The committed text stays valid math —
+    /// `sum(k=1..4, k^2)` — so even a half-filled template plots.
+    fn expand_template(&mut self) {
+        let chars: Vec<char> = self.input_buffer.chars().collect();
+        let caret = self.input_caret.min(chars.len());
+        let mut start = caret;
+        while start > 0 && chars[start - 1].is_alphanumeric() {
+            start -= 1;
+        }
+        let word: String = chars[start..caret].iter().collect();
+        let (template, kind): (&str, &str) = match word.as_str() {
+            "sum" => ("sum(k=.., )", "sum"),
+            "prod" => ("prod(k=.., )", "prod"),
+            "int" | "integral" => ("int(, x, , )", "int"),
+            _ => return,
+        };
+        let byte_start = self.byte_index(start);
+        let byte_caret = self.byte_index(caret);
+        self.input_buffer
+            .replace_range(byte_start..byte_caret, template);
+        self.template_kind = Some(kind.to_string());
+        self.refresh_template_slots();
+        if let Some(&first) = self.template_slots.first() {
+            self.input_caret = first;
+            self.template_slot = 0;
+        }
+        self.last_error = None;
+    }
+
+    /// Recompute the template's slot positions after a buffer edit, so Tab
+    /// keeps walking the slots even after the user typed into them. The
+    /// anchors are template text the user does not type over — `=` and `..`
+    /// for sums/products, `, x, ` for integrals. Typed expressions contain
+    /// no spaces, so those anchors cannot collide with user input; if an
+    /// anchor is gone (the skeleton was deleted), template mode ends and
+    /// Tab simply tries to re-expand.
+    fn refresh_template_slots(&mut self) {
+        let kind = match self.template_kind.clone() {
+            Some(k) => k,
+            None => return, // no template active — nothing to refresh
+        };
+        let head = format!("{kind}(");
+        let chars: Vec<char> = self.input_buffer.chars().collect();
+        let base = match self.input_buffer.find(&head) {
+            Some(byte) => self.char_index(byte) + head.chars().count(),
+            None => {
+                self.clear_template();
+                return;
+            }
+        };
+        let slots: Vec<usize> = match kind.as_str() {
+            "sum" | "prod" => {
+                // sum(k=.., ): lower after '=', upper after '..', body
+                // before the closing ')'.
+                let eq = (base..chars.len()).find(|&i| chars[i] == '=');
+                let dots = eq.and_then(|e| {
+                    (e + 1..chars.len().saturating_sub(1))
+                        .find(|&i| chars[i] == '.' && chars[i + 1] == '.')
+                });
+                let close = chars.iter().rposition(|&c| c == ')');
+                match (eq, dots, close) {
+                    (Some(eq), Some(d), Some(c)) if c > d + 2 => vec![eq + 1, d + 2, c],
+                    _ => {
+                        self.clear_template();
+                        return;
+                    }
+                }
+            }
+            "int" => {
+                // int(, x, , ): integrand after "int(", lower after the
+                // ", x, " anchor, upper before the closing ')'.
+                let anchor: Vec<char> = ", x, ".chars().collect();
+                let a = (base..chars.len()).find(|&i| {
+                    i + anchor.len() <= chars.len()
+                        && chars[i..i + anchor.len()] == anchor[..]
+                });
+                let close = chars.iter().rposition(|&c| c == ')');
+                match (a, close) {
+                    (Some(a), Some(c)) if c > a + anchor.len() => {
+                        vec![base, a + anchor.len(), c]
+                    }
+                    _ => {
+                        self.clear_template();
+                        return;
+                    }
+                }
+            }
+            _ => {
+                self.clear_template();
+                return;
+            }
+        };
+        self.template_slots = slots;
     }
 
     /// Remember a committed expression (dedup consecutive, cap at 100).
@@ -1538,6 +1754,7 @@ impl App {
                 self.history_idx = None;
                 self.input_buffer.clear();
                 self.input_caret = 0;
+                self.clear_template();
                 self.last_error = None;
                 return;
             }
@@ -1545,6 +1762,7 @@ impl App {
         self.history_idx = Some(idx);
         self.input_buffer = self.input_history[idx].clone();
         self.input_caret = self.input_buffer.chars().count();
+        self.clear_template();
         self.last_error = None;
     }
 
@@ -1670,11 +1888,11 @@ impl App {
     }
 
     /// What a click inside the sidebar landed on, mirroring the windowed
-    /// list windowing in [`render_sidebar`]. `None` outside the panel.
-    /// Each curve is exactly one row (inline display form): definitions
-    /// first (`a = 3`, `g(x) = x^2`), then curve *i* at row
-    /// `def_rows + i`. The swatch column (first cell past the indent)
-    /// toggles visibility; the rest of the row selects.
+    /// list windowing in [`render_sidebar`] (both share
+    /// [`sidebar_window`]). `None` outside the panel. Definitions and the
+    /// placeholder are not interactive; curve rows span one or more
+    /// terminal rows (stacked fractions), and the swatch column (first cell
+    /// past the indent, on the curve's first row) toggles visibility.
     fn sidebar_hit(&self, col: u16, row: u16) -> Option<SidebarHit> {
         let area = self.layout().sidebar;
         if col < area.x || col >= area.x + area.width || row < area.y || row >= area.y + area.height
@@ -1694,23 +1912,31 @@ impl App {
             return None;
         }
         let r = usize::from(row - inner.y);
-        let n = self.curves.len();
+        // Last inner row is the add affordance.
         let list_h = inner.height.saturating_sub(1) as usize;
         if r >= list_h {
             return Some(SidebarHit::Add);
         }
-        let def_rows = self.user_vars.len() + self.user_funcs.len();
-        if n == 0 {
-            return None; // definition / placeholder rows are not interactive
+        let (rows, start) = sidebar_window(self, list_h);
+        let mut line = 0usize;
+        for row in rows.iter().skip(start) {
+            let h = row.lines.len().max(1);
+            if r < line + h {
+                if row.curve == usize::MAX {
+                    return None; // definition / placeholder rows are inert
+                }
+                // Swatch column: the dot/marker one cell past the indent,
+                // on the curve's first row only.
+                let on_swatch = col == inner.x + 1 && r == line;
+                return Some(if on_swatch {
+                    SidebarHit::Swatch(row.curve)
+                } else {
+                    SidebarHit::Curve(row.curve)
+                });
+            }
+            line += h;
         }
-        let curve_idx = r.checked_sub(def_rows).filter(|&i| i < n);
-        // Swatch column: the dot/marker one cell past the indent.
-        let on_swatch = col == inner.x + 1;
-        match curve_idx {
-            Some(i) if on_swatch => Some(SidebarHit::Swatch(i)),
-            Some(i) => Some(SidebarHit::Curve(i)),
-            None => None,
-        }
+        None
     }
 
     /// M5: begin adding a new expression (the `i` key and the sidebar's
@@ -1720,6 +1946,7 @@ impl App {
         self.input_buffer.clear();
         self.input_caret = 0;
         self.history_idx = None;
+        self.clear_template();
         self.last_error = None;
     }
 
@@ -1731,6 +1958,7 @@ impl App {
         self.input_buffer = self.curves[idx].input.clone();
         self.input_caret = self.input_buffer.chars().count();
         self.history_idx = None;
+        self.clear_template();
         self.last_error = None;
     }
 
@@ -1843,6 +2071,10 @@ impl App {
         let mut best: Option<(usize, f64, (f64, f64))> = None;
         for (i, c) in self.curves.iter().enumerate() {
             if !c.visible {
+                continue;
+            }
+            // Constants are not functions on the graph — nothing to trace.
+            if c.constant_value().is_some() {
                 continue;
             }
             match &c.kind {
@@ -2039,12 +2271,99 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// Expressions panel (tuicord/btop style): rounded box with a titled border,
-/// one compact row per expression — inline display form (fractions as `1/x`,
-/// ∑ ∏ ∫ symbols, superscripts), colored with the curve's own color
-/// (Desmos-style density) — plus a color swatch that toggles visibility on
-/// click, full-row highlight on the selected entry, a windowed list for long
-/// stacks, and an always-visible add affordance at the bottom.
+/// One sidebar row: a definition (`defsw` != '\0', `curve == usize::MAX`)
+/// or a curve. Curves can span several terminal rows when stacked fractions
+/// appear; `lines` holds exactly the rows they occupy.
+struct SidebarRow {
+    curve: usize,
+    lines: Vec<String>,
+    /// Definition swatch: '\0' for curve rows, 'ƒ' for function defs,
+    /// '=' for variable defs.
+    defsw: char,
+}
+
+/// Build the sidebar rows and choose the first visible row so the selected
+/// curve stays on screen. Shared by [`render_sidebar`] and
+/// [`App::sidebar_hit`] — both must agree on the window or clicks would
+/// land on the wrong row. `list_h` is the row budget (the add affordance
+/// is reserved by the callers).
+fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
+    let n = app.curves.len();
+    let selected = app.selected.min(n.saturating_sub(1));
+    let mut rows: Vec<SidebarRow> = Vec::new();
+    let mut def_rows = 0usize;
+    for (name, rhs) in app.user_vars.iter() {
+        def_rows += 1;
+        rows.push(SidebarRow {
+            curve: usize::MAX,
+            lines: vec![format!("{name} = {}", display_expr(rhs))],
+            defsw: '=',
+        });
+    }
+    for (name, (param, rhs)) in app.user_funcs.iter() {
+        def_rows += 1;
+        rows.push(SidebarRow {
+            curve: usize::MAX,
+            lines: vec![format!("{name}({param}) = {}", display_expr(rhs))],
+            defsw: 'ƒ',
+        });
+    }
+    if n == 0 && def_rows == 0 {
+        rows.push(SidebarRow {
+            curve: usize::MAX,
+            lines: vec![" (no expressions yet)".to_string()],
+            defsw: '\0',
+        });
+    }
+    for (i, curve) in app.curves.iter().enumerate() {
+        // Paper-style compact display: fractions stack, big operators stay
+        // on one line. Constant-valued expressions (definite integrals,
+        // finite sums) get "= value" appended — the answer IS the curve,
+        // so there is nothing to hunt for on the graph.
+        let mut lines = pretty::compact_curve(&curve.kind, &curve.input);
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        if let Some(v) = curve.constant_value() {
+            if let Some(last) = lines.last_mut() {
+                *last = format!("{last} = {}", fmt_num(v));
+            }
+        }
+        rows.push(SidebarRow {
+            curve: i,
+            lines,
+            defsw: '\0',
+        });
+    }
+    // Window in line space: show everything when it fits; otherwise keep the
+    // selected row fully visible — packed to the top when it already is,
+    // otherwise pinned to the window's bottom edge.
+    let heights: Vec<usize> = rows.iter().map(|r| r.lines.len().max(1)).collect();
+    let total: usize = heights.iter().sum();
+    let start = if total <= list_h {
+        0
+    } else {
+        let sel = rows.iter().position(|r| r.curve == selected).unwrap_or(0);
+        let sel_off: usize = heights[..sel].iter().sum();
+        if sel_off + heights[sel] <= list_h {
+            0
+        } else {
+            let mut s = sel;
+            while s > 0 && heights[s..=sel].iter().sum::<usize>() > list_h {
+                s += 1;
+            }
+            s
+        }
+    };
+    (rows, start)
+}
+
+/// Expressions panel (Desmos-style): rounded box with a titled border. Each
+/// expression is shown the way it would look on paper — fractions stacked
+/// over a bar, superscripts, ∑ ∏ ∫ symbols — colored with the curve's own
+/// color, with a swatch that toggles visibility on click, full-row highlight
+/// on the selected entry, line-space windowing for long stacks, constant
+/// curves shown as "= value", and an always-visible add affordance.
 fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     if area.is_empty() {
         return;
@@ -2070,80 +2389,36 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     // Reserve the last row for the add affordance.
     let list_h = inner.height.saturating_sub(1) as usize;
     let max_w = usize::from(inner.width).saturating_sub(4);
-    // One row per expression: user definitions (`a = 3`, `g(x) = x^2`) first
-    // with their own marker, then each curve as a single inline line. No
-    // multi-line stacks — a stack of curves stays one row each, so the list
-    // never wastes vertical space.
-    struct Row {
-        curve: usize,
-        text: String,
-        /// Definition swatch: '\0' for curve rows, 'ƒ' for function defs,
-        /// '=' for variable defs.
-        defsw: char,
-    }
-    let mut rows: Vec<Row> = Vec::new();
-    let mut def_rows = 0usize;
-    for (name, rhs) in app.user_vars.iter() {
-        def_rows += 1;
-        rows.push(Row {
-            curve: usize::MAX,
-            text: format!("{name} = {}", display_expr(rhs)),
-            defsw: '=',
-        });
-    }
-    for (name, (param, rhs)) in app.user_funcs.iter() {
-        def_rows += 1;
-        rows.push(Row {
-            curve: usize::MAX,
-            text: format!("{name}({param}) = {}", display_expr(rhs)),
-            defsw: 'ƒ',
-        });
-    }
-    if n == 0 && def_rows == 0 {
-        rows.push(Row {
-            curve: usize::MAX,
-            text: " (no expressions yet)".to_string(),
-            defsw: '\0',
-        });
-    }
-    for (i, curve) in app.curves.iter().enumerate() {
-        rows.push(Row {
-            curve: i,
-            text: pretty::inline_curve(&curve.kind, &curve.input),
-            defsw: '\0',
-        });
-    }
-    // Window the rows so the selected curve's row is always visible.
-    let sel_row = rows.iter().position(|r| r.curve == selected).unwrap_or(0);
-    let start = if rows.len() <= list_h {
-        0
-    } else {
-        sel_row
-            .saturating_sub(list_h.saturating_sub(1))
-            .min(rows.len() - list_h)
-    };
+    let (rows, start) = sidebar_window(app, list_h);
     let mut lines: Vec<Line> = Vec::with_capacity(list_h + 2);
-    for row in rows.iter().skip(start).take(list_h) {
-        let is_sel = row.curve == selected;
+    let mut budget = list_h;
+    for row in rows.iter().skip(start) {
+        if budget == 0 {
+            break;
+        }
+        let is_sel = row.curve != usize::MAX && row.curve == selected;
         // Selection highlight: full-row bg when opaque; in transparent mode
         // select() is None and bold text carries the selection instead.
         let sel_bg = app.theme.select().unwrap_or(Color::Reset);
         let base = Style::default().bg(if is_sel { sel_bg } else { Color::Reset });
         // Visibility swatch: filled dot for visible curves (click it to
         // toggle), dim ring for hidden ones, definition markers for defs.
+        // Multi-row curves carry the swatch on their first row only.
+        let curve = app.curves.get(row.curve);
         let (swatch, swatch_style) = if row.defsw != '\0' {
             (row.defsw, Style::default().fg(LABEL_COLOR).patch(base))
         } else if row.curve == usize::MAX {
             (' ', Style::default().fg(DIM_TEXT).patch(base))
-        } else if app.curves[row.curve].visible {
+        } else if curve.is_some_and(|c| c.visible) {
             (
                 '●',
-                Style::default().fg(app.curves[row.curve].color).patch(base),
+                Style::default()
+                    .fg(curve.map(|c| c.color).unwrap_or(TEXT_COLOR))
+                    .patch(base),
             )
         } else {
             ('○', Style::default().fg(DIM_TEXT).patch(base))
         };
-        let curve = app.curves.get(row.curve);
         // Curve-colored text (Desmos style); defs use the label color,
         // hidden curves dim, selection adds bold.
         let mut text_style = (if row.defsw != '\0' {
@@ -2157,18 +2432,25 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         if is_sel {
             text_style = text_style.add_modifier(Modifier::BOLD);
         }
-        let expr = truncate_chars(&row.text, max_w);
-        let expr_len = expr.chars().count() as u16;
-        let mut spans = vec![
-            Span::styled(format!(" {swatch} "), swatch_style),
-            Span::styled(expr, text_style),
-        ];
-        if is_sel {
-            // Pad to the full inner width so the highlight spans the row.
-            let pad = inner.width.saturating_sub(3 + expr_len);
-            spans.push(Span::styled(" ".repeat(pad as usize), base));
+        for (li, text) in row.lines.iter().enumerate() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            let swatch = if li == 0 { swatch } else { ' ' };
+            let expr = truncate_chars(text, max_w);
+            let expr_len = expr.chars().count() as u16;
+            let mut spans = vec![
+                Span::styled(format!(" {swatch} "), swatch_style),
+                Span::styled(expr, text_style),
+            ];
+            if is_sel {
+                // Pad to the full inner width so the highlight spans the row.
+                let pad = inner.width.saturating_sub(3 + expr_len);
+                spans.push(Span::styled(" ".repeat(pad as usize), base));
+            }
+            lines.push(Line::from(spans));
         }
-        lines.push(Line::from(spans));
     }
     let hint = if inner.width >= 22 {
         " + Add Expression "
@@ -2519,6 +2801,9 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
         .curves
         .iter()
         .filter(|c| c.visible)
+        // Constants are not functions on the graph — no roots/extrema/
+        // intersections for them, matching the plot skip.
+        .filter(|c| c.constant_value().is_none())
         .filter_map(|c| match &c.kind {
             parser::Parsed::Explicit(e) => Some((c, e)),
             _ => None,
@@ -2706,6 +2991,12 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
     shade_inequality_regions(buf, inner, app);
     let x_samples = usize::from(inner.width) * 3;
     for curve in app.curves.iter().filter(|c| c.visible) {
+        // Constants (definite integrals, numeric sums) are numbers, not
+        // functions: the sidebar shows their "= value" and the plot stays
+        // clean — no flat line to hunt for the answer on.
+        if curve.constant_value().is_some() {
+            continue;
+        }
         let (kind, restriction) = curve_parts(&curve.kind);
         match kind {
             parser::Parsed::Point(..) => {
@@ -3630,9 +3921,15 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
     for _ in 1..inner.height {
         let mut row = vec![Span::raw(format!("{:>w$}", fmt_num(x), w = X_W as usize))];
         for c in &cols {
-            let cell = match c.point_at(x) {
-                Some((_, y)) => table_cell(y),
-                None => "-".to_string(),
+            let cell = if c.constant_value().is_some() {
+                // Constants are not functions of x — same "-" as polar /
+                // parametric columns.
+                "-".to_string()
+            } else {
+                match c.point_at(x) {
+                    Some((_, y)) => table_cell(y),
+                    None => "-".to_string(),
+                }
             };
             row.push(Span::raw(format!(" {:>w$}", cell, w = COL_W as usize)));
         }
@@ -3687,7 +3984,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         section(" Navigation"),
         item("  Arrows pan · +/- zoom · g reset view"),
         item("  Tab select · i add · e edit selected"),
-        item("  while typing: ←→ move caret · ↑↓ history"),
+        item("  while typing: ←→ caret · ↑↓ history · Tab templates"),
         item("  v hide/show · d delete · h help"),
         item("  q / Esc quit"),
         Line::from(""),
@@ -3714,7 +4011,9 @@ fn render_help(app: &App, frame: &mut Frame) {
         Line::from(""),
         section(" Calculus"),
         item("  sum(k=1..100, k)  int(sin(x), x, 0, pi)"),
+        item("  type sum / int / prod, press Tab → fill slots"),
         item("  d/dx x^2  ·  postfix (x^2)'  derivatives"),
+        item("  constants (sums, definite integrals) show = value"),
         Line::from(""),
         section(" Analysis"),
         item("  [1, 2, 7]   data list · y~mx+b fits the last list"),
@@ -3974,6 +4273,7 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     app.input_buffer.clear();
     app.input_caret = 0;
     app.history_idx = None;
+    app.clear_template();
     app.last_error = None;
     Ok(())
 }
@@ -4043,6 +4343,11 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
     let lattice = Rect::new(0, 0, (w / 2).max(2) as u16, (h / 2).max(2) as u16);
     let x_samples = (w as usize) * 2;
     for curve in app.curves.iter().filter(|c| c.visible) {
+        // Constants are numbers, not functions — same skip as plot_curves,
+        // so exports match the on-screen plot.
+        if curve.constant_value().is_some() {
+            continue;
+        }
         let (kind, restriction) = curve_parts(&curve.kind);
         match kind {
             parser::Parsed::Point(..) => {
@@ -4179,6 +4484,9 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
         .curves
         .iter()
         .filter(|c| c.visible)
+        // Constants are not functions on the graph — no roots/extrema/
+        // intersections for them, matching the plot skip.
+        .filter(|c| c.constant_value().is_none())
         .filter_map(|c| match &c.kind {
             parser::Parsed::Explicit(e) => Some((c, e)),
             _ => None,
@@ -5554,6 +5862,168 @@ unknown = 42
         app.handle_key(key(KeyCode::End));
         app.handle_key(key(KeyCode::Char('c')));
         assert_eq!(app.input_buffer, "bc");
+    }
+
+    #[test]
+    fn sum_template_tab_walks_slots() {
+        let mut app = App::default();
+        app.delete_last();
+        app.handle_key(key(KeyCode::Char('i')));
+        for c in "sum".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.input_buffer, "sum");
+        // Tab expands the keyword into a slot skeleton, caret in slot 0.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_buffer, "sum(k=.., )");
+        assert_eq!(app.input_caret, 6); // right after '='
+        assert_eq!(app.template_slots.len(), 3);
+        // Fill the lower bound; slot positions refresh after the edit.
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(app.input_buffer, "sum(k=1.., )");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_caret, 9); // after the second '.'
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.input_buffer, "sum(k=1..4, )");
+        // Walk to the body slot and fill it.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_caret, 12); // before the closing ')'
+        for c in "k^2".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.input_buffer, "sum(k=1..4, k^2)");
+        // One more Tab ends template mode.
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.template_slots.is_empty());
+        // Commit: the curve has no free x — it is the constant 30.
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.curves.len(), 1);
+        assert_eq!(app.curves[0].input, "sum(k=1..4, k^2)");
+        assert_eq!(app.curves[0].constant_value(), Some(30.0));
+    }
+
+    #[test]
+    fn int_template_tab_walks_slots() {
+        let mut app = App::default();
+        app.delete_last();
+        app.handle_key(key(KeyCode::Char('i')));
+        for c in "int".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_buffer, "int(, x, , )");
+        assert_eq!(app.input_caret, 4); // right after "int("
+        for c in "x^2".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.input_buffer, "int(x^2, x, , )");
+        // Tab lands on the lower-bound slot (after the ", x, " anchor).
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_caret, 12);
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.input_buffer, "int(x^2, x, 0, )");
+        // Upper bound sits before the closing ')'.
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_caret, 15);
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(app.input_buffer, "int(x^2, x, 0, 1)");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.curves[0].input, "int(x^2, x, 0, 1)");
+        // ∫₀¹ x² dx = 1/3.
+        let v = app.curves[0].constant_value().expect("x-free");
+        assert!((v - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn template_expires_when_skeleton_deleted() {
+        let mut app = App::default();
+        app.delete_last();
+        app.handle_key(key(KeyCode::Char('i')));
+        for c in "sum".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_buffer, "sum(k=.., )");
+        // Deleting the '=' anchor ends template mode gracefully.
+        app.handle_key(key(KeyCode::Home));
+        while app.input_caret < 6 {
+            app.handle_key(key(KeyCode::Right));
+        }
+        app.handle_key(key(KeyCode::Backspace)); // removes '='
+        assert!(app.template_slots.is_empty(), "stale template dropped");
+        // Tab no longer walks slots; it tries to re-expand instead.
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.template_slots.is_empty());
+    }
+
+    #[test]
+    fn constant_value_detection() {
+        let mut app = App::default();
+        app.delete_last();
+        // Bare constants and definite integrals are x-free.
+        app.add_expression("42").expect("const");
+        assert_eq!(app.curves[0].constant_value(), Some(42.0));
+        app.add_expression("int(x^2, x, 0, 1)").expect("int");
+        let v = app.curves[1].constant_value().expect("x-free integral");
+        assert!((v - 1.0 / 3.0).abs() < 1e-9);
+        // Functions of x are not constants — even where sampled points
+        // could coincide (sin(pi*x) vanishes at every integer).
+        app.add_expression("sin(pi*x)").expect("sin");
+        assert_eq!(app.curves[2].constant_value(), None);
+        app.add_expression("x^2").expect("x^2");
+        assert_eq!(app.curves[3].constant_value(), None);
+        // A sum whose body still contains x depends on x...
+        app.add_expression("sum(k=1..3, k*x)").expect("sum");
+        assert_eq!(app.curves[4].constant_value(), None);
+        // ...while a plain numeric sum is constant.
+        app.add_expression("sum(k=1..3, k)").expect("sum");
+        assert_eq!(app.curves[5].constant_value(), Some(6.0));
+        // Non-explicit kinds are never constants.
+        app.add_expression("(1, 2)").expect("point");
+        assert_eq!(app.curves[6].constant_value(), None);
+    }
+
+    #[test]
+    fn constant_curves_produce_no_plot_runs() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("sum(k=1..3, k)").expect("sum"); // = 6
+        app.add_expression("int(x, x, 0, 2)").expect("int"); // = 2
+        let scene = build_scene(&app, 200, 60);
+        assert!(scene.runs.is_empty(), "constants are not plotted");
+        assert!(scene.markers.is_empty(), "constants get no markers");
+        // A real function still plots.
+        app.add_expression("x^2").expect("x^2");
+        let scene = build_scene(&app, 200, 60);
+        assert_eq!(scene.runs.len(), 1, "functions still plot");
+    }
+
+    #[test]
+    fn sidebar_shows_constants_and_stacked_fractions() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("(x+1)/(x-1)").expect("frac");
+        app.add_expression("int(x^2, x, 0, 1)").expect("int");
+        let buf = render_to_buffer(&mut app, 100, 30);
+        let l = compute_layout(Rect::new(0, 0, 100, 30));
+        let row = |y: u16| -> String {
+            (l.sidebar.x + 1..l.sidebar.x + l.sidebar.width - 1)
+                .map(|x| buf.cell((x, y)).map(|c| c.symbol()).unwrap_or(" "))
+                .collect()
+        };
+        let rows: Vec<String> = (l.sidebar.y + 1..l.sidebar.y + l.sidebar.height)
+            .map(row)
+            .collect();
+        // The fraction stacks: numerator, bar, denominator on separate rows.
+        let joined = rows.join("\n");
+        assert!(joined.contains("x + 1"), "numerator row: {joined}");
+        assert!(joined.contains('─'), "fraction bar row: {joined}");
+        assert!(joined.contains("x − 1"), "denominator row: {joined}");
+        // The definite integral shows its answer inline: "= 0.333".
+        assert!(
+            joined.contains("∫₀¹ x² dx = 0.333"),
+            "constant curve shows = value: {joined}"
+        );
     }
 
     #[test]
