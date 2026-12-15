@@ -261,6 +261,13 @@ pub struct App {
     /// True while the user is typing an expression in the status bar.
     pub input_mode: bool,
     pub input_buffer: String,
+    /// Caret position in the input buffer, as a char index (0 = before first
+    /// char). Arrow Left/Right move it while typing.
+    pub input_caret: usize,
+    /// Previously committed expressions, oldest first (Up/Down recall).
+    pub input_history: Vec<String>,
+    /// Position in `input_history` while recalling; `None` = fresh entry.
+    pub history_idx: Option<usize>,
     /// Parse error from the last committed expression, if any.
     pub last_error: Option<String>,
     /// Mouse trace point: (curve index, world x, world y).
@@ -290,6 +297,9 @@ impl App {
             editing: None,
             input_mode: false,
             input_buffer: String::new(),
+            input_caret: 0,
+            input_history: Vec::new(),
+            history_idx: None,
             last_error: None,
             trace: None,
             last_area: Rect::default(),
@@ -565,8 +575,23 @@ impl App {
             (KeyModifiers::NONE, KeyCode::Char('i')) => {
                 self.input_mode = true;
                 self.input_buffer.clear();
+                self.input_caret = 0;
+                self.history_idx = None;
                 self.last_error = None;
                 Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('e')) => {
+                if let Some(idx) = self.selected_idx() {
+                    self.editing = Some(idx);
+                    self.input_mode = true;
+                    self.input_buffer = self.curves[idx].input.clone();
+                    self.input_caret = self.input_buffer.chars().count();
+                    self.history_idx = None;
+                    self.last_error = None;
+                    Action::Continue
+                } else {
+                    Action::Continue
+                }
             }
             (KeyModifiers::NONE, KeyCode::Char('d')) => {
                 self.delete_last();
@@ -578,15 +603,6 @@ impl App {
                     if let Some(c) = self.curves.get_mut(idx) {
                         c.visible = !c.visible;
                     }
-                }
-                Action::Continue
-            }
-            (KeyModifiers::NONE, KeyCode::Char('e')) => {
-                if let Some(idx) = self.selected_idx() {
-                    self.editing = Some(idx);
-                    self.input_mode = true;
-                    self.input_buffer = self.curves[idx].input.clone();
-                    self.last_error = None;
                 }
                 Action::Continue
             }
@@ -638,12 +654,13 @@ impl App {
         }
     }
 
-    /// Key handling while typing an expression.
+    /// Key handling while typing an expression. Text inserts at the caret;
+    /// Left/Right move it, Up/Down recall committed history, Backspace and
+    /// Delete are caret-aware (char-based, so pasted π/θ survive editing).
     fn handle_input_key(&mut self, key: KeyEvent) -> Action {
         match key.code {
             KeyCode::Esc => {
-                self.input_mode = false;
-                self.input_buffer.clear();
+                self.exit_input();
                 self.editing = None;
                 self.last_error = None;
             }
@@ -654,13 +671,12 @@ impl App {
                         // Editing an existing curve: commit replaces it and
                         // leaves input mode; an empty commit cancels.
                         if input.is_empty() {
-                            self.input_mode = false;
-                            self.input_buffer.clear();
+                            self.exit_input();
                         } else {
                             match self.replace_expression(idx, &input) {
                                 Ok(()) => {
-                                    self.input_mode = false;
-                                    self.input_buffer.clear();
+                                    self.push_history(&input);
+                                    self.exit_input();
                                 }
                                 Err(e) => self.last_error = Some(e),
                             }
@@ -670,8 +686,11 @@ impl App {
                         if !input.is_empty() {
                             match self.add_expression(&input) {
                                 Ok(()) => {
-                                    // Stay in input mode for rapid entry (Desmos-style).
+                                    // Stay in input mode for rapid entry
+                                    // (Desmos-style); buffer resets to fresh.
+                                    self.push_history(&input);
                                     self.input_buffer.clear();
+                                    self.input_caret = 0;
                                 }
                                 Err(e) => {
                                     // Keep the buffer so the user can fix it.
@@ -683,18 +702,94 @@ impl App {
                 }
             }
             KeyCode::Backspace => {
-                self.input_buffer.pop();
-                if self.last_error.take().is_some() {
-                    // Error clears as soon as the user edits.
+                if self.input_caret > 0 {
+                    let byte = self.byte_index(self.input_caret - 1);
+                    self.input_buffer.remove(byte);
+                    self.input_caret -= 1;
+                    self.last_error = None;
                 }
             }
+            KeyCode::Delete => {
+                let n = self.input_buffer.chars().count();
+                if self.input_caret < n {
+                    let byte = self.byte_index(self.input_caret);
+                    self.input_buffer.remove(byte);
+                    self.last_error = None;
+                }
+            }
+            KeyCode::Left => self.input_caret = self.input_caret.saturating_sub(1),
+            KeyCode::Right => {
+                let n = self.input_buffer.chars().count();
+                self.input_caret = (self.input_caret + 1).min(n);
+            }
+            KeyCode::Home => self.input_caret = 0,
+            KeyCode::End => self.input_caret = self.input_buffer.chars().count(),
+            KeyCode::Up => self.recall_history(true),
+            KeyCode::Down => self.recall_history(false),
             KeyCode::Char(c) => {
-                self.input_buffer.push(c);
+                let byte = self.byte_index(self.input_caret);
+                self.input_buffer.insert(byte, c);
+                self.input_caret += 1;
                 self.last_error = None;
             }
             _ => {}
         }
         Action::Continue
+    }
+
+    /// Leave input mode, clearing the buffer and caret.
+    fn exit_input(&mut self) {
+        self.input_mode = false;
+        self.input_buffer.clear();
+        self.input_caret = 0;
+    }
+
+    /// Byte offset of the `char_idx`-th char (clamped to the string end).
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.input_buffer
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.input_buffer.len())
+    }
+
+    /// Remember a committed expression (dedup consecutive, cap at 100).
+    fn push_history(&mut self, input: &str) {
+        self.history_idx = None;
+        if self.input_history.last().map(String::as_str) == Some(input) {
+            return;
+        }
+        self.input_history.push(input.to_string());
+        if self.input_history.len() > 100 {
+            self.input_history.remove(0);
+        }
+    }
+
+    /// Up/Down history recall. `older`: true steps back in time, false
+    /// steps forward (past the newest entry returns to the fresh buffer).
+    /// Recall replaces the buffer and puts the caret at the end.
+    fn recall_history(&mut self, older: bool) {
+        if self.input_history.is_empty() {
+            return;
+        }
+        let last = self.input_history.len() - 1;
+        let idx = match self.history_idx {
+            None if older => last,
+            None => return, // Down from a fresh entry: nothing below it
+            Some(i) if older => i.saturating_sub(1),
+            Some(i) if i < last => i + 1,
+            Some(_) => {
+                self.history_idx = None;
+                self.input_buffer.clear();
+                self.input_caret = 0;
+                self.last_error = None;
+                return;
+            }
+        };
+        self.history_idx = Some(idx);
+        self.input_buffer = self.input_history[idx].clone();
+        self.input_caret = self.input_buffer.chars().count();
+        self.last_error = None;
     }
 
     /// Mouse handling (0-based cell coordinates): hover/click/drag over the
@@ -782,6 +877,53 @@ impl App {
             _ => self.trace = None,
         }
     }
+}
+
+/// Identifiers that display as a Unicode symbol instead of the word form.
+fn symbol_for(ident: &str) -> Option<&'static str> {
+    match ident {
+        "pi" => Some("π"),
+        "theta" => Some("θ"),
+        _ => None,
+    }
+}
+
+/// Display form of chars `from..to` of `s`: whole-word `pi`/`theta` become
+/// their symbols (π/θ); a word straddling the range edge stays raw, so the
+/// caret never lands inside a half-converted token.
+fn display_chars(s: &str, from: usize, to: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let end = to.min(chars.len());
+    let mut out = String::new();
+    let mut i = from.min(chars.len());
+    while i < end {
+        // Identifiers start alpha/underscore (mirrors the tokenizer); a
+        // leading digit like "2pi" stays raw so "pi" still converts.
+        if chars[i].is_alphabetic() || chars[i] == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if i <= end {
+                out.push_str(symbol_for(&word).unwrap_or(word.as_str()));
+            } else {
+                // Word extends past the range edge: emit it raw up to `end`.
+                out.extend(chars[start..end].iter());
+                i = end;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Whole-string display form: `pi` -> π, `theta` -> θ (display only — parsing
+/// and evaluation always use the raw buffer).
+fn display_expr(s: &str) -> String {
+    display_chars(s, 0, s.chars().count())
 }
 
 /// Render the whole UI: header bar, expressions sidebar, plot canvas, status
@@ -915,7 +1057,11 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             Style::default().fg(TEXT_COLOR)
         })
         .patch(base);
-        let expr = truncate_chars(&curve.input, usize::from(inner.width).saturating_sub(4));
+        // Display form first (pi -> π, theta -> θ), then truncate.
+        let expr = truncate_chars(
+            &display_expr(&curve.input),
+            usize::from(inner.width).saturating_sub(4),
+        );
         let expr_len = expr.chars().count() as u16;
         let mut spans = vec![
             Span::styled(format!(" {swatch} "), swatch_style),
@@ -1403,13 +1549,28 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
     }
     let bar = Style::default().bg(app.theme.bar());
     if app.input_mode {
-        // Desmos-style "y =" input line with a caret hint.
+        // Input line: no forced `y =` — any curve form types directly
+        // (x^2, r=cos(theta), (cos(t), sin(t)), (2, 3)). Whole-word pi/theta
+        // display as π/θ; the caret (▏) sits at `input_caret`.
+        let buf = app.input_buffer.clone();
+        let n = buf.chars().count();
+        let caret = app.input_caret.min(n);
         let mut spans = vec![
             Span::styled(
-                " y = ",
-                Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD),
+                " ❯ ",
+                Style::default()
+                    .fg(ACCENT_COLOR)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(app.input_buffer.clone(), Style::default().fg(TEXT_COLOR)),
+            Span::styled(
+                display_chars(&buf, 0, caret),
+                Style::default().fg(TEXT_COLOR),
+            ),
+            Span::styled("▏", Style::default().fg(ACCENT_COLOR)),
+            Span::styled(
+                display_chars(&buf, caret, n),
+                Style::default().fg(TEXT_COLOR),
+            ),
         ];
         match &app.last_error {
             Some(err) => spans.push(Span::styled(
@@ -1418,13 +1579,10 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
                     .fg(ERROR_COLOR)
                     .add_modifier(Modifier::BOLD),
             )),
-            None => {
-                spans.push(Span::styled("▏", Style::default().fg(DIM_TEXT)));
-                spans.push(Span::styled(
-                    "  Enter commits · Esc cancels",
-                    Style::default().fg(DIM_TEXT),
-                ));
-            }
+            None => spans.push(Span::styled(
+                "  Enter commits · arrows edit · Esc cancels",
+                Style::default().fg(DIM_TEXT),
+            )),
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
     } else {
@@ -1510,6 +1668,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         section(" Navigation"),
         item("  Arrows pan · +/- zoom · g reset view"),
         item("  Tab select · i add · e edit selected"),
+        item("  while typing: ←→ move caret · ↑↓ history"),
         item("  v hide/show · d delete · h help"),
         item("  q / Esc quit"),
         Line::from(""),
@@ -1524,6 +1683,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  parametric:  (cos(t), sin(t))"),
         item("  funcs sin cos tan exp ln sqrt abs ..."),
         item("  consts pi e · implicit mul: 2x, 3(x+1)"),
+        item("  pi/theta display as π/θ · paste π θ works"),
         item("  2^3^2 = 2^(3^2)  (^ right-assoc)"),
         Line::from(""),
         Line::from(Span::styled(
@@ -2265,5 +2425,122 @@ unknown = 42
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(app.trace, Some((0, 2.0, 3.0)));
+    }
+
+    #[test]
+    fn display_symbols_pi_theta() {
+        assert_eq!(display_expr("pi"), "π");
+        assert_eq!(display_expr("theta"), "θ");
+        assert_eq!(display_expr("2pi"), "2π");
+        assert_eq!(display_expr("r=cos(2theta)"), "r=cos(2θ)");
+        assert_eq!(display_expr("sin(pi x)"), "sin(π x)");
+        // Non-symbols and non-whole-words pass through raw.
+        assert_eq!(display_expr("pixel"), "pixel");
+        assert_eq!(display_expr("x^2"), "x^2");
+        assert_eq!(display_expr("π"), "π");
+        // Caret ranges: a word straddling the edge stays raw.
+        assert_eq!(display_chars("theta^2", 0, 2), "th");
+        assert_eq!(display_chars("theta^2", 2, 7), "eta^2");
+        assert_eq!(display_chars("pi+pi", 0, 2), "π");
+        assert_eq!(display_chars("pi+pi", 2, 5), "+π");
+    }
+
+    #[test]
+    fn typing_caret_and_history() {
+        let mut app = App::default();
+        app.delete_last();
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(app.input_mode);
+        // Type "x2", step the caret back, insert ^ -> "x^2".
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.input_caret, 1);
+        app.handle_key(key(KeyCode::Char('^')));
+        assert_eq!(app.input_buffer, "x^2");
+        assert_eq!(app.input_caret, 2);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.curves.len(), 1);
+        assert_eq!(app.curves[0].input, "x^2");
+        // Add-mode stays open (Desmos-style); the commit is remembered.
+        assert!(app.input_mode);
+        assert_eq!(app.input_buffer, "");
+        assert_eq!(app.input_history, vec!["x^2".to_string()]);
+        // Up recalls it, Down returns to the fresh buffer.
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.input_buffer, "x^2");
+        assert_eq!(app.input_caret, 3);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.input_buffer, "");
+        // Delete removes the char under the caret; Home/End jump.
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(key(KeyCode::Char('b')));
+        app.handle_key(key(KeyCode::Home));
+        app.handle_key(key(KeyCode::Delete));
+        assert_eq!(app.input_buffer, "b");
+        app.handle_key(key(KeyCode::Backspace)); // no-op at position 0
+        assert_eq!(app.input_buffer, "b");
+        app.handle_key(key(KeyCode::End));
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.input_buffer, "bc");
+    }
+
+    #[test]
+    fn editing_with_caret_and_unicode_buffer() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("x^2").expect("curve");
+        // Edit mode loads the input with the caret at the end.
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.input_mode);
+        assert_eq!(app.input_buffer, "x^2");
+        assert_eq!(app.input_caret, 3);
+        // Insert "+1" at the end, then fix the head with Home/Right/Backspace.
+        app.handle_key(key(KeyCode::Char('+')));
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(app.input_buffer, "x^2+1");
+        app.handle_key(key(KeyCode::Home));
+        app.handle_key(key(KeyCode::Right));
+        app.handle_key(key(KeyCode::Backspace)); // removes 'x'
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.input_buffer, "3^2+1");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.input_mode); // edit commits and closes
+        assert_eq!(app.curves[0].input, "3^2+1");
+        // A pasted π survives char-based backspace.
+        app.handle_key(key(KeyCode::Char('i')));
+        for c in "π2".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(app.input_buffer, "π2");
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.input_buffer, "π");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.curves.len(), 2);
+        assert!(matches!(app.curves[1].kind, parser::Parsed::Explicit(_)));
+    }
+
+    #[test]
+    fn input_line_renders_symbols_without_y_prefix() {
+        let mut app = App::default();
+        app.delete_last();
+        app.handle_key(key(KeyCode::Char('i')));
+        for c in "2pi".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let status_row: String = (0..100).map(|x| buf[(x, 23)].symbol()).collect();
+        assert!(status_row.contains("2π"), "symbol display: {status_row:?}");
+        assert!(!status_row.contains("y ="), "no forced y= prefix");
+        assert!(status_row.contains('❯'), "neutral prompt: {status_row:?}");
+        // Committing shows the display form in the sidebar, raw word nowhere.
+        app.handle_key(key(KeyCode::Enter));
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let all: String = (0..24u16)
+            .flat_map(|y| (0..100u16).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol())
+            .collect();
+        assert!(all.contains("2π"), "sidebar shows 2π");
+        assert!(!all.contains("2pi"), "raw '2pi' not displayed");
     }
 }

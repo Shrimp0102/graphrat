@@ -171,6 +171,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     break;
                 }
             }
+            // Unicode aliases: π means pi, θ means theta (paste-friendly —
+            // the TUI displays the symbol forms for the words).
+            let s = match s.as_str() {
+                "π" => "pi".to_string(),
+                "θ" => "theta".to_string(),
+                other => other.to_string(),
+            };
             tokens.push(Token {
                 kind: TokenKind::Ident(s),
                 pos: i,
@@ -940,5 +947,19 @@ mod tests {
         assert!(eval_var(&expr, "theta", std::f64::consts::FRAC_PI_2).abs() < 1e-12);
         // eval() is eval_var with "x".
         assert_eq!(eval(&parse_ok("x+1"), 2.0), 3.0);
+    }
+
+    #[test]
+    fn unicode_pi_theta_aliases() {
+        // π tokenizes as pi, θ as theta (paste-friendly input).
+        let a = format!("{:?}", parse("2π").expect("pi symbol"));
+        let b = format!("{:?}", parse("2pi").expect("pi word"));
+        assert_eq!(a, b);
+        let p = curve("r=cos(θ)");
+        let q = curve("r=cos(theta)");
+        assert!(matches!(p, Parsed::Polar(_)), "θ accepted in polar");
+        assert!(matches!(q, Parsed::Polar(_)));
+        // A word that merely starts with π is not an alias.
+        assert!(parse("πx").is_err() || format!("{:?}", parse("πx")).contains("unknown"));
     }
 }

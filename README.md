@@ -47,6 +47,9 @@ just rust and a terminal.
   point and read its `(x, y)`; scroll to zoom. Keyboard remains fully
   sufficient (and faster) for everything.
 - **Viewport controls** — arrows pan, `+`/`-` zoom (or scroll), `g` resets.
+- **Input UX** — no forced `y =` prompt (any curve form types directly),
+  caret editing (`←`/`→`, insert mid-expression), `↑`/`↓` history recall,
+  and `pi`/`theta` displayed as π/θ (pasting the symbols works too).
 
 ## Curve types
 
@@ -62,6 +65,11 @@ sides, `t` only in parametric components, and tuple points take constants
 (no `x`). `pi` and `e` work everywhere; everything else from the expression
 parser (functions, implicit multiplication, `^`) is available in each form.
 
+There is no forced `y =` prompt — the input line takes any curve form
+directly. Whole-word `pi` and `theta` display as their symbols (π, θ)
+everywhere (input line, sidebar); pasting the symbols works too — `π`
+tokenizes as `pi`, `θ` as `theta`.
+
 ## Demos
 
 Rendered headlessly — these are the actual terminal output of the app, no
@@ -74,7 +82,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### default — sin(x), x², 1/x in the Desmos palette
 
 ```text
- graphrat v0.5.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.6.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ││────────────────────────▝▙───────10─▐──────────▜▘────────────────────────│
 │ ● x^2                 │││      │      │      │   ▐▖  │      ▐      │  ▗▌   │      │      │      ││
@@ -102,7 +110,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### trace — mouse click near the sin(x) peak snaps to the curve, shows (x, y)
 
 ```text
- graphrat v0.5.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.6.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ││────────────────────────▝▙───────10─▐──────────▜▘────────────────────────│
 │ ● x^2                 │││      │      │      │   ▐▖  │      ▐      │  ▗▌   │      │      │      ││
@@ -130,35 +138,35 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### help — key + mouse help overlay
 
 ```text
- graphrat v0.5.0   ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
+ graphrat v0.6.0   ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
 ╭ Expressions · 3 ─│────╮╭──────────────────────────────────────────────────────│──────────────────╮
 │ ● sin(x)         │ Navigation───────────────────▝▙───────10─▐──────────▜▘─────│──────────────────│
 │ ● x^2            │  Arrows pan · +/- zoom · g reset view    ▐      │  ▗▌   │  │   │      │      ││
 │ ● 1/x            │  Tab select · i add · e edit selected──8─▐▖────────▞───────│──────────────────│
-│ + Add Expression │  v hide/show · d delete · h help▙ │      │▌     │ ▜▘    │  │   │      │      ││
-│                  │  q / Esc quit───────────────────▐▖─────6──▌──────▗▌────────│──────────────────│
-│                  │    │││      │      │      │      ▛▖      │▌     ▗▟      │  │   │      │      ││
-│                  │ Mouse─────────────────────────────▛▖───4──▛────▗▟──────────│──────────────────│
-│                  │  hover traces the nearest curve, click pins▖  ▗▟│       │  │   │      │      ││
-│                  │  drag sweeps the trace · wheel zooms▀▙─2───▛▄▖▀────────────│──────────────────│
-│                  │    ││▙▄▖    │     ▗▄▟▀▀▀▀▀▀▀▙▄▖   │  ▝▛▄▄▄▄▄▟▀▀▀▛▄▄▄▄▄▄▄▄▄▄│▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄│
-│                  │ Expressions▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▙▄▄▄▄▜▀▀──────────▝▀▛▄▄▄▄│▄▄▜▀▘──────────▝▀▛│
-│                  │  y = f(x):  x^2, sin(x), 1/(x-2)  -2 ▝▀0 │      2       4  │   6      8      ││
-│                  │  point (a, b):  (2, 3), (pi, e)───────-2▌──────────────────│──────────────────│
-│                  │  polar r = f(theta):  r=cos(2theta)     ▙│      │       │  │   │      │      ││
-│                  │  parametric:  (cos(t), sin(t))────────-4▐──────────────────│──────────────────│
-│                  │  funcs sin cos tan exp ln sqrt abs ...  ▐│      │       │  │   │      │      ││
-│                  │  consts pi e · implicit mul: 2x, 3(x+1)6▐──────────────────│──────────────────│
-│                  │  2^3^2 = 2^(3^2)  (^ right-assoc) │     ▝▌      │       │  │   │      │      ││
-│                  │    ││─────────────────────────────────-8─▌─────────────────│──────────────────│
-│                  │ Press h or Esc to close──────────────-10─▌─────────────────│──────────────────│
+│ + Add Expression │  while typing: ←→ move caret · ↑↓ history│▌     │ ▜▘    │  │   │      │      ││
+│                  │  v hide/show · d delete · h help▐▖─────6──▌──────▗▌────────│──────────────────│
+│                  │  q / Esc quit      │      │      ▛▖      │▌     ▗▟      │  │   │      │      ││
+│                  │    ││─────────────────────────────▛▖───4──▛────▗▟──────────│──────────────────│
+│                  │ Mouse│      │      │      │       │▛▖    │▐▖  ▗▟│       │  │   │      │      ││
+│                  │  hover traces the nearest curve, click pins▛▄▖▀────────────│──────────────────│
+│                  │  drag sweeps the trace · wheel zooms ▝▛▄▄▄▄▄▟▀▀▀▛▄▄▄▄▄▄▄▄▄▄│▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄│
+│                  │    ││▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▙▄▄▄▄▜▀▀──────────▝▀▛▄▄▄▄│▄▄▜▀▘──────────▝▀▛│
+│                  │ Expressions -8     -6     -4      -2 ▝▀0 │      2       4  │   6      8      ││
+│                  │  y = f(x):  x^2, sin(x), 1/(x-2)──────-2▌──────────────────│──────────────────│
+│                  │  point (a, b):  (2, 3), (pi, e)   │     ▙│      │       │  │   │      │      ││
+│                  │  polar r = f(theta):  r=cos(2theta)───-4▐──────────────────│──────────────────│
+│                  │  parametric:  (cos(t), sin(t))    │     ▐│      │       │  │   │      │      ││
+│                  │  funcs sin cos tan exp ln sqrt abs ...-6▐──────────────────│──────────────────│
+│                  │  consts pi e · implicit mul: 2x, 3(x+1) ▝▌      │       │  │   │      │      ││
+│                  │  pi/theta display as π/θ · paste π θ works─────────────────│──────────────────│
+│                  │  2^3^2 = 2^(3^2)  (^ right-assoc)────-10─▌─────────────────│──────────────────│
 ╰──────────────────╰────────────────────────────────────────────────────────────╯──────────────────╯
  i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom
 ```
 ### wide — fills a larger terminal: header bar, sidebar, status bar
 
 ```text
- graphrat v0.5.0                                                                                          x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.6.0                                                                                          x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 4 ────────────────╮╭───────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)                        ││───────────────────────────────────▙────────────10──▌──────────────▜▟──────────────────────────────────│
 │ ● x^2                           │││         │         │         │    ▐▖    │         │▌        │    ▗▐▘   │         │         │         ││
@@ -198,10 +206,10 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m2 — parametric circle, polar cardioid, point (2, 3)
 
 ```text
- graphrat v0.5.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.6.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● (cos(t), sin(t))    ││─────────────────────────────────10──────────────────────────────────────│
-│ ● r=1+sin(theta)      │││      │      │      │       │      │      │       │      │      │      ││
+│ ● r=1+sin(θ)          │││      │      │      │       │      │      │       │      │      │      ││
 │ ● (2, 3)              ││──────────────────────────────────8──────────────────────────────────────│
 │ + Add Expression      │││      │      │      │       │      │      │       │      │      │      ││
 │                       ││──────────────────────────────────6──────────────────────────────────────│
@@ -234,7 +242,11 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | `d` | delete last curve |
 | `Tab` / `Shift-Tab` | cycle selected curve |
 | `Enter` | commit input |
-| arrows | pan |
+| `←` / `→` (while typing) | move caret in the input |
+| `↑` / `↓` (while typing) | recall input history |
+| `Home` / `End` (while typing) | jump to start / end of input |
+| `Backspace` / `Delete` (while typing) | delete char at caret |
+| arrows (view) | pan |
 | `+` / `-` | zoom in / out |
 | mouse scroll | zoom in / out |
 | mouse hover / click | trace nearest curve point `(x, y)` |
