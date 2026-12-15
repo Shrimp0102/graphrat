@@ -51,7 +51,8 @@ Rendered headlessly — these are the actual terminal output of the app, no
 screenshots. Regenerate with `cargo run --example dump -- all` (print every
 scenario) or `cargo run --example dump -- readme` (print this section).
 Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
-`wide`.
+`wide`. For a full-color showcase of the theme (24-bit ANSI):
+`cargo run --example dump -- ansi | less -R`.
 
 ### default — sin(x), x², 1/x in the Desmos palette
 

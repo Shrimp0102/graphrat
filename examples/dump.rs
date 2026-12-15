@@ -9,12 +9,15 @@
 //!   cargo run --example dump -- <scenario>   # print one scenario
 //!   cargo run --example dump -- all          # print every scenario
 //!   cargo run --example dump -- readme       # print the README demo section
+//!   cargo run --example dump -- ansi         # full-color showcase (24-bit
+//!                                            # ANSI; view with `less -R`)
 
 use graphrat::{compute_layout, render, App};
 use ratatui::{
     backend::TestBackend,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
     layout::Rect,
+    style::{Color, Modifier},
     Terminal,
 };
 
@@ -53,6 +56,86 @@ fn type_keys(app: &mut App, s: &str) {
         };
         app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
+}
+
+/// SGR escape sequence for one color; `bg = true` emits background codes.
+fn sgr_color(c: Color, bg: bool) -> String {
+    let idx = match c {
+        Color::Black => Some(0),
+        Color::Red => Some(1),
+        Color::Green => Some(2),
+        Color::Yellow => Some(3),
+        Color::Blue => Some(4),
+        Color::Magenta => Some(5),
+        Color::Cyan => Some(6),
+        Color::Gray => Some(7),
+        Color::DarkGray => Some(8),
+        Color::LightRed => Some(9),
+        Color::LightGreen => Some(10),
+        Color::LightYellow => Some(11),
+        Color::LightBlue => Some(12),
+        Color::LightMagenta => Some(13),
+        Color::LightCyan => Some(14),
+        Color::White => Some(15),
+        _ => None,
+    };
+    match idx {
+        Some(n) if n <= 7 => format!("\x1b[{}m", if bg { 40 + n } else { 30 + n }),
+        Some(n) => format!("\x1b[{}m", if bg { 92 + n } else { 82 + n }),
+        None => match c {
+            Color::Rgb(r, g, b) => {
+                if bg {
+                    format!("\x1b[48;2;{r};{g};{b}m")
+                } else {
+                    format!("\x1b[38;2;{r};{g};{b}m")
+                }
+            }
+            _ => {
+                if bg {
+                    "\x1b[49m".to_string()
+                } else {
+                    "\x1b[39m".to_string()
+                }
+            }
+        },
+    }
+}
+
+/// Render `app` in full color (24-bit ANSI escapes) for live terminal viewing.
+/// Emits an SGR change only when a cell's fg/bg/bold differs from the previous
+/// cell, so the output stays compact.
+fn render_ansi(app: &mut App, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+    term.draw(|f| render(app, f)).expect("draw");
+    let buf = term.backend().buffer().clone();
+    let mut out = String::new();
+    let mut prev_fg: Option<Color> = None;
+    let mut prev_bg: Option<Color> = None;
+    let mut prev_bold = false;
+    for y in 0..height {
+        for x in 0..width {
+            let cell = &buf[(x, y)];
+            let bold = cell.modifier.contains(Modifier::BOLD);
+            if Some(cell.fg) != prev_fg {
+                out.push_str(&sgr_color(cell.fg, false));
+                prev_fg = Some(cell.fg);
+            }
+            if Some(cell.bg) != prev_bg {
+                out.push_str(&sgr_color(cell.bg, true));
+                prev_bg = Some(cell.bg);
+            }
+            if bold != prev_bold {
+                out.push_str(if bold { "\x1b[1m" } else { "\x1b[22m" });
+                prev_bold = bold;
+            }
+            out.push_str(cell.symbol());
+        }
+        out.push_str("\x1b[0m\n");
+        prev_fg = None;
+        prev_bg = None;
+        prev_bold = false;
+    }
+    out
 }
 
 /// Synthesize a mouse click at a terminal cell and feed it to the app.
@@ -193,6 +276,31 @@ fn main() {
                     println!("### {title}\n\n```text\n{art}```");
                 }
             }
+        }
+        Some("ansi") => {
+            // Full-color showcase: the same states rendered with the real
+            // palette (24-bit ANSI). Pipe through `less -R` or view directly.
+            let mut app = three_curves();
+            print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
+            // Trace in action: click the sin(x) peak, snapped readout visible.
+            let mut app = three_curves();
+            let mut term = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("test backend");
+            term.draw(|f| render(&mut app, f)).expect("draw");
+            let inner = plot_inner();
+            let x = std::f64::consts::FRAC_PI_2;
+            let col = inner.x + app.viewport.world_to_cell_x(inner, x);
+            let y = graphrat::parser::eval(&app.curves[0].expr, x);
+            let row = inner.y + app.viewport.world_to_cell_y(inner, y);
+            click(&mut app, col, row);
+            print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
+            // Help modal over the plot.
+            let mut app = three_curves();
+            app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+            print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
+            // Wide layout with a fourth curve.
+            let mut app = three_curves();
+            app.add_expression("2^x").expect("2^x");
+            print!("{}", render_ansi(&mut app, 140, 36));
         }
         Some(name) => match scenarios.iter().find(|(n, _)| *n == name) {
             Some((_, f)) => {
