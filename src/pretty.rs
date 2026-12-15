@@ -237,7 +237,11 @@ fn fmt_num(n: f64) -> String {
         return "NaN".into();
     }
     if n.is_infinite() {
-        return if n > 0.0 { "∞".into() } else { "−∞".into() };
+        return if n > 0.0 {
+            "∞".into()
+        } else {
+            "−∞".into()
+        };
     }
     if n == n.trunc() && n.abs() < 1e15 {
         format!("{:.0}", n)
@@ -325,13 +329,32 @@ fn expr_block(e: &Expr) -> Blk {
             }
             b
         }
-        Expr::Sum { var, from, to, body } => big_operator("∑", var, from, to, body),
-        Expr::Prod { var, from, to, body } => big_operator("∏", var, from, to, body),
-        Expr::Integral { var: _, from, to, body } => {
+        Expr::Sum {
+            var,
+            from,
+            to,
+            body,
+        } => big_operator("∑", var, from, to, body),
+        Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => big_operator("∏", var, from, to, body),
+        Expr::Integral {
+            var: _,
+            from,
+            to,
+            body,
+        } => {
             // ∫ with bounds stacked around the symbol, body to the right.
             let f = inline(from);
             let t = inline(to);
-            let w = "∫".chars().count().max(f.chars().count()).max(t.chars().count());
+            let w = "∫"
+                .chars()
+                .count()
+                .max(f.chars().count())
+                .max(t.chars().count());
             let left = Blk {
                 lines: vec![center_str(&t, w), "∫".to_string(), center_str(&f, w)],
             };
@@ -353,7 +376,11 @@ fn expr_block(e: &Expr) -> Blk {
 fn big_operator(sym: &str, var: &str, from: &Expr, to: &Expr, body: &Expr) -> Blk {
     let f = format!("{var}={}", inline(from));
     let t = inline(to);
-    let w = sym.chars().count().max(f.chars().count()).max(t.chars().count());
+    let w = sym
+        .chars()
+        .count()
+        .max(f.chars().count())
+        .max(t.chars().count());
     let left = Blk {
         lines: vec![center_str(&t, w), sym.to_string(), center_str(&f, w)],
     };
@@ -414,14 +441,44 @@ fn inline(e: &Expr) -> String {
                 None => format!("{base}^({exp})"),
             }
         }
-        Expr::Sum { var, from, to, body } => {
-            format!("sum({var}={}..{}, {})", inline(from), inline(to), inline(body))
+        Expr::Sum {
+            var,
+            from,
+            to,
+            body,
+        } => {
+            format!(
+                "sum({var}={}..{}, {})",
+                inline(from),
+                inline(to),
+                inline(body)
+            )
         }
-        Expr::Prod { var, from, to, body } => {
-            format!("prod({var}={}..{}, {})", inline(from), inline(to), inline(body))
+        Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => {
+            format!(
+                "prod({var}={}..{}, {})",
+                inline(from),
+                inline(to),
+                inline(body)
+            )
         }
-        Expr::Integral { var, body, from, to } => {
-            format!("int({}, {var}, {}, {})", inline(body), inline(from), inline(to))
+        Expr::Integral {
+            var,
+            body,
+            from,
+            to,
+        } => {
+            format!(
+                "int({}, {var}, {}, {})",
+                inline(body),
+                inline(from),
+                inline(to)
+            )
         }
         Expr::Deriv { var, body } => format!("d/d{var}({})", inline(body)),
         other => expr_block(other).lines.join(""),

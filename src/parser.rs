@@ -58,7 +58,10 @@ pub enum Expr {
     },
     /// M6 derivative `d/dx f` or postfix `f'`: central differences of
     /// `body` with respect to `var` at its current value.
-    Deriv { var: String, body: Box<Expr> },
+    Deriv {
+        var: String,
+        body: Box<Expr>,
+    },
     /// Desmos-style product operator: `prod(k=1..n, f(k))`.
     Prod {
         var: String,
@@ -224,38 +227,37 @@ const NARY: &[(&str, usize, usize)] = &[
     ("nthroot", 2, 2), // nthroot(index, value): nthroot(4, 16) == 2
     ("nCr", 2, 2),
     ("nPr", 2, 2),
-    ("min", 1, 0),     // variadic numbers, or a single list
+    ("min", 1, 0), // variadic numbers, or a single list
     ("max", 1, 0),
     // List statistics (argument must be a literal list).
     ("mean", 1, 1),
     ("median", 1, 1),
     ("total", 1, 1),
     ("count", 1, 1),
-    ("stdev", 1, 1),   // sample standard deviation (n - 1)
-    ("stdevp", 1, 1),  // population standard deviation (n)
-    ("var", 1, 1),     // sample variance (n - 1)
-    ("mad", 1, 1),     // mean absolute deviation (Desmos description)
+    ("stdev", 1, 1),    // sample standard deviation (n - 1)
+    ("stdevp", 1, 1),   // population standard deviation (n)
+    ("var", 1, 1),      // sample variance (n - 1)
+    ("mad", 1, 1),      // mean absolute deviation (Desmos description)
     ("quartile", 2, 2), // quartile(list, q), q in [0, 4]
     ("quantile", 2, 2), // quantile(list, q), q in [0, 1]
-    ("cov", 2, 2),     // sample covariance
-    ("covp", 2, 2),    // population covariance
-    ("corr", 2, 2),    // Pearson correlation
+    ("cov", 2, 2),      // sample covariance
+    ("covp", 2, 2),     // population covariance
+    ("corr", 2, 2),     // Pearson correlation
     ("spearman", 2, 2), // Spearman rank correlation
 ];
 
 /// Functions whose arguments may be literal lists (min/max also accept
 /// plain variadic numbers).
 const LIST_FNS: &[&str] = &[
-    "mean", "median", "total", "count", "stdev", "stdevp", "var", "mad",
-    "quartile", "quantile", "cov", "covp", "corr", "spearman", "min", "max",
+    "mean", "median", "total", "count", "stdev", "stdevp", "var", "mad", "quartile", "quantile",
+    "cov", "covp", "corr", "spearman", "min", "max",
 ];
 
 /// Greek-letter variable names (slider-eligible, Desmos-style). `pi` and
 /// `tau` are constants; `theta`/`phi` stay the polar variable.
 const GREEK_VARS: &[&str] = &[
-    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "iota",
-    "kappa", "lambda", "mu", "nu", "xi", "rho", "sigma", "upsilon", "chi",
-    "psi", "omega",
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "iota", "kappa", "lambda", "mu",
+    "nu", "xi", "rho", "sigma", "upsilon", "chi", "psi", "omega",
 ];
 
 /// Trig names that support the Desmos `sin^-1(x)` inverse syntax.
@@ -276,18 +278,49 @@ fn inverse_trig_name(name: &str) -> Option<&'static str> {
 /// alternative). Returns `None` for anything not mapped.
 fn greek_ident(s: &str) -> Option<&'static str> {
     Some(match s {
-        "α" => "alpha", "β" => "beta", "γ" => "gamma", "δ" => "delta",
-        "ε" => "epsilon", "ζ" => "zeta", "η" => "eta", "ι" => "iota",
-        "κ" => "kappa", "λ" => "lambda", "μ" => "mu", "ν" => "nu",
-        "ξ" => "xi", "ρ" => "rho", "σ" => "sigma", "τ" => "tau",
-        "υ" => "upsilon", "φ" => "theta", "χ" => "chi", "ψ" => "psi",
+        "α" => "alpha",
+        "β" => "beta",
+        "γ" => "gamma",
+        "δ" => "delta",
+        "ε" => "epsilon",
+        "ζ" => "zeta",
+        "η" => "eta",
+        "ι" => "iota",
+        "κ" => "kappa",
+        "λ" => "lambda",
+        "μ" => "mu",
+        "ν" => "nu",
+        "ξ" => "xi",
+        "ρ" => "rho",
+        "σ" => "sigma",
+        "τ" => "tau",
+        "υ" => "upsilon",
+        "φ" => "theta",
+        "χ" => "chi",
+        "ψ" => "psi",
         "ω" => "omega",
-        "Α" => "alpha", "Β" => "beta", "Γ" => "gamma", "Δ" => "delta",
-        "Ε" => "epsilon", "Ζ" => "zeta", "Η" => "eta", "Ι" => "iota",
-        "Κ" => "kappa", "Λ" => "lambda", "Μ" => "mu", "Ν" => "nu",
-        "Ξ" => "xi", "Ρ" => "rho", "Σ" => "sum", "Τ" => "tau",
-        "Υ" => "upsilon", "Φ" => "theta", "Χ" => "chi", "Ψ" => "psi",
-        "Ω" => "omega", "Π" => "prod",
+        "Α" => "alpha",
+        "Β" => "beta",
+        "Γ" => "gamma",
+        "Δ" => "delta",
+        "Ε" => "epsilon",
+        "Ζ" => "zeta",
+        "Η" => "eta",
+        "Ι" => "iota",
+        "Κ" => "kappa",
+        "Λ" => "lambda",
+        "Μ" => "mu",
+        "Ν" => "nu",
+        "Ξ" => "xi",
+        "Ρ" => "rho",
+        "Σ" => "sum",
+        "Τ" => "tau",
+        "Υ" => "upsilon",
+        "Φ" => "theta",
+        "Χ" => "chi",
+        "Ψ" => "psi",
+        "Ω" => "omega",
+        "Π" => "prod",
         _ => return None,
     })
 }
@@ -569,10 +602,7 @@ fn with_implicit_multiplication(tokens: Vec<Token>) -> Vec<Token> {
                 Some(Token {
                     kind: TokenKind::Ident(name),
                     ..
-                }) => matches!(
-                    name.as_str(),
-                    "x" | "y" | "pi" | "e" | "tau" | "theta"
-                ),
+                }) => matches!(name.as_str(), "x" | "y" | "pi" | "e" | "tau" | "theta"),
                 _ => false,
             };
             let prev_is_ident = matches!(out.last().map(|t| &t.kind), Some(TokenKind::Ident(_)));
@@ -724,10 +754,10 @@ impl Parser {
                     )
                 {
                     self.pos += 1; // '/'
-                    // The tokenizer merges `dx` into one identifier, so the
-                    // denominator token is `d<var>`; strip the leading `d`
-                    // to recover the variable (`dx`->`x`, `dt`->`t`,
-                    // `dtheta`->`theta`).
+                                   // The tokenizer merges `dx` into one identifier, so the
+                                   // denominator token is `d<var>`; strip the leading `d`
+                                   // to recover the variable (`dx`->`x`, `dt`->`t`,
+                                   // `dtheta`->`theta`).
                     let denom = match &self.tokens[self.pos].kind {
                         TokenKind::Ident(v) => v.clone(),
                         _ => unreachable!("checked above"),
@@ -758,8 +788,7 @@ impl Parser {
                     // `sin^-1(x)` tokenizes with an implicit-multiplication
                     // Star between the `1` and the `(`, so allow either.
                     let lparen_ahead = tk(3) == Some(TokenKind::LParen)
-                        || (tk(3) == Some(TokenKind::Star)
-                            && tk(4) == Some(TokenKind::LParen));
+                        || (tk(3) == Some(TokenKind::Star) && tk(4) == Some(TokenKind::LParen));
                     let is_inv = tk(0) == Some(TokenKind::Caret)
                         && tk(1) == Some(TokenKind::Minus)
                         && matches!(tk(2), Some(TokenKind::Number(n)) if (n - 1.0).abs() < f64::EPSILON)
@@ -899,13 +928,11 @@ impl Parser {
                     position: call_pos,
                 });
             }
-        } else if FUNCTIONS.iter().any(|(n, _)| *n == name.as_str()) {
-            if args.len() != 1 {
-                return Err(ParseError {
-                    message: format!("function '{name}' takes exactly 1 argument"),
-                    position: call_pos,
-                });
-            }
+        } else if FUNCTIONS.iter().any(|(n, _)| *n == name.as_str()) && args.len() != 1 {
+            return Err(ParseError {
+                message: format!("function '{name}' takes exactly 1 argument"),
+                position: call_pos,
+            });
         }
         // List-literal rules: lists only inside list functions, and the
         // strict list functions require their list argument(s).
@@ -913,9 +940,7 @@ impl Parser {
             let pair = matches!(name.as_str(), "cov" | "covp" | "corr" | "spearman");
             if !matches!(args.first(), Some(Expr::ListLit(_))) {
                 return Err(ParseError {
-                    message: format!(
-                        "'{name}' needs a list argument, e.g. {name}([1, 2, 3])"
-                    ),
+                    message: format!("'{name}' needs a list argument, e.g. {name}([1, 2, 3])"),
                     position: call_pos,
                 });
             }
@@ -978,11 +1003,7 @@ impl Parser {
             Some(Token {
                 kind: TokenKind::Ident(v),
                 ..
-            })
-            if !v.is_empty() =>
-            {
-                v.clone()
-            }
+            }) if !v.is_empty() => v.clone(),
             _ => {
                 return Err(ParseError {
                     message: "sum needs an index variable: sum(k=1..n, f(k))".into(),
@@ -1014,11 +1035,7 @@ impl Parser {
             Some(Token {
                 kind: TokenKind::Ident(v),
                 ..
-            })
-            if !v.is_empty() =>
-            {
-                v.clone()
-            }
+            }) if !v.is_empty() => v.clone(),
             _ => {
                 return Err(ParseError {
                     message: "prod needs an index variable: prod(k=1..n, f(k))".into(),
@@ -1262,13 +1279,7 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
         ) {
             let rhs = &toks[2..];
             match lhs.as_str() {
-                "y" => {
-                    return Ok(Parsed::Explicit(parse_with(
-                        rhs.to_vec(),
-                        &[],
-                        input_len,
-                    )?))
-                }
+                "y" => return Ok(Parsed::Explicit(parse_with(rhs.to_vec(), &[], input_len)?)),
                 "r" => {
                     let expr = parse_with(rhs.to_vec(), &["theta"], input_len)?;
                     let mut vars = Vec::new();
@@ -1595,14 +1606,24 @@ fn collect_param_vars(expr: &Expr, bound: &[&str], out: &mut Vec<String>) {
             collect_param_vars(a, bound, out);
             collect_param_vars(b, bound, out);
         }
-        Expr::Sum { from, to, body, var } => {
+        Expr::Sum {
+            from,
+            to,
+            body,
+            var,
+        } => {
             collect_param_vars(from, bound, out);
             collect_param_vars(to, bound, out);
             let mut nb: Vec<&str> = bound.to_vec();
             nb.push(var.as_str());
             collect_param_vars(body, &nb, out);
         }
-        Expr::Integral { from, to, body, var } => {
+        Expr::Integral {
+            from,
+            to,
+            body,
+            var,
+        } => {
             collect_param_vars(from, bound, out);
             collect_param_vars(to, bound, out);
             let mut nb: Vec<&str> = bound.to_vec();
@@ -1614,7 +1635,12 @@ fn collect_param_vars(expr: &Expr, bound: &[&str], out: &mut Vec<String>) {
             nb.push(var.as_str());
             collect_param_vars(body, &nb, out);
         }
-        Expr::Prod { var, from, to, body } => {
+        Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => {
             collect_param_vars(from, bound, out);
             collect_param_vars(to, bound, out);
             let mut nb: Vec<&str> = bound.to_vec();
@@ -1676,7 +1702,12 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
         }
         Expr::Percent(a) => eval_bind(a, binds) / 100.0,
         Expr::ListLit(_) => f64::NAN, // validated away at parse time
-        Expr::Prod { var, from, to, body } => {
+        Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => {
             let a = eval_bind(from, binds);
             let b = eval_bind(to, binds);
             if !a.is_finite() || !b.is_finite() {
@@ -1701,7 +1732,12 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
             }
             total
         }
-        Expr::Sum { var, from, to, body } => {
+        Expr::Sum {
+            var,
+            from,
+            to,
+            body,
+        } => {
             let a = eval_bind(from, binds);
             let b = eval_bind(to, binds);
             if !a.is_finite() || !b.is_finite() {
@@ -1726,7 +1762,12 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
             }
             total
         }
-        Expr::Integral { var, body, from, to } => {
+        Expr::Integral {
+            var,
+            body,
+            from,
+            to,
+        } => {
             let a = eval_bind(from, binds);
             let b = eval_bind(to, binds);
             if !a.is_finite() || !b.is_finite() {
@@ -1895,10 +1936,18 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
                     let ss: f64 = v.iter().map(|x| (x - m) * (x - m)).sum();
                     match fname {
                         "var" => {
-                            if v.len() < 2 { f64::NAN } else { ss / (n - 1.0) }
+                            if v.len() < 2 {
+                                f64::NAN
+                            } else {
+                                ss / (n - 1.0)
+                            }
                         }
                         "stdev" => {
-                            if v.len() < 2 { f64::NAN } else { (ss / (n - 1.0)).sqrt() }
+                            if v.len() < 2 {
+                                f64::NAN
+                            } else {
+                                (ss / (n - 1.0)).sqrt()
+                            }
                         }
                         _ => (ss / n).sqrt(),
                     }
@@ -1941,12 +1990,12 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
                 "cov" | "covp" => {
                     let (mx, my) = (mean_of(&xs), mean_of(&ys));
                     let n = xs.len() as f64;
-                    let ss: f64 = xs
-                        .iter()
-                        .zip(&ys)
-                        .map(|(a, b)| (a - mx) * (b - my))
-                        .sum();
-                    if fname == "cov" { ss / (n - 1.0) } else { ss / n }
+                    let ss: f64 = xs.iter().zip(&ys).map(|(a, b)| (a - mx) * (b - my)).sum();
+                    if fname == "cov" {
+                        ss / (n - 1.0)
+                    } else {
+                        ss / n
+                    }
                 }
                 "corr" => pearson(&xs, &ys),
                 _ => {
@@ -2138,11 +2187,9 @@ pub fn param_names(kind: &Parsed) -> Vec<String> {
     for v in vars {
         // Slider-eligible: single lowercase letters (except x/y) and
         // Desmos-style Greek-letter names.
-        let is_param = (v.len() == 1
-            && v.as_bytes()[0].is_ascii_lowercase()
-            && v != "x"
-            && v != "y")
-            || GREEK_VARS.contains(&v.as_str());
+        let is_param =
+            (v.len() == 1 && v.as_bytes()[0].is_ascii_lowercase() && v != "x" && v != "y")
+                || GREEK_VARS.contains(&v.as_str());
         if is_param && !out.contains(&v) {
             out.push(v);
         }
@@ -2193,7 +2240,9 @@ fn subst_inner(
         Expr::Num(n) => Expr::Num(*n),
         Expr::Var(n) => match skip.contains(&n.as_str()) {
             true => Expr::Var(n.clone()),
-            false => params.get(n).map_or_else(|| Expr::Var(n.clone()), |v| Expr::Num(*v)),
+            false => params
+                .get(n)
+                .map_or_else(|| Expr::Var(n.clone()), |v| Expr::Num(*v)),
         },
         Expr::Neg(a) => Expr::Neg(Box::new(subst_inner(a, params, skip))),
         Expr::Add(a, b) => Expr::Add(
@@ -2218,11 +2267,14 @@ fn subst_inner(
         ),
         Expr::Call(name, args) => Expr::Call(
             name.clone(),
-            args.iter()
-                .map(|a| subst_inner(a, params, skip))
-                .collect(),
+            args.iter().map(|a| subst_inner(a, params, skip)).collect(),
         ),
-        Expr::Sum { var, from, to, body } => Expr::Sum {
+        Expr::Sum {
+            var,
+            from,
+            to,
+            body,
+        } => Expr::Sum {
             var: var.clone(),
             from: Box::new(subst_inner(from, params, skip)),
             to: Box::new(subst_inner(to, params, skip)),
@@ -2232,7 +2284,12 @@ fn subst_inner(
                 subst_inner(body, params, &nb)
             }),
         },
-        Expr::Integral { var, from, to, body } => Expr::Integral {
+        Expr::Integral {
+            var,
+            from,
+            to,
+            body,
+        } => Expr::Integral {
             var: var.clone(),
             from: Box::new(subst_inner(from, params, skip)),
             to: Box::new(subst_inner(to, params, skip)),
@@ -2250,7 +2307,12 @@ fn subst_inner(
                 subst_inner(body, params, &nb)
             }),
         },
-        Expr::Prod { var, from, to, body } => Expr::Prod {
+        Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => Expr::Prod {
             var: var.clone(),
             from: Box::new(subst_inner(from, params, skip)),
             to: Box::new(subst_inner(to, params, skip)),
@@ -2273,15 +2335,12 @@ pub fn subst_params_kind(kind: &Parsed, params: &std::collections::HashMap<Strin
     match kind {
         Parsed::Explicit(e) => Parsed::Explicit(subst_params(e, params)),
         Parsed::Implicit(e) => Parsed::Implicit(subst_params(e, params)),
-        Parsed::Inequality(a, op, b) => Parsed::Inequality(
-            subst_params(a, params),
-            *op,
-            subst_params(b, params),
-        ),
-        Parsed::Constrained(inner, c) => Parsed::Constrained(
-            Box::new(subst_params_kind(inner, params)),
-            c.clone(),
-        ),
+        Parsed::Inequality(a, op, b) => {
+            Parsed::Inequality(subst_params(a, params), *op, subst_params(b, params))
+        }
+        Parsed::Constrained(inner, c) => {
+            Parsed::Constrained(Box::new(subst_params_kind(inner, params)), c.clone())
+        }
         other => other.clone(),
     }
 }
@@ -2339,10 +2398,9 @@ pub fn subst_defs_kind(
             *op,
             sd(r, vars, funcs, &empty, 0)?,
         ),
-        Parsed::Constrained(inner, c) => Parsed::Constrained(
-            Box::new(subst_defs_kind(inner, vars, funcs)?),
-            c.clone(),
-        ),
+        Parsed::Constrained(inner, c) => {
+            Parsed::Constrained(Box::new(subst_defs_kind(inner, vars, funcs)?), c.clone())
+        }
         other => other.clone(),
     })
 }
@@ -2408,7 +2466,12 @@ fn sd(
             }
             Expr::Call(name.clone(), args2)
         }
-        Expr::Sum { var, from, to, body } => {
+        Expr::Sum {
+            var,
+            from,
+            to,
+            body,
+        } => {
             let binds2 = push_bind(binds, var);
             Expr::Sum {
                 var: var.clone(),
@@ -2417,7 +2480,12 @@ fn sd(
                 body: Box::new(sd(body, vars, funcs, &binds2, depth)?),
             }
         }
-        Expr::Prod { var, from, to, body } => {
+        Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => {
             let binds2 = push_bind(binds, var);
             Expr::Prod {
                 var: var.clone(),
@@ -2426,7 +2494,12 @@ fn sd(
                 body: Box::new(sd(body, vars, funcs, &binds2, depth)?),
             }
         }
-        Expr::Integral { var, body, from, to } => {
+        Expr::Integral {
+            var,
+            body,
+            from,
+            to,
+        } => {
             let binds2 = push_bind(binds, var);
             Expr::Integral {
                 var: var.clone(),
@@ -2473,16 +2546,36 @@ fn sp(e: &Expr, param: &str, arg: &Expr, binds: &[String]) -> Expr {
         }
         Expr::Num(n) => Expr::Num(*n),
         Expr::Neg(a) => Expr::Neg(Box::new(sp(a, param, arg, binds))),
-        Expr::Add(a, b) => Expr::Add(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
-        Expr::Sub(a, b) => Expr::Sub(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
-        Expr::Mul(a, b) => Expr::Mul(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
-        Expr::Div(a, b) => Expr::Div(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
-        Expr::Pow(a, b) => Expr::Pow(Box::new(sp(a, param, arg, binds)), Box::new(sp(b, param, arg, binds))),
+        Expr::Add(a, b) => Expr::Add(
+            Box::new(sp(a, param, arg, binds)),
+            Box::new(sp(b, param, arg, binds)),
+        ),
+        Expr::Sub(a, b) => Expr::Sub(
+            Box::new(sp(a, param, arg, binds)),
+            Box::new(sp(b, param, arg, binds)),
+        ),
+        Expr::Mul(a, b) => Expr::Mul(
+            Box::new(sp(a, param, arg, binds)),
+            Box::new(sp(b, param, arg, binds)),
+        ),
+        Expr::Div(a, b) => Expr::Div(
+            Box::new(sp(a, param, arg, binds)),
+            Box::new(sp(b, param, arg, binds)),
+        ),
+        Expr::Pow(a, b) => Expr::Pow(
+            Box::new(sp(a, param, arg, binds)),
+            Box::new(sp(b, param, arg, binds)),
+        ),
         Expr::Call(name, args) => Expr::Call(
             name.clone(),
             args.iter().map(|a| sp(a, param, arg, binds)).collect(),
         ),
-        Expr::Sum { var, from, to, body } => {
+        Expr::Sum {
+            var,
+            from,
+            to,
+            body,
+        } => {
             let binds2 = push_bind(binds, var);
             Expr::Sum {
                 var: var.clone(),
@@ -2491,7 +2584,12 @@ fn sp(e: &Expr, param: &str, arg: &Expr, binds: &[String]) -> Expr {
                 body: Box::new(sp(body, param, arg, &binds2)),
             }
         }
-        Expr::Prod { var, from, to, body } => {
+        Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => {
             let binds2 = push_bind(binds, var);
             Expr::Prod {
                 var: var.clone(),
@@ -2500,7 +2598,12 @@ fn sp(e: &Expr, param: &str, arg: &Expr, binds: &[String]) -> Expr {
                 body: Box::new(sp(body, param, arg, &binds2)),
             }
         }
-        Expr::Integral { var, body, from, to } => {
+        Expr::Integral {
+            var,
+            body,
+            from,
+            to,
+        } => {
             let binds2 = push_bind(binds, var);
             Expr::Integral {
                 var: var.clone(),
@@ -2518,7 +2621,9 @@ fn sp(e: &Expr, param: &str, arg: &Expr, binds: &[String]) -> Expr {
         }
         Expr::Fact(a) => Expr::Fact(Box::new(sp(a, param, arg, binds))),
         Expr::Percent(a) => Expr::Percent(Box::new(sp(a, param, arg, binds))),
-        Expr::ListLit(items) => Expr::ListLit(items.iter().map(|i| sp(i, param, arg, binds)).collect()),
+        Expr::ListLit(items) => {
+            Expr::ListLit(items.iter().map(|i| sp(i, param, arg, binds)).collect())
+        }
     }
 }
 
@@ -2889,14 +2994,8 @@ mod tests {
     fn inequalities() {
         use Parsed::Inequality;
         assert!(matches!(curve("y>x^2"), Inequality(_, CmpOp::Gt, _)));
-        assert!(matches!(
-            curve("x^2+y^2<4"),
-            Inequality(_, CmpOp::Lt, _)
-        ));
-        assert!(matches!(
-            curve("y>=sin(x)"),
-            Inequality(_, CmpOp::Ge, _)
-        ));
+        assert!(matches!(curve("x^2+y^2<4"), Inequality(_, CmpOp::Lt, _)));
+        assert!(matches!(curve("y>=sin(x)"), Inequality(_, CmpOp::Ge, _)));
         assert!(matches!(curve("x<=3"), Inequality(_, CmpOp::Le, _)));
         assert!(matches!(curve("y!=x"), Inequality(_, CmpOp::Ne, _)));
         // Chained comparisons point at the brace form.
@@ -2939,7 +3038,10 @@ mod tests {
         assert!(!constraint.holds(1.0, 2.0));
         // Restrictions on polar/parametric forms work too (theta/t allowed).
         assert!(matches!(curve("r=1 {theta<pi}"), Parsed::Constrained(..)));
-        assert!(matches!(curve("(cos(t),sin(t)) {t>=0}"), Parsed::Constrained(..)));
+        assert!(matches!(
+            curve("(cos(t),sin(t)) {t>=0}"),
+            Parsed::Constrained(..)
+        ));
         // A restriction naming a variable the curve does not use parses;
         // the name evaluates to NaN, which fails the comparison.
         assert!(parse_curve("x^2 {theta>0}").is_ok());
@@ -3041,10 +3143,7 @@ mod tests {
         assert!(matches!(curve("y~ax^2+bx+c"), Parsed::Regression(_)));
         assert!(matches!(curve("y~5"), Parsed::Regression(_)));
         // Restrictions can wrap regressions.
-        assert!(matches!(
-            curve("y~mx+b {x>0}"),
-            Parsed::Constrained(_, _)
-        ));
+        assert!(matches!(curve("y~mx+b {x>0}"), Parsed::Constrained(_, _)));
     }
 
     #[test]
@@ -3083,8 +3182,7 @@ mod tests {
             panic!("expected explicit")
         };
         assert!((eval(&e, 1.0) - 1.0).abs() < 1e-12); // 2*1 - 1
-        let Parsed::Explicit(e) =
-            subst_params_kind(&kind, &std::collections::HashMap::new())
+        let Parsed::Explicit(e) = subst_params_kind(&kind, &std::collections::HashMap::new())
         else {
             panic!("expected explicit")
         };
@@ -3218,7 +3316,11 @@ mod tests {
             panic!("expected explicit")
         };
         // sum(1..3, k^2) = 14 stays intact; the free k becomes 2 → 16.
-        assert!((eval(&e, 0.0) - 16.0).abs() < 1e-12, "got {}", eval(&e, 0.0));
+        assert!(
+            (eval(&e, 0.0) - 16.0).abs() < 1e-12,
+            "got {}",
+            eval(&e, 0.0)
+        );
     }
 
     #[test]
@@ -3341,7 +3443,11 @@ mod tests {
         check("median([1, 3, 100])", 0.0, 3.0);
         check("total([1, 2, 3])", 0.0, 6.0);
         check("count([4, 5, 6])", 0.0, 3.0);
-        check("stdev([2, 4, 4, 4, 5, 5, 7, 9])", 0.0, (32.0f64 / 7.0).sqrt());
+        check(
+            "stdev([2, 4, 4, 4, 5, 5, 7, 9])",
+            0.0,
+            (32.0f64 / 7.0).sqrt(),
+        );
         check("stdevp([2, 4, 4, 4, 5, 5, 7, 9])", 0.0, 2.0);
         check("var([2, 4, 4, 4, 5, 5, 7, 9])", 0.0, 32.0 / 7.0);
         check("mad([1, 2, 3])", 0.0, 2.0 / 3.0);
@@ -3407,7 +3513,7 @@ mod tests {
         check("prod(k=1..4, k)", 0.0, 24.0);
         check("prod(k=1..0, k)", 0.0, 1.0); // empty product
         check("prod(k=2..4, k^2)", 0.0, 576.0); // 4*9*16
-        // Index variable is local.
+                                                // Index variable is local.
         let e = parse_ok("prod(k=1..3, k*x)");
         let _ = e;
     }

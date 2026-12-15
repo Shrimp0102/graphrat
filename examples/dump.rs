@@ -269,7 +269,8 @@ fn scenario_m3() -> (String, String) {
     app.delete_last(); // drop the seeded sin(x)
     app.add_expression("x^2+y^2=1").expect("circle");
     app.add_expression("y>x^2-2").expect("shaded region");
-    app.add_expression("(x^2-4)/(x-2) {x != 2}").expect("line with hole");
+    app.add_expression("(x^2-4)/(x-2) {x != 2}")
+        .expect("line with hole");
     (
         "m3 — implicit circle, shaded inequality (dashed boundary), line with a hole at (2, 4)"
             .to_string(),
@@ -298,7 +299,8 @@ fn scenario_m6() -> (String, String) {
     let mut app = App::empty();
     app.add_expression("sin(x)").expect("sine");
     app.add_expression("d/dx sin(x)").expect("derivative");
-    app.add_expression("int(sin(x), x, 0, x)").expect("accumulation");
+    app.add_expression("int(sin(x), x, 0, x)")
+        .expect("accumulation");
     (
         "m6 — sin(x), its derivative d/dx sin(x) = cos(x), and its accumulation int(sin(x), x, 0, x) = 1-cos(x)"
             .to_string(),

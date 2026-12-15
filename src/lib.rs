@@ -10,9 +10,7 @@ pub mod pretty;
 
 use std::collections::{BTreeMap, HashMap};
 
-use crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use image::{Rgb, RgbImage};
 use ratatui::{
     buffer::{Buffer, Cell},
@@ -161,10 +159,9 @@ impl Curve {
                         let r = parser::eval_var(expr, "theta", v);
                         (r * v.cos(), r * v.sin())
                     }
-                    parser::Parsed::Parametric(xe, ye) => (
-                        parser::eval_var(xe, "t", v),
-                        parser::eval_var(ye, "t", v),
-                    ),
+                    parser::Parsed::Parametric(xe, ye) => {
+                        (parser::eval_var(xe, "t", v), parser::eval_var(ye, "t", v))
+                    }
                     parser::Parsed::Point(..)
                     | parser::Parsed::Implicit(_)
                     | parser::Parsed::Inequality(..)
@@ -172,9 +169,7 @@ impl Curve {
                     | parser::Parsed::Regression(_)
                     | parser::Parsed::Constrained(..) => return None,
                 };
-                (point.0.is_finite()
-                    && point.1.is_finite()
-                    && restriction.holds(point.0, point.1))
+                (point.0.is_finite() && point.1.is_finite() && restriction.holds(point.0, point.1))
                     .then_some(point)
             }
         }
@@ -210,12 +205,12 @@ pub const CURVE_COLORS: [Color; 6] = [
 
 /// Colorblind-safe curve palette (Okabe–Ito) — M5 `c` toggle.
 pub const COLORBLIND_COLORS: [Color; 6] = [
-    Color::Rgb(230, 159, 0),   // orange       #e69f00
-    Color::Rgb(86, 180, 233),  // sky blue     #56b4e9
-    Color::Rgb(0, 158, 115),   // bluish green #009e73
-    Color::Rgb(240, 228, 66),  // yellow       #f0e442
-    Color::Rgb(0, 114, 178),   // blue         #0072b2
-    Color::Rgb(213, 94, 0),    // vermillion   #d55e00
+    Color::Rgb(230, 159, 0),  // orange       #e69f00
+    Color::Rgb(86, 180, 233), // sky blue     #56b4e9
+    Color::Rgb(0, 158, 115),  // bluish green #009e73
+    Color::Rgb(240, 228, 66), // yellow       #f0e442
+    Color::Rgb(0, 114, 178),  // blue         #0072b2
+    Color::Rgb(213, 94, 0),   // vermillion   #d55e00
 ];
 
 /// Number of curve palettes (`c` cycles through them).
@@ -416,8 +411,15 @@ struct UndoSnapshot {
 /// function (`g(x) = x^2`).
 #[derive(Debug)]
 enum Definition {
-    Var { name: String, rhs: String },
-    Func { name: String, param: String, rhs: String },
+    Var {
+        name: String,
+        rhs: String,
+    },
+    Func {
+        name: String,
+        param: String,
+        rhs: String,
+    },
 }
 
 /// Names the parser owns — they can never be redefined by the user.
@@ -466,8 +468,8 @@ fn detect_definition(input: &str) -> Option<Definition> {
     };
     // Single-letter, unreserved name.
     let mut name_chars = name.chars();
-    let name_ok = matches!(name_chars.next(), Some(c) if c.is_alphabetic())
-        && name_chars.next().is_none();
+    let name_ok =
+        matches!(name_chars.next(), Some(c) if c.is_alphabetic()) && name_chars.next().is_none();
     if !name_ok || RESERVED_NAMES.contains(&name.as_str()) {
         return None;
     }
@@ -639,20 +641,12 @@ pub mod config {
     use std::path::{Path, PathBuf};
 
     /// Full user config: surface theme plus UI options.
+    #[derive(Default)]
     pub struct Config {
         pub theme: Theme,
         /// M5: `[ui] markers = "ascii"` — ASCII fallback for the analysis
         /// marker glyphs, for terminals/fonts that cannot render ◇◆○●.
         pub markers_ascii: bool,
-    }
-
-    impl Default for Config {
-        fn default() -> Self {
-            Self {
-                theme: Theme::default(),
-                markers_ascii: false,
-            }
-        }
     }
 
     /// Default config path, or `None` when neither `XDG_CONFIG_HOME` nor
@@ -905,9 +899,16 @@ impl App {
     /// M4: the active parameter of the selected curve — (name, value) — or
     /// `None` when the selection has no parameters.
     pub fn active_param(&self) -> Option<(&str, f64)> {
-        let curve = self.curves.get(self.selected.min(self.curves.len().saturating_sub(1)))?;
-        let name = curve.params.get(self.param_idx.min(curve.params.len().saturating_sub(1)))?;
-        Some((name.as_str(), *self.params.get(name.as_str()).unwrap_or(&1.0)))
+        let curve = self
+            .curves
+            .get(self.selected.min(self.curves.len().saturating_sub(1)))?;
+        let name = curve
+            .params
+            .get(self.param_idx.min(curve.params.len().saturating_sub(1)))?;
+        Some((
+            name.as_str(),
+            *self.params.get(name.as_str()).unwrap_or(&1.0),
+        ))
     }
 
     /// M4: adjust the active parameter of the selected curve by `delta`
@@ -1131,9 +1132,7 @@ impl App {
                 Action::Continue
             }
             // Stretch: undo / redo of document edits (curves + parameters).
-            (m, KeyCode::Char('z') | KeyCode::Char('Z'))
-                if m.contains(KeyModifiers::CONTROL) =>
-            {
+            (m, KeyCode::Char('z') | KeyCode::Char('Z')) if m.contains(KeyModifiers::CONTROL) => {
                 self.status_note = Some(if self.undo() {
                     "undid".to_string()
                 } else {
@@ -1141,9 +1140,7 @@ impl App {
                 });
                 Action::Continue
             }
-            (m, KeyCode::Char('y') | KeyCode::Char('Y'))
-                if m.contains(KeyModifiers::CONTROL) =>
-            {
+            (m, KeyCode::Char('y') | KeyCode::Char('Y')) if m.contains(KeyModifiers::CONTROL) => {
                 self.status_note = Some(if self.redo() {
                     "redid".to_string()
                 } else {
@@ -1500,10 +1497,7 @@ impl App {
     /// list windowing in [`render_sidebar`]. `None` outside the panel.
     fn sidebar_hit(&self, col: u16, row: u16) -> Option<SidebarHit> {
         let area = compute_layout(self.last_area).sidebar;
-        if col < area.x
-            || col >= area.x + area.width
-            || row < area.y
-            || row >= area.y + area.height
+        if col < area.x || col >= area.x + area.width || row < area.y || row >= area.y + area.height
         {
             return None;
         }
@@ -1559,10 +1553,9 @@ impl App {
                 .saturating_sub(list_h.saturating_sub(1))
                 .min(rows.len() - list_h)
         };
-        match rows.get(start + r).and_then(|(c, _)| *c) {
-            Some(ci) => Some(SidebarHit::Curve(ci)),
-            None => None, // definition row or placeholder: not interactive
-        }
+        rows.get(start + r)
+            .and_then(|(c, _)| *c)
+            .map(SidebarHit::Curve)
     }
 
     /// M5: begin adding a new expression (the `i` key and the sidebar's
@@ -1582,9 +1575,7 @@ impl App {
             return;
         }
         let cy = (self.viewport.y_min + self.viewport.y_max) / 2.0;
-        let half = self.viewport.x_span() * f64::from(inner.height)
-            / f64::from(inner.width)
-            / 2.0;
+        let half = self.viewport.x_span() * f64::from(inner.height) / f64::from(inner.width) / 2.0;
         self.viewport.y_min = cy - half;
         self.viewport.y_max = cy + half;
     }
@@ -1620,9 +1611,7 @@ impl App {
     fn export_png_default(&mut self) {
         let path = std::path::Path::new("graphrat.png");
         match export_png(self, path) {
-            Ok((w, h)) => {
-                self.status_note = Some(format!("exported {w}×{h} → graphrat.png"))
-            }
+            Ok((w, h)) => self.status_note = Some(format!("exported {w}×{h} → graphrat.png")),
             Err(e) => self.status_note = Some(format!("export failed: {e}")),
         }
     }
@@ -1718,8 +1707,7 @@ impl App {
                         if !y.is_finite() || !restriction.holds(wx, y) {
                             continue;
                         }
-                        let d =
-                            (y - wy).abs() * f64::from(inner.height) / self.viewport.y_span();
+                        let d = (y - wy).abs() * f64::from(inner.height) / self.viewport.y_span();
                         if best.is_none_or(|(_, bd, _)| d < bd) {
                             best = Some((i, d, (wx, y)));
                         }
@@ -1964,7 +1952,10 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             } else if row.curve == usize::MAX {
                 (' ', Style::default().fg(DIM_TEXT).patch(base))
             } else if app.curves[row.curve].visible {
-                ('●', Style::default().fg(app.curves[row.curve].color).patch(base))
+                (
+                    '●',
+                    Style::default().fg(app.curves[row.curve].color).patch(base),
+                )
             } else {
                 ('○', Style::default().fg(DIM_TEXT).patch(base))
             }
@@ -2108,12 +2099,7 @@ pub fn find_intersections(
     bisect_sign_changes(move |x| fa(x) - fb(x), x_min, x_max, max)
 }
 
-fn bisect_sign_changes(
-    g: impl Fn(f64) -> f64,
-    x_min: f64,
-    x_max: f64,
-    max: usize,
-) -> Vec<f64> {
+fn bisect_sign_changes(g: impl Fn(f64) -> f64, x_min: f64, x_max: f64, max: usize) -> Vec<f64> {
     let mut roots = Vec::new();
     if max == 0 || !x_min.is_finite() || !x_max.is_finite() || x_max <= x_min {
         return roots;
@@ -2127,7 +2113,7 @@ fn bisect_sign_changes(
         let y = g(x);
         if y == 0.0 && y.is_finite() {
             // Exact zero at a sample.
-            if roots.last().map_or(true, |r| (r - x).abs() > dedupe) {
+            if roots.last().is_none_or(|r| (r - x).abs() > dedupe) {
                 roots.push(x);
             }
         } else if prev_y.is_finite() && y.is_finite() && (prev_y > 0.0) != (y > 0.0) {
@@ -2148,7 +2134,7 @@ fn bisect_sign_changes(
                 }
             }
             let root = (lo + hi) / 2.0;
-            if roots.last().map_or(true, |r| (r - root).abs() > dedupe) {
+            if roots.last().is_none_or(|r| (r - root).abs() > dedupe) {
                 roots.push(root);
             }
         }
@@ -2230,7 +2216,7 @@ pub fn fit_regression(model: &parser::Expr, data: &[(f64, f64)]) -> Option<parse
     let coeffs = solve_linear(ata, aty)?;
     // Build the fitted polynomial expression.
     let mut fitted = Expr::Num(coeffs[0]);
-    for k in 1..n {
+    for (k, coef) in coeffs.iter().enumerate().skip(1) {
         let basis = if k == 1 {
             Expr::Var("x".into())
         } else {
@@ -2241,7 +2227,7 @@ pub fn fit_regression(model: &parser::Expr, data: &[(f64, f64)]) -> Option<parse
         };
         fitted = Expr::Add(
             Box::new(fitted),
-            Box::new(Expr::Mul(Box::new(Expr::Num(coeffs[k])), Box::new(basis))),
+            Box::new(Expr::Mul(Box::new(Expr::Num(*coef)), Box::new(basis))),
         );
     }
     Some(fitted)
@@ -2454,6 +2440,11 @@ fn rasterize_series(
 /// and points render as labeled markers. `{...}` restrictions mask samples.
 fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
     let vp = &app.viewport;
+    // Pass 1: every inequality's shaded region goes down first, so fills
+    // never block curves, boundaries, or markers drawn on top (Desmos
+    // layering: fills are background, lines are foreground). Overlapping
+    // fills stack in list order.
+    shade_inequality_regions(buf, inner, app);
     let x_samples = usize::from(inner.width) * 3;
     for curve in app.curves.iter().filter(|c| c.visible) {
         let (kind, restriction) = curve_parts(&curve.kind);
@@ -2471,13 +2462,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                             .bg(app.theme.canvas())
                             .add_modifier(Modifier::BOLD),
                     };
-                    draw_dot_label(
-                        buf,
-                        inner,
-                        vp,
-                        &marker,
-                        marker_glyphs(app.markers_ascii)[2],
-                    );
+                    draw_dot_label(buf, inner, vp, &marker, marker_glyphs(app.markers_ascii)[2]);
                 }
             }
             parser::Parsed::Implicit(expr) => {
@@ -2487,13 +2472,10 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                 rasterize_series(buf, inner, vp, curve.color, points.into_iter());
             }
             parser::Parsed::Inequality(lhs, op, rhs) => {
-                // Shade the region where the comparison holds (Ne: boundary
-                // only — there is no side to fill).
-                if *op != parser::CmpOp::Ne {
-                    shade_region(buf, inner, vp, curve.color, kind, restriction);
-                }
-                // Boundary F = lhs - rhs = 0; strict inequalities draw a
-                // dashed (gapped) boundary, non-strict a solid one.
+                // The region fill was painted in pass 1 (shade_inequality_regions);
+                // here we only draw the boundary. F = lhs - rhs = 0; strict
+                // inequalities draw a dashed (gapped) boundary, non-strict
+                // a solid one.
                 let f_expr = parser::Expr::Sub(Box::new(lhs.clone()), Box::new(rhs.clone()));
                 let f = |x: f64, y: f64| parser::eval2(&f_expr, x, y);
                 let segments = marching_squares(&f, vp, inner);
@@ -2633,9 +2615,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                                 hole_x,
                                 hole_y,
                                 marker_glyphs(app.markers_ascii)[3],
-                                Style::default()
-                                    .fg(curve.color)
-                                    .bg(app.theme.canvas()),
+                                Style::default().fg(curve.color).bg(app.theme.canvas()),
                             );
                         }
                     }
@@ -2648,24 +2628,21 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
 }
 
 /// Split a [`parser::Parsed`] into its inner form and trailing restriction.
-fn curve_parts(
-    kind: &parser::Parsed,
-) -> (&parser::Parsed, Option<&parser::Constraint>) {
+fn curve_parts(kind: &parser::Parsed) -> (&parser::Parsed, Option<&parser::Constraint>) {
     match kind {
         parser::Parsed::Constrained(inner, restriction) => (inner.as_ref(), Some(restriction)),
         other => (other, None),
     }
 }
 
+/// A marching-squares boundary segment: two world-space endpoints.
+type Segment = [(f64, f64); 2];
+
 /// Marching squares: zero-crossing segments of `f` over the plot grid.
 /// Samples f at cell corners, linearly interpolates the crossing on each
 /// straddling edge, and resolves the two ambiguous diagonal cases (5/10)
 /// with the cell-center sample. Cells touching a NaN corner are skipped.
-fn marching_squares(
-    f: &dyn Fn(f64, f64) -> f64,
-    vp: &Viewport,
-    inner: Rect,
-) -> Vec<[(f64, f64); 2]> {
+fn marching_squares(f: &dyn Fn(f64, f64) -> f64, vp: &Viewport, inner: Rect) -> Vec<Segment> {
     let w = usize::from(inner.width);
     let h = usize::from(inner.height);
     if w == 0 || h == 0 {
@@ -2755,7 +2732,7 @@ fn marching_squares(
 /// Turn marching-squares segments into a rasterizable point stream: NaN
 /// separators between segments, restriction filtering by midpoint.
 fn segment_points(
-    segments: &[[(f64, f64); 2]],
+    segments: &[Segment],
     restriction: Option<&parser::Constraint>,
 ) -> Vec<(f64, f64)> {
     let mut points = Vec::new();
@@ -2771,7 +2748,7 @@ fn segment_points(
 }
 
 /// Midpoint restriction filter for one marching-squares segment.
-fn segment_allowed(seg: &[(f64, f64); 2], restriction: Option<&parser::Constraint>) -> bool {
+fn segment_allowed(seg: &Segment, restriction: Option<&parser::Constraint>) -> bool {
     match restriction {
         Some(c) => {
             let mid_x = (seg[0].0 + seg[1].0) / 2.0;
@@ -2788,7 +2765,7 @@ fn segment_allowed(seg: &[(f64, f64); 2], restriction: Option<&parser::Constrain
 /// and keep only the runs where `arc_length mod period < dash`, with NaN
 /// between dashes.
 fn dashed_points(
-    segments: &[[(f64, f64); 2]],
+    segments: &[Segment],
     restriction: Option<&parser::Constraint>,
     dash: f64,
     period: f64,
@@ -2821,7 +2798,11 @@ fn dashed_points(
             let Some(next) = next else { break };
             used[next] = true;
             let seg = segments[next];
-            path.push(if key(seg[0]) == key(last) { seg[1] } else { seg[0] });
+            path.push(if key(seg[0]) == key(last) {
+                seg[1]
+            } else {
+                seg[0]
+            });
         }
         loop {
             let first = path[0];
@@ -2831,7 +2812,14 @@ fn dashed_points(
             let Some(prev) = prev else { break };
             used[prev] = true;
             let seg = segments[prev];
-            path.insert(0, if key(seg[1]) == key(first) { seg[0] } else { seg[1] });
+            path.insert(
+                0,
+                if key(seg[1]) == key(first) {
+                    seg[0]
+                } else {
+                    seg[1]
+                },
+            );
         }
         // Resample by arc length, keeping dash-length runs.
         let mut s = 0.0; // arc length at the start of the current window
@@ -2863,6 +2851,27 @@ fn dashed_points(
         }
     }
     points
+}
+
+/// Pass 1 of [`plot_curves`]: paint every visible inequality's shaded
+/// region before any curve or boundary is drawn, so fills never block
+/// curves (Desmos layering). `Ne` has no side to fill — boundary only.
+fn shade_inequality_regions(buf: &mut Buffer, inner: Rect, app: &App) {
+    let vp = &app.viewport;
+    for curve in app.curves.iter().filter(|c| c.visible) {
+        let (kind, restriction) = curve_parts(&curve.kind);
+        let fills = matches!(
+            kind,
+            parser::Parsed::Inequality(
+                _,
+                parser::CmpOp::Lt | parser::CmpOp::Le | parser::CmpOp::Gt | parser::CmpOp::Ge,
+                _
+            )
+        );
+        if fills {
+            shade_region(buf, inner, vp, curve.color, kind, restriction);
+        }
+    }
 }
 
 /// Shade every cell whose center satisfies `lhs op rhs` (inequality fill).
@@ -3108,13 +3117,7 @@ struct DotLabel<'a> {
 
 /// Draw a [`DotLabel`]: filled dot at the world position, label preferred
 /// upper-right of the dot, flipped to fit.
-fn draw_dot_label(
-    buf: &mut Buffer,
-    inner: Rect,
-    vp: &Viewport,
-    m: &DotLabel<'_>,
-    glyph: char,
-) {
+fn draw_dot_label(buf: &mut Buffer, inner: Rect, vp: &Viewport, m: &DotLabel<'_>, glyph: char) {
     let col = vp.world_to_cell_x(inner, m.x);
     let row = vp.world_to_cell_y(inner, m.y);
     if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
@@ -3268,10 +3271,7 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
         // one (M4 — the actionable info wins over the mouse hint), else the
         // mouse hint. Only when there is room (never wrap the bar).
         let (right, right_style) = match app.active_param() {
-            Some((name, value)) => (
-                format!(" {name} = {} ", fmt_num(value)),
-                ACCENT_COLOR,
-            ),
+            Some((name, value)) => (format!(" {name} = {} ", fmt_num(value)), ACCENT_COLOR),
             None => (" hover trace · wheel zoom ".to_string(), DIM_TEXT),
         };
         let right_len = right.chars().count();
@@ -3387,10 +3387,7 @@ fn render_help(app: &App, frame: &mut Frame) {
 pub fn default_session_path() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .map(|h| {
-            std::path::Path::new(&h)
-                .join(".local/share/graphrat/session.gr")
-        })
+        .map(|h| std::path::Path::new(&h).join(".local/share/graphrat/session.gr"))
         .unwrap_or_else(|| std::path::PathBuf::from("graphrat-session.gr"))
 }
 
@@ -3432,7 +3429,11 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
     }
     for c in &app.curves {
         let color_idx = pal.iter().position(|p| *p == c.color).unwrap_or(0);
-        out.push_str(&format!("curve {} {color_idx} {}\n", u8::from(c.visible), c.input));
+        out.push_str(&format!(
+            "curve {} {color_idx} {}\n",
+            u8::from(c.visible),
+            c.input
+        ));
     }
     out.push_str(&format!("selected {}\n", app.selected));
     std::fs::write(path, out)
@@ -3443,8 +3444,7 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
 /// Curves are re-parsed from their source text. Everything is validated
 /// before anything is applied, so a bad file leaves the app untouched.
 pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut viewport: Option<Viewport> = None;
     let mut palette_idx = 0usize;
     let mut equal_aspect = false;
@@ -3668,7 +3668,7 @@ struct Scene {
     /// Polylines; `(f64::NAN, f64::NAN)` entries separate runs.
     runs: Vec<(Color, Vec<(f64, f64)>)>,
     /// Marching-squares boundary segments (implicit curves, inequality edges).
-    segments: Vec<(Color, Vec<[(f64, f64); 2]>)>,
+    segments: Vec<(Color, Vec<Segment>)>,
     /// Data-list points, drawn as dots.
     dots: Vec<(Color, Vec<(f64, f64)>)>,
     /// Analysis markers `(x, y, kind, color)`; kind: 0 root, 1 intersection,
@@ -3710,8 +3710,8 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
             parser::Parsed::Polar(expr) => {
                 let pts: Vec<(f64, f64)> = (0..=PARAM_SAMPLES)
                     .map(|i| {
-                        let th = -PARAM_RANGE
-                            + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                        let th =
+                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
                         let r = parser::eval_var(expr, "theta", th);
                         let (x, y) = (r * th.cos(), r * th.sin());
                         match restriction {
@@ -3725,8 +3725,8 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
             parser::Parsed::Parametric(xe, ye) => {
                 let pts: Vec<(f64, f64)> = (0..=PARAM_SAMPLES)
                     .map(|i| {
-                        let t = -PARAM_RANGE
-                            + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                        let t =
+                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
                         let (x, y) = (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
                         match restriction {
                             Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
@@ -3739,7 +3739,7 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
             parser::Parsed::Implicit(expr) => {
                 let f = |x: f64, y: f64| parser::eval2(expr, x, y);
                 let segments = marching_squares(&f, vp, lattice);
-                let kept: Vec<[(f64, f64); 2]> = segments
+                let kept: Vec<Segment> = segments
                     .into_iter()
                     .filter(|seg| segment_allowed(seg, restriction))
                     .collect();
@@ -3750,7 +3750,7 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                 let f_expr = parser::Expr::Sub(Box::new(lhs.clone()), Box::new(rhs.clone()));
                 let f = |x: f64, y: f64| parser::eval2(&f_expr, x, y);
                 let segments = marching_squares(&f, vp, lattice);
-                let kept: Vec<[(f64, f64); 2]> = segments
+                let kept: Vec<Segment> = segments
                     .into_iter()
                     .filter(|seg| segment_allowed(seg, restriction))
                     .collect();
@@ -3905,10 +3905,8 @@ fn split_runs(pts: &[(f64, f64)], y_span: f64) -> Vec<Vec<(f64, f64)>> {
             continue;
         }
         if let Some(py) = prev {
-            if (y - py).abs() >= y_span {
-                if cur.len() > 1 {
-                    runs.push(std::mem::take(&mut cur));
-                }
+            if (y - py).abs() >= y_span && cur.len() > 1 {
+                runs.push(std::mem::take(&mut cur));
             }
         }
         cur.push((x, y));
@@ -4011,9 +4009,7 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
                 let wx = vp.x_min + (px + cell / 2.0) / (w as f64) * vp.x_span();
                 let wy = vp.y_max - (py + cell / 2.0) / (h as f64) * vp.y_span();
                 let holds = op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy))
-                    && restriction
-                        .as_ref()
-                        .map_or(true, |c| c.holds(wx, wy));
+                    && restriction.as_ref().is_none_or(|c| c.holds(wx, wy));
                 if holds {
                     out.push_str(&format!(
                         "<rect x=\"{px:.0}\" y=\"{py:.0}\" width=\"{cell:.0}\" height=\"{cell:.0}\" fill=\"#{hex}\" fill-opacity=\"0.22\"/>\n"
@@ -4030,11 +4026,7 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
         for run in split_runs(pts, vp.y_span()) {
             let mut points = String::new();
             for &(x, y) in &run {
-                points.push_str(&format!(
-                    "{:.1},{:.1} ",
-                    clamp_x(sx(x)),
-                    clamp_y(sy(y))
-                ));
+                points.push_str(&format!("{:.1},{:.1} ", clamp_x(sx(x)), clamp_y(sy(y))));
             }
             out.push_str(&format!(
                 "<polyline points=\"{}\" fill=\"none\" stroke=\"#{hex}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\n",
@@ -4147,15 +4139,7 @@ fn png_block(img: &mut RgbImage, x: i64, y: i64, w: i64, h: i64, rgb: (u8, u8, u
 }
 
 /// Bresenham line, `thick` px wide.
-fn png_line(
-    img: &mut RgbImage,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    rgb: (u8, u8, u8),
-    thick: i64,
-) {
+fn png_line(img: &mut RgbImage, x0: f64, y0: f64, x1: f64, y1: f64, rgb: (u8, u8, u8), thick: i64) {
     let mut x = x0.round() as i64;
     let mut y = y0.round() as i64;
     let (xe, ye) = (x1.round() as i64, y1.round() as i64);
@@ -4264,9 +4248,7 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
                 let wx = vp.x_min + (px as f64 + 1.0) / (w as f64) * vp.x_span();
                 let wy = vp.y_max - (py as f64 + 1.0) / (h as f64) * vp.y_span();
                 if op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy))
-                    && restriction
-                        .as_ref()
-                        .map_or(true, |c| c.holds(wx, wy))
+                    && restriction.as_ref().is_none_or(|c| c.holds(wx, wy))
                 {
                     png_block(&mut img, px, py, 2, 2, rgb);
                 }
@@ -4333,7 +4315,8 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
             _ => png_disc(&mut img, cx, cy, 3, rgb),
         }
     }
-    img.save(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    img.save(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((w, h))
 }
 
@@ -4986,8 +4969,8 @@ unknown = 42
         let cfg = config::parse("[ui]\nmarkers = \"ascii\"\n").unwrap();
         assert!(cfg.markers_ascii);
         assert_eq!(cfg.theme, Theme::default());
-        let cfg = config::parse("[theme]\ntransparent = false\n[ui]\nmarkers = \"unicode\"\n")
-            .unwrap();
+        let cfg =
+            config::parse("[theme]\ntransparent = false\n[ui]\nmarkers = \"unicode\"\n").unwrap();
         assert!(!cfg.markers_ascii);
         assert!(config::parse("[ui]\nmarkers = \"asci\"\n").is_err());
         assert!(config::parse("[ui]\nmarkers = 3\n").is_err());
@@ -5013,8 +4996,7 @@ unknown = 42
         let inters = count_in_plot(&buf, 80, 24, |c| c.symbol() == "i");
         assert!(roots > 0, "ascii root markers drawn");
         assert!(inters > 0, "ascii intersection markers drawn");
-        let diamonds =
-            count_in_plot(&buf, 80, 24, |c| c.symbol() == "◇" || c.symbol() == "◆");
+        let diamonds = count_in_plot(&buf, 80, 24, |c| c.symbol() == "◇" || c.symbol() == "◆");
         assert_eq!(diamonds, 0, "no unicode diamonds in ascii mode");
         // Default mode still draws the unicode markers.
         let mut uni = App::default();
@@ -5279,6 +5261,47 @@ unknown = 42
     }
 
     #[test]
+    fn inequality_shading_never_blocks_curves() {
+        // Regression: the fill used to paint over any curve drawn before it
+        // in the list. Fills now go down in pass 1; curves and boundaries
+        // always win. Both orderings must keep the line visible inside the
+        // fill, and the fill must still exist underneath it.
+        for (first, second) in [("y<4", "y=2x"), ("y=2x", "y<4")] {
+            let mut app = App::default();
+            app.delete_last();
+            app.add_expression(first).expect("first curve");
+            app.add_expression(second).expect("second curve");
+            let buf = render_to_buffer(&mut app, 60, 24);
+            let inner = compute_layout(Rect::new(0, 0, 60, 24)).plot_inner;
+            let vp = &App::default().viewport;
+            // (1, 2) lies on y=2x, inside the shaded y<4 region.
+            let on_line = buf
+                .cell((
+                    inner.x + vp.world_to_cell_x(inner, 1.0),
+                    inner.y + vp.world_to_cell_y(inner, 2.0),
+                ))
+                .expect("cell in bounds");
+            assert_ne!(
+                on_line.symbol(),
+                "░",
+                "curve blocked by fill ({first} then {second})"
+            );
+            // (0, 3) is inside the fill and off the line.
+            let in_fill = buf
+                .cell((
+                    inner.x + vp.world_to_cell_x(inner, 0.0),
+                    inner.y + vp.world_to_cell_y(inner, 3.0),
+                ))
+                .expect("cell in bounds");
+            assert_eq!(
+                in_fill.symbol(),
+                "░",
+                "fill missing ({first} then {second})"
+            );
+        }
+    }
+
+    #[test]
     fn strict_inequality_boundary_is_dashed() {
         // y > x: the boundary y=x has gaps (strict), unlike a dense curve.
         let (buf, inner) = render_single("y>x", 60, 24);
@@ -5369,7 +5392,10 @@ unknown = 42
         let segments = marching_squares(&|x: f64, _: f64| x, &vp, inner);
         assert!(!segments.is_empty(), "zero set found");
         for seg in &segments {
-            assert!(seg[0].0.abs() < 0.5 && seg[1].0.abs() < 0.5, "on x=0: {seg:?}");
+            assert!(
+                seg[0].0.abs() < 0.5 && seg[1].0.abs() < 0.5,
+                "on x=0: {seg:?}"
+            );
         }
         // f = x*y (saddle): zero set is both axes; NaN corners are skipped.
         let segments = marching_squares(&|x: f64, y: f64| x * y, &vp, inner);
@@ -5554,14 +5580,18 @@ unknown = 42
 
     /// Count cells matching `pred` inside the plot area only (the
     /// expression panel also uses curve-colored glyphs).
-    fn count_in_plot(buf: &Buffer, width: u16, height: u16, pred: impl Fn(&ratatui::buffer::Cell) -> bool) -> usize {
+    fn count_in_plot(
+        buf: &Buffer,
+        width: u16,
+        height: u16,
+        pred: impl Fn(&ratatui::buffer::Cell) -> bool,
+    ) -> usize {
         let l = compute_layout(Rect::new(0, 0, width, height));
         (l.plot_inner.y..l.plot_inner.y + l.plot_inner.height)
             .flat_map(|y| {
-                (l.plot_inner.x..l.plot_inner.x + l.plot_inner.width)
-                    .map(move |x| &buf[(x, y)])
+                (l.plot_inner.x..l.plot_inner.x + l.plot_inner.width).map(move |x| &buf[(x, y)])
             })
-            .filter(|c| pred(*c))
+            .filter(|c| pred(c))
             .count()
     }
 
@@ -5589,9 +5619,7 @@ unknown = 42
         // color. The exact dot count is covered by m4_list_renders_points —
         // here the fit passes through the points and overwrites some cells.
         let color = app.curves[1].color;
-        let line_cells = count_in_plot(&buf, 80, 24, |c| {
-            c.fg == color && c.symbol() != "●"
-        });
+        let line_cells = count_in_plot(&buf, 80, 24, |c| c.fg == color && c.symbol() != "●");
         assert!(line_cells > 5, "fit line drew {line_cells} cells");
     }
 
@@ -5634,8 +5662,10 @@ unknown = 42
 
     #[test]
     fn m4_help_lists_analysis() {
-        let mut app = App::default();
-        app.help_visible = true;
+        let mut app = App {
+            help_visible: true,
+            ..App::default()
+        };
         let buf = render_to_buffer(&mut app, 80, 40);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Analysis"), "analysis section rendered");
@@ -5649,8 +5679,8 @@ unknown = 42
     struct TmpDir(std::path::PathBuf);
     impl TmpDir {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("graphrat-m5-{name}-{}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("graphrat-m5-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("create temp dir");
             TmpDir(dir)
@@ -5693,7 +5723,10 @@ unknown = 42
         assert_eq!(loaded_colors, colors, "palette-1 colors restored");
         assert_eq!(loaded.params.get("a"), Some(&2.5));
         assert_eq!((loaded.viewport.x_min, loaded.viewport.x_max), (-5.0, 15.0));
-        assert_eq!((loaded.viewport.y_min, loaded.viewport.y_max), (-10.0, 10.0));
+        assert_eq!(
+            (loaded.viewport.y_min, loaded.viewport.y_max),
+            (-10.0, 10.0)
+        );
         assert_eq!(loaded.palette_idx, 1);
         assert!(loaded.equal_aspect);
         assert_eq!(loaded.selected, 2, "selected curve restored");
@@ -5715,11 +5748,7 @@ unknown = 42
     fn m5_session_selected_out_of_range_clamped() {
         let tmp = TmpDir::new("clamp");
         let path = tmp.0.join("session.gr");
-        std::fs::write(
-            &path,
-            "graphrat-session 1\ncurve 1 0 sin(x)\nselected 99\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "graphrat-session 1\ncurve 1 0 sin(x)\nselected 99\n").unwrap();
         let mut app = App::empty();
         load_session(&mut app, &path).expect("load");
         assert_eq!(app.selected, 0, "out-of-range selection clamped");
@@ -5819,7 +5848,10 @@ unknown = 42
         app.selected = 0;
         let inner = compute_layout(Rect::new(0, 0, 80, 24)).plot_inner;
         // Click exactly on the sin(x) peak near x = pi/2.
-        let col = inner.x + app.viewport.world_to_cell_x(inner, std::f64::consts::FRAC_PI_2);
+        let col = inner.x
+            + app
+                .viewport
+                .world_to_cell_x(inner, std::f64::consts::FRAC_PI_2);
         let row = inner.y + app.viewport.world_to_cell_y(inner, 1.0);
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -6098,8 +6130,7 @@ unknown = 42
 
     #[test]
     fn session_roundtrip_with_definitions() {
-        let dir =
-            std::env::temp_dir().join(format!("graphrat-defs-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("graphrat-defs-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("session.txt");
         let mut app = App::empty();
@@ -6137,8 +6168,7 @@ unknown = 42
 
     #[test]
     fn session_v1_loads_and_def_shaped_curves_rejected() {
-        let dir =
-            std::env::temp_dir().join(format!("graphrat-v1-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("graphrat-v1-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // A hand-written v1 file (no def lines) must still load.
         let path = dir.join("v1.txt");
@@ -6158,5 +6188,4 @@ unknown = 42
         assert!(load_session(&mut app2, &path2).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
-
 }
