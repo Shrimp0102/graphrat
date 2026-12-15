@@ -118,7 +118,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn run(terminal: &mut DefaultTerminal, app: &mut graphrat::App) -> Result<(), Box<dyn Error>> {
     loop {
         terminal.draw(|frame| graphrat::render(app, frame))?;
-        if event::poll(Duration::from_millis(250))? {
+        // Slider animation (`a`): advance once per tick; poll faster while
+        // animating (~20 fps) than the idle 250 ms heartbeat.
+        app.advance_animation();
+        let tick_ms = if app.animation.is_some() { 50 } else { 250 };
+        if event::poll(Duration::from_millis(tick_ms))? {
             match event::read()? {
                 Event::Key(key) => {
                     if app.handle_key(key) == graphrat::Action::Quit {

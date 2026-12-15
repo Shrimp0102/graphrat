@@ -367,6 +367,9 @@ pub struct App {
     /// Index of the active parameter (within the selected curve's
     /// [`Curve::params`]) for `[`/`]`/`,`/`.` adjustment.
     pub param_idx: usize,
+    /// Running slider animation (`a` toggles): ping-pongs the active
+    /// parameter across [-10, 10]; `None` = stopped.
+    pub animation: Option<Animation>,
     /// M5: active curve palette index (0 Mocha accents, 1 colorblind-safe).
     pub palette_idx: usize,
     /// M5: render with equal x/y scaling (the `=` toggle).
@@ -496,6 +499,13 @@ fn detect_definition(input: &str) -> Option<Definition> {
     })
 }
 
+/// State of a running slider animation (`a` key): ping-pong direction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Animation {
+    /// +1 sweeping up, -1 sweeping down.
+    pub dir: f64,
+}
+
 impl Default for App {
     fn default() -> Self {
         let mut app = Self::empty();
@@ -526,6 +536,7 @@ impl App {
             theme: Theme::default(),
             params: HashMap::new(),
             param_idx: 0,
+            animation: None,
             palette_idx: 0,
             equal_aspect: false,
             status_note: None,
@@ -924,6 +935,53 @@ impl App {
         }
     }
 
+    /// `a`: start/stop the slider animation. The animation ping-pongs the
+    /// selected curve's active parameter across [-10, 10] at 0.1 per tick.
+    pub fn toggle_animation(&mut self) {
+        if self.animation.is_some() {
+            self.animation = None;
+            self.status_note = Some("animation stopped".to_string());
+            return;
+        }
+        if self.active_param().is_none() {
+            self.status_note = Some("no parameter to animate".to_string());
+            return;
+        }
+        self.animation = Some(Animation { dir: 1.0 });
+        self.status_note = Some("animating (a stops)".to_string());
+    }
+
+    /// Advance a running animation one step; call once per render tick.
+    /// No-op when stopped. Ping-pongs across [-10, 10], rounding to the
+    /// same 0.1 grid [`Self::nudge_param`] uses.
+    pub fn advance_animation(&mut self) {
+        if self.animation.is_none() {
+            return;
+        }
+        let Some((name, value)) = self.active_param().map(|(n, v)| (n.to_string(), v)) else {
+            // The parameter vanished (curve edited/deleted): stop cleanly.
+            self.animation = None;
+            return;
+        };
+        let dir = match self.animation {
+            Some(a) => a.dir,
+            None => return,
+        };
+        let mut next = value + dir * 0.1;
+        if next >= 10.0 {
+            next = 10.0;
+            if let Some(a) = self.animation.as_mut() {
+                a.dir = -1.0;
+            }
+        } else if next <= -10.0 {
+            next = -10.0;
+            if let Some(a) = self.animation.as_mut() {
+                a.dir = 1.0;
+            }
+        }
+        self.set_param(&name, (next * 10.0).round() / 10.0);
+    }
+
     /// M4: cycle the active parameter index (wraps; no-op without params).
     pub fn cycle_param(&mut self, forward: bool) {
         let Some(count) = self
@@ -1252,6 +1310,10 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('.')) => {
                 self.cycle_param(true);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('a')) => {
+                self.toggle_animation();
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Up) => {
@@ -3394,7 +3456,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         section(" Analysis"),
         item("  [1, 2, 7]   data list · y~mx+b fits the last list"),
         item("  y=ax^2      single letters are sliders"),
-        item("  [ ] adjust ±0.1 · , . switch parameter"),
+        item("  [ ] adjust ±0.1 · a animate · , . switch parameter"),
         item("  ◇ root · ◆ intersection (marked automatically)"),
         Line::from(""),
         section(" Session"),
@@ -5637,6 +5699,46 @@ unknown = 42
         // Cycling wraps around.
         app.handle_key(key(KeyCode::Char(',')));
         assert_eq!(app.active_param().unwrap().0, "b");
+    }
+
+    #[test]
+    fn slider_animation_pingpongs() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("a*x+b").expect("add");
+        app.selected = 0;
+        // Stopped: advancing is a no-op (params start at their 1.0 default).
+        app.advance_animation();
+        assert_eq!(app.params.get("a"), Some(&1.0));
+        // 'a' starts the animation.
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(app.animation.is_some());
+        assert_eq!(app.status_note.as_deref(), Some("animating (a stops)"));
+        // 100 ticks: 1.0 + 10.0 would overshoot 10 — it clamps and bounces,
+        // landing on the way back down (9.0 after 100 ticks: 90 up, 10 down).
+        for _ in 0..100 {
+            app.advance_animation();
+        }
+        let v = app.params["a"];
+        assert!((9.0..=10.0).contains(&v), "bounced near 10, got {v}");
+        // Keep ticking: sweeping back down.
+        for _ in 0..50 {
+            app.advance_animation();
+        }
+        assert!(app.params["a"] < v, "sweeping back down");
+        // 'a' stops it; advancing is a no-op again.
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(app.animation.is_none());
+        let stopped = app.params["a"];
+        app.advance_animation();
+        assert_eq!(app.params["a"], stopped);
+        // No parameter -> no animation, with a status note.
+        let mut app2 = App::default();
+        app2.delete_last();
+        app2.add_expression("y=x").expect("add");
+        app2.toggle_animation();
+        assert!(app2.animation.is_none());
+        assert_eq!(app2.status_note.as_deref(), Some("no parameter to animate"));
     }
 
     #[test]
