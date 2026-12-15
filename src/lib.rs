@@ -140,7 +140,7 @@ pub const CURVE_COLORS: [Color; 6] = [
 const GRID_COLOR: Color = Color::Rgb(49, 50, 68); // surface0 #313244
 const AXIS_COLOR: Color = Color::Rgb(108, 112, 134); // overlay0  #6c7086
 const LABEL_COLOR: Color = Color::Rgb(166, 173, 200); // subtext0  #a6adc8
-const BORDER_COLOR: Color = Color::Rgb(69, 71, 90); // surface1  #45475a
+const BORDER_COLOR: Color = Color::Rgb(108, 112, 134); // overlay0  #6c7086
 const TRACE_LABEL_COLOR: Color = Color::Rgb(205, 214, 244); // text  #cdd6f4
 const ERROR_COLOR: Color = Color::Rgb(243, 139, 168); // red       #f38ba8
 const TEXT_COLOR: Color = Color::Rgb(205, 214, 244); // text      #cdd6f4
@@ -1307,11 +1307,32 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
     } else {
-        let hints = " i add · e edit · v hide · d delete · Tab select · h help · q quit ";
-        let mut spans = vec![Span::styled(hints, Style::default().fg(DIM_TEXT))];
+        // Key hints: keycaps in the accent color, descriptions dim.
+        let keys = [
+            ("i", "add"),
+            ("e", "edit"),
+            ("v", "hide"),
+            ("d", "delete"),
+            ("Tab", "select"),
+            ("h", "help"),
+            ("q", "quit"),
+        ];
+        let mut spans = vec![Span::raw(" ")];
+        let mut hint_len = 1usize;
+        for (i, (key, action)) in keys.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(DIM_TEXT)));
+                hint_len += 3;
+            }
+            spans.push(Span::styled(*key, Style::default().fg(ACCENT_COLOR)));
+            spans.push(Span::styled(
+                format!(" {action}"),
+                Style::default().fg(DIM_TEXT),
+            ));
+            hint_len += key.chars().count() + 1 + action.chars().count();
+        }
         // Mouse hints only when there is room (never wrap the bar).
         let mouse = " hover trace · wheel zoom ";
-        let hint_len = hints.chars().count();
         let mouse_len = mouse.chars().count();
         if area.width as usize >= hint_len + mouse_len + 4 {
             let pad = area.width as usize - hint_len - mouse_len;
