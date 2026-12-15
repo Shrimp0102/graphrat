@@ -40,9 +40,9 @@ pub struct Viewport {
     pub y_max: f64,
 }
 
-impl Viewport {
+impl Default for Viewport {
     /// Default view: roughly `[-10, 10]` on both axes.
-    pub fn default() -> Self {
+    fn default() -> Self {
         Self {
             x_min: -10.0,
             x_max: 10.0,
@@ -50,7 +50,9 @@ impl Viewport {
             y_max: 10.0,
         }
     }
+}
 
+impl Viewport {
     pub fn x_span(&self) -> f64 {
         self.x_max - self.x_min
     }
@@ -335,26 +337,17 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
 
 /// Clip a world-space segment to the viewport rectangle (Liang–Barsky).
 /// Returns the clipped endpoints, or `None` if the segment is fully outside.
-fn clip_segment(
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-    x_min: f64,
-    x_max: f64,
-    y_min: f64,
-    y_max: f64,
-) -> Option<(f64, f64, f64, f64)> {
+fn clip_segment(x1: f64, y1: f64, x2: f64, y2: f64, vp: &Viewport) -> Option<(f64, f64, f64, f64)> {
     let dx = x2 - x1;
     let dy = y2 - y1;
     let mut t0 = 0.0f64;
     let mut t1 = 1.0f64;
     // (p, q) pairs for the four clip edges: p*t <= q form.
     for (p, q) in [
-        (-dx, x1 - x_min),
-        (dx, x_max - x1),
-        (-dy, y1 - y_min),
-        (dy, y_max - y1),
+        (-dx, x1 - vp.x_min),
+        (dx, vp.x_max - x1),
+        (-dy, y1 - vp.y_min),
+        (dy, vp.y_max - y1),
     ] {
         if p == 0.0 {
             if q < 0.0 {
@@ -456,7 +449,7 @@ fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
                     if let Some((px, py)) = prev {
                         let clipped =
                             if y.is_finite() && py.is_finite() && (y - py).abs() < jump_limit {
-                                clip_segment(px, py, x, y, vp.x_min, vp.x_max, vp.y_min, vp.y_max)
+                                clip_segment(px, py, x, y, vp)
                             } else {
                                 None
                             };
@@ -774,16 +767,20 @@ mod tests {
 
     #[test]
     fn clip_segment_clips_to_view() {
+        let vp = Viewport {
+            x_min: -10.0,
+            x_max: 10.0,
+            y_min: -10.0,
+            y_max: 10.0,
+        };
         // Steep segment crossing the view vertically: clip at y bounds.
-        let clipped = clip_segment(-1.0, -20.0, 1.0, 20.0, -10.0, 10.0, -10.0, 10.0)
-            .expect("segment crosses view");
+        let clipped = clip_segment(-1.0, -20.0, 1.0, 20.0, &vp).expect("segment crosses view");
         assert!((clipped.1 - -10.0).abs() < 1e-9);
         assert!((clipped.3 - 10.0).abs() < 1e-9);
         // Fully outside: None.
-        assert!(clip_segment(0.0, 20.0, 1.0, 30.0, -10.0, 10.0, -10.0, 10.0).is_none());
+        assert!(clip_segment(0.0, 20.0, 1.0, 30.0, &vp).is_none());
         // Fully inside: unchanged.
-        let inside =
-            clip_segment(0.0, 0.0, 1.0, 1.0, -10.0, 10.0, -10.0, 10.0).expect("inside segment");
+        let inside = clip_segment(0.0, 0.0, 1.0, 1.0, &vp).expect("inside segment");
         assert!((inside.0 - 0.0).abs() < 1e-9 && (inside.2 - 1.0).abs() < 1e-9);
     }
 }

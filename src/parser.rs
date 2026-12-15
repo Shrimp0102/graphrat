@@ -47,8 +47,11 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Single-argument math function pointer.
+type MathFn = fn(f64) -> f64;
+
 /// Single-argument functions available to expressions.
-const FUNCTIONS: [(&str, fn(f64) -> f64); 13] = [
+const FUNCTIONS: [(&str, MathFn); 13] = [
     ("sin", f64::sin),
     ("cos", f64::cos),
     ("tan", f64::tan),
@@ -239,11 +242,7 @@ impl Parser {
 
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_prefix()?;
-        loop {
-            let current = match self.peek() {
-                Some(t) => t,
-                None => break,
-            };
+        while let Some(current) = self.peek().cloned() {
             let (lbp, rbp) = match binding_power(&current.kind) {
                 Some(bp) => bp,
                 None => break,
@@ -251,7 +250,7 @@ impl Parser {
             if lbp < min_prec {
                 break;
             }
-            let kind = current.kind.clone();
+            let kind = current.kind;
             self.pos += 1;
             let rhs = self.parse_expr(rbp)?;
             lhs = match kind {
@@ -438,7 +437,7 @@ mod tests {
     }
 
     fn check_err(input: &str) {
-        let err = parse(input).err().expect("expected parse error");
+        let err = parse(input).unwrap_err();
         assert!(!err.message.is_empty());
     }
 
