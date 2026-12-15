@@ -196,7 +196,7 @@ fn scenario_trace() -> (String, String) {
     let inner = plot_inner();
     let x = std::f64::consts::FRAC_PI_2;
     let col = inner.x + app.viewport.world_to_cell_x(inner, x);
-    let y = graphrat::parser::eval(&app.curves[0].expr, x);
+    let y = app.curves[0].point_at(x).expect("explicit").1;
     let row = inner.y + app.viewport.world_to_cell_y(inner, y);
     click(&mut app, col, row);
     (
@@ -252,8 +252,20 @@ fn scenario_wide() -> (String, String) {
     )
 }
 
+fn scenario_m2() -> (String, String) {
+    let mut app = App::default();
+    app.delete_last(); // drop the seeded sin(x)
+    app.add_expression("(cos(t), sin(t))").expect("circle");
+    app.add_expression("r=1+sin(theta)").expect("cardioid");
+    app.add_expression("(2, 3)").expect("point");
+    (
+        "m2 — parametric circle, polar cardioid, point (2, 3)".to_string(),
+        render_ascii(&mut app),
+    )
+}
+
 fn main() {
-    let scenarios: [Scenario; 8] = [
+    let scenarios: [Scenario; 9] = [
         ("default", scenario_default),
         ("zoom", scenario_zoom),
         ("trace", scenario_trace),
@@ -262,6 +274,7 @@ fn main() {
         ("error", scenario_error),
         ("help", scenario_help),
         ("wide", scenario_wide),
+        ("m2", scenario_m2),
     ];
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -278,7 +291,7 @@ fn main() {
         Some("readme") => {
             // Markdown section for README.md: the showcase scenarios.
             for (name, f) in scenarios {
-                if matches!(name, "default" | "trace" | "wide" | "help") {
+                if matches!(name, "default" | "trace" | "wide" | "help" | "m2") {
                     let (title, art) = f();
                     println!("### {title}\n\n```text\n{art}```");
                 }
@@ -297,7 +310,7 @@ fn main() {
             let inner = plot_inner();
             let x = std::f64::consts::FRAC_PI_2;
             let col = inner.x + app.viewport.world_to_cell_x(inner, x);
-            let y = graphrat::parser::eval(&app.curves[0].expr, x);
+            let y = app.curves[0].point_at(x).expect("explicit").1;
             let row = inner.y + app.viewport.world_to_cell_y(inner, y);
             click(&mut app, col, row);
             print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));

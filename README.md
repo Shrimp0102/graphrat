@@ -22,6 +22,9 @@ just rust and a terminal.
   implicit multiplication (`2x`, `3(x+1)`, `(x+1)(x-1)`), right-associative
   `^`, functions (`sin cos tan exp ln log sqrt abs floor ceil asin acos atan`),
   constants (`pi`, `e`), and parse errors surfaced in the status bar.
+- **Curve kinds** — explicit `y = f(x)`, points `(2, 3)`, polar `r = f(theta)`,
+  and parametric `(x(t), y(t))`; points render as labeled markers and snap
+  to the mouse trace. See [Curve types](#curve-types).
 - **Multi-curve plotting** — each expression gets its own Desmos-palette
   color; toggle visibility, edit, delete, and cycle selection from the
   sidebar.
@@ -45,19 +48,33 @@ just rust and a terminal.
   sufficient (and faster) for everything.
 - **Viewport controls** — arrows pan, `+`/`-` zoom (or scroll), `g` resets.
 
+## Curve types
+
+| Form | Example | Notes |
+|---|---|---|
+| explicit | `x^2`, `y = sin(x)` | sampled along the visible x range; `y =` is optional |
+| point | `(2, 3)`, `(pi, e)` | labeled `●` marker; hover snaps to it |
+| polar | `r = cos(2theta)` | `theta` in `[-4pi, 4pi]`; roses, cardioids, lemniscates |
+| parametric | `(cos(t), sin(t))` | `t` in `[-4pi, 4pi]`; circles, spirals, Lissajous |
+
+Variables are scoped per form: `theta` only appears in polar right-hand
+sides, `t` only in parametric components, and tuple points take constants
+(no `x`). `pi` and `e` work everywhere; everything else from the expression
+parser (functions, implicit multiplication, `^`) is available in each form.
+
 ## Demos
 
 Rendered headlessly — these are the actual terminal output of the app, no
 screenshots. Regenerate with `cargo run --example dump -- all` (print every
 scenario) or `cargo run --example dump -- readme` (print this section).
 Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
-`wide`. For a full-color showcase of the theme (24-bit ANSI):
+`wide`, `m2`. For a full-color showcase of the theme (24-bit ANSI):
 `cargo run --example dump -- ansi | less -R`.
 
 ### default — sin(x), x², 1/x in the Desmos palette
 
 ```text
- graphrat v0.2.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.5.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ││────────────────────────▝▙───────10─▐──────────▜▘────────────────────────│
 │ ● x^2                 │││      │      │      │   ▐▖  │      ▐      │  ▗▌   │      │      │      ││
@@ -85,7 +102,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### trace — mouse click near the sin(x) peak snaps to the curve, shows (x, y)
 
 ```text
- graphrat v0.2.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.5.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ││────────────────────────▝▙───────10─▐──────────▜▘────────────────────────│
 │ ● x^2                 │││      │      │      │   ▐▖  │      ▐      │  ▗▌   │      │      │      ││
@@ -113,7 +130,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### help — key + mouse help overlay
 
 ```text
- graphrat v0.2.0   ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
+ graphrat v0.5.0   ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
 ╭ Expressions · 3 ─│────╮╭──────────────────────────────────────────────────────│──────────────────╮
 │ ● sin(x)         │ Navigation───────────────────▝▙───────10─▐──────────▜▘─────│──────────────────│
 │ ● x^2            │  Arrows pan · +/- zoom · g reset view    ▐      │  ▗▌   │  │   │      │      ││
@@ -126,22 +143,22 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 │                  │  drag sweeps the trace · wheel zooms▀▙─2───▛▄▖▀────────────│──────────────────│
 │                  │    ││▙▄▖    │     ▗▄▟▀▀▀▀▀▀▀▙▄▖   │  ▝▛▄▄▄▄▄▟▀▀▀▛▄▄▄▄▄▄▄▄▄▄│▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄│
 │                  │ Expressions▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▙▄▄▄▄▜▀▀──────────▝▀▛▄▄▄▄│▄▄▜▀▘──────────▝▀▛│
-│                  │  y = f(x) in x:  x^2, sin(x), 1/(x-2)▝▀0 │      2       4  │   6      8      ││
-│                  │  funcs sin cos tan exp ln sqrt abs ...-2▌──────────────────│──────────────────│
-│                  │  consts pi e · implicit mul: 2x, 3(x+1) ▙│      │       │  │   │      │      ││
-│                  │  2^3^2 = 2^(3^2)  (^ right-assoc)─────-4▐──────────────────│──────────────────│
-│                  │    │││      │      │      │       │     ▐│      │       │  │   │      │      ││
-│                  │ Press h or Esc to close───────────────-6▐──────────────────│──────────────────│
-│                  │    │││      │      │      │       │     ▝▌      │       │  │   │      │      ││
+│                  │  y = f(x):  x^2, sin(x), 1/(x-2)  -2 ▝▀0 │      2       4  │   6      8      ││
+│                  │  point (a, b):  (2, 3), (pi, e)───────-2▌──────────────────│──────────────────│
+│                  │  polar r = f(theta):  r=cos(2theta)     ▙│      │       │  │   │      │      ││
+│                  │  parametric:  (cos(t), sin(t))────────-4▐──────────────────│──────────────────│
+│                  │  funcs sin cos tan exp ln sqrt abs ...  ▐│      │       │  │   │      │      ││
+│                  │  consts pi e · implicit mul: 2x, 3(x+1)6▐──────────────────│──────────────────│
+│                  │  2^3^2 = 2^(3^2)  (^ right-assoc) │     ▝▌      │       │  │   │      │      ││
 │                  │    ││─────────────────────────────────-8─▌─────────────────│──────────────────│
-│                  │    ││────────────────────────────────-10─▌─────────────────│──────────────────│
+│                  │ Press h or Esc to close──────────────-10─▌─────────────────│──────────────────│
 ╰──────────────────╰────────────────────────────────────────────────────────────╯──────────────────╯
  i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom
 ```
 ### wide — fills a larger terminal: header bar, sidebar, status bar
 
 ```text
- graphrat v0.2.0                                                                                          x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.5.0                                                                                          x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 4 ────────────────╮╭───────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)                        ││───────────────────────────────────▙────────────10──▌──────────────▜▟──────────────────────────────────│
 │ ● x^2                           │││         │         │         │    ▐▖    │         │▌        │    ▗▐▘   │         │         │         ││
@@ -177,6 +194,34 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 │                                 ││───────────────────────────────────────────────-10▐────────────────────────────────────────────────────│
 ╰─────────────────────────────────╯╰───────────────────────────────────────────────────────────────────────────────────────────────────────╯
  i add · e edit · v hide · d delete · Tab select · h help · q quit                                                 hover trace · wheel zoom
+```
+### m2 — parametric circle, polar cardioid, point (2, 3)
+
+```text
+ graphrat v0.5.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
+│ ● (cos(t), sin(t))    ││─────────────────────────────────10──────────────────────────────────────│
+│ ● r=1+sin(theta)      │││      │      │      │       │      │      │       │      │      │      ││
+│ ● (2, 3)              ││──────────────────────────────────8──────────────────────────────────────│
+│ + Add Expression      │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││──────────────────────────────────6──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││──────────────────────────────────4──────────(2, 3)──────────────────────│
+│                       │││      │      │      │       │      │      ●       │      │      │      ││
+│                       ││───────────────────────────────▗▜▀2▀▀▀▀▀▙▖───────────────────────────────│
+│                       │││      │      │      │       │ ▐▄▟▀▀▀▀▀▛▄▌ │       │      │      │      ││
+│                       ││────────────────────────────────▝▀▀▀▀▀▀▀▘────────────────────────────────│
+│                       ││-10    -8     -6     -4      -2   0 ▝      2       4      6      8      ││
+│                       ││─────────────────────────────────-2──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││─────────────────────────────────-4──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││─────────────────────────────────-6──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││─────────────────────────────────-8──────────────────────────────────────│
+│                       ││────────────────────────────────-10──────────────────────────────────────│
+╰───────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
+ i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom
 ```
 
 ## Keys and mouse

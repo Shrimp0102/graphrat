@@ -1,7 +1,7 @@
-//! Expression parser for graphrat (M1).
+//! Expression parser for graphrat (M1 + M2).
 //!
-//! A Pratt (top-down operator precedence) parser producing an AST for
-//! explicit graphing expressions in `x`, with Desmos-style syntax:
+//! A Pratt (top-down operator precedence) parser producing an AST, with
+//! Desmos-style syntax:
 //!
 //! - implicit multiplication: `2x`, `3(x+1)`, `(x+1)(x-1)`, `x sin(x)`
 //! - right-associative `^` with `2^-1` and `-x^2 == -(x^2)` conventions
@@ -9,11 +9,16 @@
 //!   floor ceil asin acos atan
 //! - constants `pi` and `e`; the variable `x`
 //!
+//! Curve forms (M2, [`parse_curve`]): explicit `y = f(x)` (or bare `f(x)`),
+//! points `(a, b)` of constants, polar `r = f(theta)`, and parametric
+//! `(x(t), y(t))` — `theta` is only valid inside polar expressions, `t`
+//! only inside parametric components.
+//!
 //! Implicit multiplication binds at the `*` level, so `x^2x` parses as
 //! `(x^2)*x` (the `^` grabs `2` first because implicit-mul binds looser).
 //!
-//! Evaluation walks the AST (`eval`); NaN/Inf propagate naturally for
-//! asymptotes and undefined values — callers break segments on those.
+//! Evaluation walks the AST (`eval`/`eval_var`); NaN/Inf propagate naturally
+//! for asymptotes and undefined values — callers break segments on those.
 
 use std::fmt;
 
@@ -30,6 +35,20 @@ pub enum Expr {
     Pow(Box<Expr>, Box<Expr>),
     /// Single-argument function call (arity validated at parse time).
     Call(String, Vec<Expr>),
+}
+
+/// What a top-level expression describes (M2). The curve model keys
+/// rendering, tracing, and sampling off this.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Parsed {
+    /// Explicit curve y = f(x), sampled along the visible x range.
+    Explicit(Expr),
+    /// Constant point (a, b), rendered as a labeled marker.
+    Point(Expr, Expr),
+    /// Polar curve r = f(theta), sampled over theta in [-4pi, 4pi].
+    Polar(Expr),
+    /// Parametric curve (x(t), y(t)), sampled over t in [-4pi, 4pi].
+    Parametric(Expr, Expr),
 }
 
 /// Parse failure with a byte position into the input.
@@ -93,6 +112,7 @@ enum TokenKind {
     LParen,
     RParen,
     Comma,
+    Eq,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +186,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             '(' => TokenKind::LParen,
             ')' => TokenKind::RParen,
             ',' => TokenKind::Comma,
+            '=' => TokenKind::Eq,
             _ => {
                 return Err(ParseError {
                     message: format!("unexpected character '{c}'"),
@@ -221,14 +242,18 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     input_len: usize,
+    /// Extra variable names accepted in this context beyond `x`, `pi`, `e`
+    /// (`theta` for polar right-hand sides, `t` for parametric components).
+    allowed: &'static [&'static str],
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>, input_len: usize) -> Self {
+    fn new(tokens: Vec<Token>, input_len: usize, allowed: &'static [&'static str]) -> Self {
         Self {
             tokens,
             pos: 0,
             input_len,
+            allowed,
         }
     }
 
@@ -283,13 +308,21 @@ impl Parser {
                 if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
                     self.parse_call(name, tok.pos)
                 } else {
-                    match name.as_str() {
-                        "x" | "pi" | "e" => Ok(Expr::Var(name)),
-                        _ => Err(ParseError {
-                            message: format!("unknown identifier '{name}' (M1 supports x, pi, e)"),
-                            position: tok.pos,
-                        }),
+                    if name == "x" || name == "pi" || name == "e" {
+                        return Ok(Expr::Var(name));
                     }
+                    if self.allowed.contains(&name.as_str()) {
+                        return Ok(Expr::Var(name));
+                    }
+                    let mut available = "x, pi, e".to_string();
+                    if !self.allowed.is_empty() {
+                        available.push_str(", ");
+                        available.push_str(&self.allowed.join(", "));
+                    }
+                    Err(ParseError {
+                        message: format!("unknown identifier '{name}' (available: {available})"),
+                        position: tok.pos,
+                    })
                 }
             }
             TokenKind::LParen => {
@@ -367,8 +400,19 @@ impl Parser {
     }
 }
 
-/// Parse an expression string into an AST.
+/// Parse an expression string into an AST (explicit `y = f(x)` form only;
+/// use [`parse_curve`] for the full M2 grammar).
 pub fn parse(input: &str) -> Result<Expr, ParseError> {
+    parse_with(tokenize(input)?, &[], input.len())
+}
+
+/// Parse a full top-level expression and classify it (M2):
+///
+/// - `y = f(x)` or bare `f(x)` -> [`Parsed::Explicit`]
+/// - `r = f(theta)`            -> [`Parsed::Polar`]
+/// - `(a, b)` of constants     -> [`Parsed::Point`]
+/// - `(x(t), y(t))` in `t`     -> [`Parsed::Parametric`]
+pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
         return Err(ParseError {
@@ -376,8 +420,134 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
             position: 0,
         });
     }
+
+    // `lhs = rhs` form: `y = f(x)` (explicit) or `r = f(theta)` (polar).
+    if let Some(Token {
+        kind: TokenKind::Ident(lhs),
+        ..
+    }) = tokens.first()
+    {
+        if matches!(
+            tokens.get(1),
+            Some(Token {
+                kind: TokenKind::Eq,
+                ..
+            })
+        ) {
+            let rhs = &tokens[2..];
+            return match lhs.as_str() {
+                "y" => Ok(Parsed::Explicit(parse_with(
+                    rhs.to_vec(),
+                    &[],
+                    input.len(),
+                )?)),
+                "r" => {
+                    let expr = parse_with(rhs.to_vec(), &["theta"], input.len())?;
+                    let mut vars = Vec::new();
+                    collect_vars(&expr, &mut vars);
+                    let bad: Vec<&str> = vars
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|v| !matches!(*v, "theta" | "pi" | "e"))
+                        .collect();
+                    if !bad.is_empty() {
+                        return Err(ParseError {
+                            message: format!(
+                                "polar r = f(theta) takes theta as its variable (found {bad:?})"
+                            ),
+                            position: tokens[0].pos,
+                        });
+                    }
+                    Ok(Parsed::Polar(expr))
+                }
+                other => Err(ParseError {
+                    message: format!(
+                        "unsupported left-hand side '{other}' (use y = for f(x), r = for polar)"
+                    ),
+                    position: tokens[0].pos,
+                }),
+            };
+        }
+    }
+
+    // Parenthesized tuple form: `(a, b)` point or `(x(t), y(t))` parametric.
+    if tokens[0].kind == TokenKind::LParen {
+        // Scan for the first comma at depth 1 and the matching close paren.
+        let mut depth = 1usize; // we are inside the opening paren
+        let mut comma = None;
+        let mut close = None;
+        for (i, tok) in tokens.iter().enumerate().skip(1) {
+            match tok.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                TokenKind::Comma if depth == 1 && comma.is_none() => comma = Some(i),
+                _ => {}
+            }
+        }
+        if let (Some(comma), Some(close)) = (comma, close) {
+            if close + 1 != tokens.len() {
+                return Err(ParseError {
+                    message: "unexpected trailing input".into(),
+                    position: tokens[close + 1].pos,
+                });
+            }
+            let left = parse_with(tokens[1..comma].to_vec(), &["t"], input.len())?;
+            let right = parse_with(tokens[comma + 1..close].to_vec(), &["t"], input.len())?;
+            let mut vars = Vec::new();
+            collect_vars(&left, &mut vars);
+            collect_vars(&right, &mut vars);
+            let has_t = vars.iter().any(|v| v == "t");
+            let bad: Vec<&str> = vars
+                .iter()
+                .map(String::as_str)
+                .filter(|v| !matches!(*v, "t" | "pi" | "e"))
+                .collect();
+            if !bad.is_empty() {
+                let msg = if bad.contains(&"x") {
+                    "point (a, b) takes constants (no x); parametric uses t in both parts"
+                } else {
+                    "tuple parts must be constants or use t"
+                };
+                return Err(ParseError {
+                    message: msg.into(),
+                    position: 0,
+                });
+            }
+            return Ok(if has_t {
+                Parsed::Parametric(left, right)
+            } else {
+                Parsed::Point(left, right)
+            });
+        }
+    }
+
+    // Bare explicit expression: f(x).
+    Ok(Parsed::Explicit(parse_with(tokens, &[], input.len())?))
+}
+
+/// Parse a token slice as one complete expression (nothing trailing), with
+/// `allowed` extra variable names for this context. Implicit multiplication
+/// is inserted here, so slices work standalone. `input_len` anchors the
+/// position reported for end-of-input errors.
+fn parse_with(
+    tokens: Vec<Token>,
+    allowed: &'static [&'static str],
+    input_len: usize,
+) -> Result<Expr, ParseError> {
+    if tokens.is_empty() {
+        return Err(ParseError {
+            message: "empty expression".into(),
+            position: 0,
+        });
+    }
     let tokens = with_implicit_multiplication(tokens);
-    let mut parser = Parser::new(tokens, input.len());
+    let mut parser = Parser::new(tokens, input_len, allowed);
     let expr = parser.parse_expr(0)?;
     if parser.pos < parser.tokens.len() {
         return Err(ParseError {
@@ -388,32 +558,55 @@ pub fn parse(input: &str) -> Result<Expr, ParseError> {
     Ok(expr)
 }
 
-/// Evaluate a parsed expression at `x`. NaN/Inf propagate for undefined
-/// values (asymptotes, domain errors); callers break curve segments there.
-pub fn eval(expr: &Expr, x: f64) -> f64 {
+/// Collect every variable name in `expr` (for curve-form validation:
+/// points take constants, polar takes theta, parametric takes t).
+fn collect_vars(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Num(_) => {}
+        Expr::Var(name) => out.push(name.clone()),
+        Expr::Neg(a) => collect_vars(a, out),
+        Expr::Call(_, args) => {
+            for a in args {
+                collect_vars(a, out);
+            }
+        }
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => {
+            collect_vars(a, out);
+            collect_vars(b, out);
+        }
+    }
+}
+
+/// Evaluate `expr` substituting variable `name` for `value`; `pi`/`e`
+/// resolve as constants, any other name is NaN. NaN/Inf propagate for
+/// undefined values (asymptotes, domain errors) — callers break segments.
+pub fn eval_var(expr: &Expr, name: &str, value: f64) -> f64 {
     match expr {
         Expr::Num(n) => *n,
-        Expr::Var(name) => match name.as_str() {
-            "x" => x,
-            "pi" => std::f64::consts::PI,
-            "e" => std::f64::consts::E,
-            _ => f64::NAN, // unreachable: validated at parse time
-        },
-        Expr::Neg(a) => -eval(a, x),
-        Expr::Add(a, b) => eval(a, x) + eval(b, x),
-        Expr::Sub(a, b) => eval(a, x) - eval(b, x),
-        Expr::Mul(a, b) => eval(a, x) * eval(b, x),
-        Expr::Div(a, b) => eval(a, x) / eval(b, x),
-        Expr::Pow(a, b) => eval(a, x).powf(eval(b, x)),
-        Expr::Call(name, args) => {
-            let v = eval(&args[0], x);
+        Expr::Var(n) if n == name => value,
+        Expr::Var(n) if n == "pi" => std::f64::consts::PI,
+        Expr::Var(n) if n == "e" => std::f64::consts::E,
+        Expr::Var(_) => f64::NAN, // unreachable: validated at parse time
+        Expr::Neg(a) => -eval_var(a, name, value),
+        Expr::Add(a, b) => eval_var(a, name, value) + eval_var(b, name, value),
+        Expr::Sub(a, b) => eval_var(a, name, value) - eval_var(b, name, value),
+        Expr::Mul(a, b) => eval_var(a, name, value) * eval_var(b, name, value),
+        Expr::Div(a, b) => eval_var(a, name, value) / eval_var(b, name, value),
+        Expr::Pow(a, b) => eval_var(a, name, value).powf(eval_var(b, name, value)),
+        Expr::Call(fname, args) => {
+            let v = eval_var(&args[0], name, value);
             FUNCTIONS
                 .iter()
-                .find(|(n, _)| *n == name.as_str())
+                .find(|(n, _)| *n == fname.as_str())
                 .map(|(_, f)| f(v))
                 .unwrap_or(f64::NAN)
         }
     }
+}
+
+/// Evaluate a parsed expression at `x` (the explicit-curve variable).
+pub fn eval(expr: &Expr, x: f64) -> f64 {
+    eval_var(expr, "x", x)
 }
 
 #[cfg(test)]
@@ -594,7 +787,7 @@ mod tests {
             "sin",      // bare function name -> unknown identifier
             "foo(x)",   // unknown function
             "foo",      // unknown identifier
-            "y",        // only x supported in M1
+            "y",        // bare y is not a variable (use y = f(x))
             "(x+1",     // missing closing paren
             "x+)",      // stray closing paren
             "sin()",    // empty argument list
@@ -634,5 +827,118 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("unexpected end of input"), "{text}");
         assert!(text.contains("position 2"), "{text}");
+    }
+
+    // ---- M2: curve forms (parse_curve) ----
+
+    fn curve(input: &str) -> Parsed {
+        parse_curve(input).unwrap_or_else(|e| panic!("parse_curve '{input}' failed: {e}"))
+    }
+
+    #[test]
+    fn explicit_forms() {
+        // Bare f(x) and y = f(x) both parse as Explicit, identically.
+        assert_eq!(curve("x^2"), Parsed::Explicit(parse_ok("x^2")));
+        assert_eq!(curve("y=x^2"), Parsed::Explicit(parse_ok("x^2")));
+        assert_eq!(curve(" y = sin(x) "), Parsed::Explicit(parse_ok("sin(x)")));
+        // The y-prefix accepts everything bare does.
+        assert_eq!(curve("y=1/x"), Parsed::Explicit(parse_ok("1/x")));
+    }
+
+    #[test]
+    fn polar_forms() {
+        let Parsed::Polar(expr) = curve("r=cos(theta)") else {
+            panic!("expected polar")
+        };
+        assert_eq!(
+            expr,
+            Expr::Call("cos".into(), vec![Expr::Var("theta".into())])
+        );
+        // theta works through arithmetic and implicit multiplication.
+        let Parsed::Polar(expr) = curve("r = 2theta + pi") else {
+            panic!("expected polar")
+        };
+        let th = std::f64::consts::FRAC_PI_2;
+        let got = eval_var(&expr, "theta", th);
+        assert!((got - (2.0 * th + std::f64::consts::PI)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn point_forms() {
+        assert_eq!(
+            curve("(2, 3)"),
+            Parsed::Point(Expr::Num(2.0), Expr::Num(3.0))
+        );
+        assert_eq!(
+            curve("(pi, -e)"),
+            Parsed::Point(
+                Expr::Var("pi".into()),
+                Expr::Neg(Box::new(Expr::Var("e".into())))
+            )
+        );
+        // Expressions over constants are fine.
+        let Parsed::Point(a, b) = curve("(1+1, 2*3)") else {
+            panic!("expected point")
+        };
+        assert_eq!(eval(&a, 0.0), 2.0);
+        assert_eq!(eval(&b, 0.0), 6.0);
+    }
+
+    #[test]
+    fn parametric_forms() {
+        // The M2 acceptance curve: a circle.
+        let Parsed::Parametric(x, y) = curve("(cos(t), sin(t))") else {
+            panic!("expected parametric")
+        };
+        assert_eq!(x, Expr::Call("cos".into(), vec![Expr::Var("t".into())]));
+        assert_eq!(y, Expr::Call("sin".into(), vec![Expr::Var("t".into())]));
+        // One side may be constant while the other is in t.
+        assert!(matches!(curve("(2, t)"), Parsed::Parametric(_, _)));
+        // Polynomial parametric works too.
+        let Parsed::Parametric(x, y) = curve("(t, t^2)") else {
+            panic!("expected parametric")
+        };
+        assert_eq!(eval_var(&x, "t", 2.5), 2.5);
+        assert_eq!(eval_var(&y, "t", 2.5), 6.25);
+    }
+
+    #[test]
+    fn curve_form_errors() {
+        let bad = [
+            "(x, 2)",     // x is not allowed in tuples
+            "(2, x)",     // ditto
+            "(2, theta)", // theta is polar-only
+            "r=x",        // x is not a polar variable
+            "r=t",        // t is not a polar variable
+            "y=theta",    // theta is not an explicit variable
+            "y=2t",       // t is not an explicit variable
+            "z=1",        // unsupported lhs
+            "r =",        // empty rhs
+            "(1, 2, 3)",  // three parts
+            "(1,2)x",     // trailing input after tuple
+        ];
+        for input in bad {
+            let err = parse_curve(input).unwrap_err();
+            assert!(!err.message.is_empty(), "'{input}': empty error message");
+        }
+    }
+
+    #[test]
+    fn bare_paren_expression_still_explicit() {
+        // (x+1)(x-1) has no comma: implicit multiplication, not a tuple.
+        assert!(matches!(curve("(x+1)(x-1)"), Parsed::Explicit(_)));
+        // (2) is just a parenthesized number.
+        assert!(matches!(curve("(2)"), Parsed::Explicit(_)));
+    }
+
+    #[test]
+    fn eval_var_substitutes_named_variables() {
+        let Parsed::Polar(expr) = curve("r=cos(theta)") else {
+            panic!("expected polar")
+        };
+        assert!((eval_var(&expr, "theta", 0.0) - 1.0).abs() < 1e-12);
+        assert!(eval_var(&expr, "theta", std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        // eval() is eval_var with "x".
+        assert_eq!(eval(&parse_ok("x+1"), 2.0), 3.0);
     }
 }

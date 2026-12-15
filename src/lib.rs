@@ -7,8 +7,6 @@
 
 pub mod parser;
 
-use parser::Expr;
-
 use std::collections::BTreeMap;
 
 use ratatui::{
@@ -113,13 +111,46 @@ impl Viewport {
     }
 }
 
-/// A plotted expression.
+/// A plotted expression: source text, classified curve form (M2), palette
+/// color, and visibility.
 #[derive(Debug, Clone)]
 pub struct Curve {
     pub input: String,
-    pub expr: Expr,
+    pub kind: parser::Parsed,
     pub color: Color,
     pub visible: bool,
+}
+
+impl Curve {
+    /// World-space point at parameter `v`: explicit y = f(v); polar
+    /// r = f(v) becomes (r cos v, r sin v); parametric is (x(v), y(v)).
+    /// `None` for point curves (they have no parameter).
+    pub fn point_at(&self, v: f64) -> Option<(f64, f64)> {
+        match &self.kind {
+            parser::Parsed::Explicit(expr) => Some((v, parser::eval(expr, v))),
+            parser::Parsed::Polar(expr) => {
+                let r = parser::eval_var(expr, "theta", v);
+                Some((r * v.cos(), r * v.sin()))
+            }
+            parser::Parsed::Parametric(xe, ye) => {
+                Some((parser::eval_var(xe, "t", v), parser::eval_var(ye, "t", v)))
+            }
+            parser::Parsed::Point(..) => None,
+        }
+    }
+
+    /// Constant coordinates of a point curve, if this is one and they are
+    /// finite.
+    pub fn as_point(&self) -> Option<(f64, f64)> {
+        match &self.kind {
+            parser::Parsed::Point(px, py) => {
+                let x = parser::eval(px, 0.0);
+                let y = parser::eval(py, 0.0);
+                (x.is_finite() && y.is_finite()).then_some((x, y))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// UI accent — Mocha blue; also the first color in the curve cycle.
@@ -469,11 +500,11 @@ impl App {
     /// Parse `input` and add it as a new curve. Returns the parse error
     /// message on failure (state unchanged).
     pub fn add_expression(&mut self, input: &str) -> Result<(), String> {
-        let expr = parser::parse(input).map_err(|e| e.to_string())?;
+        let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
         let color = CURVE_COLORS[self.curves.len() % CURVE_COLORS.len()];
         self.curves.push(Curve {
             input: input.to_string(),
-            expr,
+            kind,
             color,
             visible: true,
         });
@@ -497,11 +528,11 @@ impl App {
 
     /// Replace the expression of the curve at `idx` (keeps color and slot).
     pub fn replace_expression(&mut self, idx: usize, input: &str) -> Result<(), String> {
-        let expr = parser::parse(input).map_err(|e| e.to_string())?;
+        let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
         match self.curves.get_mut(idx) {
             Some(c) => {
                 c.input = input.to_string();
-                c.expr = expr;
+                c.kind = kind;
                 self.last_error = None;
                 Ok(())
             }
@@ -696,8 +727,10 @@ impl App {
         (inner.width >= 2 && inner.height >= 2).then_some(inner)
     }
 
-    /// Snap the trace to the visible curve nearest the cursor (within ~2
-    /// cells vertically); clear it when nothing is close.
+    /// Snap the trace to the visible curve nearest the cursor: explicit
+    /// curves by vertical distance, point curves by cell distance (within
+    /// ~2 cells); clear it when nothing is close. Polar/parametric curves
+    /// don't snap (no cursor-x correspondence).
     fn update_trace(&mut self, col: u16, row: u16) {
         let Some(inner) = self.plot_inner() else {
             return;
@@ -712,25 +745,40 @@ impl App {
         let (wx, wy) = self
             .viewport
             .cell_to_world(inner, col - inner.x, row - inner.y);
-        let mut best: Option<(usize, f64)> = None;
+        let mut best: Option<(usize, f64, (f64, f64))> = None;
         for (i, c) in self.curves.iter().enumerate() {
             if !c.visible {
                 continue;
             }
-            let y = parser::eval(&c.expr, wx);
-            if !y.is_finite() {
-                continue;
-            }
-            let d = (y - wy).abs() * f64::from(inner.height) / self.viewport.y_span();
-            if best.is_none_or(|(_, bd)| d < bd) {
-                best = Some((i, d));
+            match &c.kind {
+                parser::Parsed::Explicit(expr) => {
+                    let y = parser::eval(expr, wx);
+                    if !y.is_finite() {
+                        continue;
+                    }
+                    let d = (y - wy).abs() * f64::from(inner.height) / self.viewport.y_span();
+                    if best.is_none_or(|(_, bd, _)| d < bd) {
+                        best = Some((i, d, (wx, y)));
+                    }
+                }
+                parser::Parsed::Point(..) => {
+                    let Some((ax, ay)) = c.as_point() else {
+                        continue;
+                    };
+                    let pc = self.viewport.world_to_cell_x(inner, ax);
+                    let pr = self.viewport.world_to_cell_y(inner, ay);
+                    let dx = f64::from(pc) - f64::from(col - inner.x);
+                    let dy = f64::from(pr) - f64::from(row - inner.y);
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if best.is_none_or(|(_, bd, _)| d < bd) {
+                        best = Some((i, d, (ax, ay)));
+                    }
+                }
+                parser::Parsed::Polar(..) | parser::Parsed::Parametric(..) => {}
             }
         }
         match best {
-            Some((i, d)) if d <= 2.0 => {
-                let y = parser::eval(&self.curves[i].expr, wx);
-                self.trace = Some((i, wx, y));
-            }
+            Some((i, d, point)) if d <= 2.0 => self.trace = Some((i, point.0, point.1)),
             _ => self.trace = None,
         }
     }
@@ -1026,36 +1074,90 @@ fn block_glyph(mask: u8) -> char {
     }
 }
 
-/// Plot every visible curve with solid block glyphs (no braille): sample
-/// along x, clip segments to the viewport, break at asymptote-sized jumps,
-/// and rasterize each segment into per-cell quadrant coverage.
+/// Parameter range for polar/parametric curves: theta, t in [-4pi, 4pi].
+const PARAM_RANGE: f64 = 4.0 * std::f64::consts::PI;
+/// Samples along the parameter for polar/parametric curves.
+const PARAM_SAMPLES: usize = 1440;
+
+/// Rasterize a series of world-space points into `buf`: clip each segment,
+/// break at non-finite values and asymptote-sized jumps, and paint the
+/// per-cell quadrant coverage with solid block glyphs.
+fn rasterize_series(
+    buf: &mut Buffer,
+    inner: Rect,
+    vp: &Viewport,
+    color: Color,
+    points: impl Iterator<Item = (f64, f64)>,
+) {
+    let jump_limit = vp.y_span(); // more than one screen height
+    let mut coverage: BTreeMap<(u16, u16), u8> = BTreeMap::new();
+    let mut prev: Option<(f64, f64)> = None;
+    for (x, y) in points {
+        if let Some((px, py)) = prev {
+            let clipped = if y.is_finite() && py.is_finite() && (y - py).abs() < jump_limit {
+                clip_segment(px, py, x, y, vp)
+            } else {
+                None
+            };
+            if let Some((cx1, cy1, cx2, cy2)) = clipped {
+                rasterize_segment(&mut coverage, vp, cx1, cy1, cx2, cy2, inner);
+            }
+        }
+        prev = Some((x, y));
+    }
+    let style = Style::default().fg(color);
+    for (&(col, row), &mask) in &coverage {
+        if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
+            cell.set_char(block_glyph(mask));
+            paint_cell(cell, style);
+        }
+    }
+}
+
+/// Plot every visible curve into `buf` within the plot area `inner`:
+/// explicit curves sample along x, polar/parametric curves sample over
+/// theta, t in [-4pi, 4pi], and points render as labeled markers.
 fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
     let vp = &app.viewport;
-    let samples = usize::from(inner.width) * 3;
-    let jump_limit = vp.y_span();
+    let x_samples = usize::from(inner.width) * 3;
     for curve in app.curves.iter().filter(|c| c.visible) {
-        let mut coverage: BTreeMap<(u16, u16), u8> = BTreeMap::new();
-        let mut prev: Option<(f64, f64)> = None;
-        for i in 0..=samples {
-            let x = vp.x_min + vp.x_span() * (i as f64) / (samples as f64);
-            let y = parser::eval(&curve.expr, x);
-            if let Some((px, py)) = prev {
-                let clipped = if y.is_finite() && py.is_finite() && (y - py).abs() < jump_limit {
-                    clip_segment(px, py, x, y, vp)
-                } else {
-                    None
-                };
-                if let Some((cx1, cy1, cx2, cy2)) = clipped {
-                    rasterize_segment(&mut coverage, vp, cx1, cy1, cx2, cy2, inner);
+        match &curve.kind {
+            parser::Parsed::Point(..) => {
+                if let Some((x, y)) = curve.as_point() {
+                    let text = format!("({}, {})", fmt_num(x), fmt_num(y));
+                    let marker = DotLabel {
+                        x,
+                        y,
+                        dot: Style::default().fg(curve.color).bg(app.theme.canvas()),
+                        text: &text,
+                        label: Style::default()
+                            .fg(curve.color)
+                            .bg(app.theme.canvas())
+                            .add_modifier(Modifier::BOLD),
+                    };
+                    draw_dot_label(buf, inner, vp, &marker);
                 }
             }
-            prev = Some((x, y));
-        }
-        let style = Style::default().fg(curve.color);
-        for (&(col, row), &mask) in &coverage {
-            if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
-                cell.set_char(block_glyph(mask));
-                paint_cell(cell, style);
+            kind => {
+                let points: Box<dyn Iterator<Item = (f64, f64)>> = match kind {
+                    parser::Parsed::Explicit(expr) => Box::new((0..=x_samples).map(|i| {
+                        let x = vp.x_min + vp.x_span() * (i as f64) / (x_samples as f64);
+                        (x, parser::eval(expr, x))
+                    })),
+                    parser::Parsed::Polar(expr) => Box::new((0..=PARAM_SAMPLES).map(|i| {
+                        let th =
+                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                        let r = parser::eval_var(expr, "theta", th);
+                        (r * th.cos(), r * th.sin())
+                    })),
+                    parser::Parsed::Parametric(xe, ye) => Box::new((0..=PARAM_SAMPLES).map(|i| {
+                        let t =
+                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                        (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t))
+                    })),
+                    parser::Parsed::Point(..) => unreachable!("handled above"),
+                };
+                rasterize_series(buf, inner, vp, curve.color, points);
             }
         }
     }
@@ -1221,6 +1323,44 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
     }
 }
 
+/// A filled-dot marker with a coordinate label at a world position —
+/// shared by the mouse trace and point curves.
+struct DotLabel<'a> {
+    x: f64,
+    y: f64,
+    dot: Style,
+    text: &'a str,
+    label: Style,
+}
+
+/// Draw a [`DotLabel`]: filled dot at the world position, label preferred
+/// upper-right of the dot, flipped to fit.
+fn draw_dot_label(buf: &mut Buffer, inner: Rect, vp: &Viewport, m: &DotLabel<'_>) {
+    let col = vp.world_to_cell_x(inner, m.x);
+    let row = vp.world_to_cell_y(inner, m.y);
+    if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
+        cell.set_char('●');
+        paint_cell(cell, m.dot);
+    }
+    let tw = m.text.chars().count() as u16;
+    let lx = if col + 2 + tw <= inner.width {
+        col + 2
+    } else {
+        col.saturating_sub(tw + 1)
+    };
+    let ly = row.saturating_sub(1);
+    for (i, ch) in m.text.chars().enumerate() {
+        let cx = lx + i as u16;
+        if cx >= inner.width {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((inner.x + cx, inner.y + ly)) {
+            cell.set_char(ch);
+            paint_cell(cell, m.label);
+        }
+    }
+}
+
 /// Draw the mouse trace point: a filled dot on the curve plus its coordinates.
 fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
     let Some((idx, x, y)) = app.trace else {
@@ -1229,37 +1369,18 @@ fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
     let Some(curve) = app.curves.get(idx).filter(|c| c.visible) else {
         return;
     };
-    let vp = &app.viewport;
-    let col = vp.world_to_cell_x(inner, x);
-    let row = vp.world_to_cell_y(inner, y);
-    let style = Style::default().fg(curve.color).bg(app.theme.canvas());
-    if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
-        cell.set_char('●');
-        paint_cell(cell, style);
-    }
-    // Coordinate label, preferred upper-right of the dot, flipped to fit.
     let text = format!("({}, {})", fmt_num(x), fmt_num(y));
-    let tw = text.chars().count() as u16;
-    let lx = if col + 2 + tw <= inner.width {
-        col + 2
-    } else {
-        col.saturating_sub(tw + 1)
+    let marker = DotLabel {
+        x,
+        y,
+        dot: Style::default().fg(curve.color).bg(app.theme.canvas()),
+        text: &text,
+        label: Style::default()
+            .fg(TRACE_LABEL_COLOR)
+            .bg(app.theme.canvas())
+            .add_modifier(Modifier::BOLD),
     };
-    let ly = row.saturating_sub(1);
-    let label_style = Style::default()
-        .fg(TRACE_LABEL_COLOR)
-        .bg(app.theme.canvas())
-        .add_modifier(Modifier::BOLD);
-    for (i, ch) in text.chars().enumerate() {
-        let cx = lx + i as u16;
-        if cx >= inner.width {
-            break;
-        }
-        if let Some(cell) = buf.cell_mut((inner.x + cx, inner.y + ly)) {
-            cell.set_char(ch);
-            paint_cell(cell, label_style);
-        }
-    }
+    draw_dot_label(buf, inner, &app.viewport, &marker);
 }
 
 /// Compact number formatting for trace labels: up to 3 decimals with
@@ -1397,7 +1518,10 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  drag sweeps the trace · wheel zooms"),
         Line::from(""),
         section(" Expressions"),
-        item("  y = f(x) in x:  x^2, sin(x), 1/(x-2)"),
+        item("  y = f(x):  x^2, sin(x), 1/(x-2)"),
+        item("  point (a, b):  (2, 3), (pi, e)"),
+        item("  polar r = f(theta):  r=cos(2theta)"),
+        item("  parametric:  (cos(t), sin(t))"),
         item("  funcs sin cos tan exp ln sqrt abs ..."),
         item("  consts pi e · implicit mul: 2x, 3(x+1)"),
         item("  2^3^2 = 2^(3^2)  (^ right-assoc)"),
@@ -1605,7 +1729,7 @@ mod tests {
         let mut app = App::default();
         app.add_expression("2x").expect("valid");
         let curve = app.curves.last().expect("curve");
-        let y = parser::eval(&curve.expr, 3.0);
+        let y = curve.point_at(3.0).expect("explicit curve").1;
         assert!((y - 6.0).abs() < 1e-9);
         // Color cycle wraps after 6 curves.
         let mut app2 = App::default();
@@ -1775,7 +1899,7 @@ mod tests {
                                                         // "Click" on the sin curve near x = 1.
         let inner = compute_layout(Rect::new(0, 0, 100, 24)).plot_inner;
         let col = inner.x + app.viewport.world_to_cell_x(inner, 1.0);
-        let y = parser::eval(&app.curves[0].expr, 1.0);
+        let y = app.curves[0].point_at(1.0).expect("explicit curve").1;
         let row = inner.y + app.viewport.world_to_cell_y(inner, y);
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Moved,
@@ -2047,5 +2171,99 @@ unknown = 42
         assert_eq!(config::parse("[other]\nx = 1\n").unwrap(), Theme::default());
         assert!(config::parse("[theme]\ntransparent = \"yes\"\n").is_err());
         assert!(config::parse("not toml {{{\n").is_err());
+    }
+
+    // ---- M2: curve kinds (points, polar, parametric) ----
+
+    /// Render `input` alone (no demo curve) and return the buffer plus the
+    /// plot's inner rect.
+    fn render_single(input: &str, w: u16, h: u16) -> (Buffer, Rect) {
+        let mut app = App::default();
+        app.delete_last(); // drop the seeded sin(x)
+        app.add_expression(input).expect("valid input");
+        let buf = render_to_buffer(&mut app, w, h);
+        let inner = compute_layout(Rect::new(0, 0, w, h)).plot_inner;
+        (buf, inner)
+    }
+
+    #[test]
+    fn y_equals_and_r_equals_inputs_parse() {
+        let mut app = App::default(); // seeds sin(x)
+        app.add_expression("y=x^2").expect("y prefix");
+        app.add_expression("r=cos(theta)").expect("polar");
+        assert!(matches!(app.curves[1].kind, parser::Parsed::Explicit(_)));
+        assert!(matches!(app.curves[2].kind, parser::Parsed::Polar(_)));
+        assert!((app.curves[1].point_at(3.0).unwrap().1 - 9.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn point_at_maps_polar_and_parametric() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("r=2").expect("polar");
+        let (x, y) = app.curves[0].point_at(0.0).unwrap();
+        assert!((x - 2.0).abs() < 1e-12 && y.abs() < 1e-12); // (2, 0) at theta 0
+        app.add_expression("(cos(t), sin(t))").expect("parametric");
+        let (x, y) = app.curves[1].point_at(std::f64::consts::FRAC_PI_2).unwrap();
+        assert!(x.abs() < 1e-12 && (y - 1.0).abs() < 1e-12); // (0, 1) at t pi/2
+        app.add_expression("(2, 3)").expect("point");
+        assert!(app.curves[2].point_at(0.0).is_none()); // points have no parameter
+    }
+
+    /// Assert the four cardinal points of the unit circle are painted in
+    /// the first curve color.
+    fn assert_unit_circle_painted(buf: &Buffer, inner: Rect, vp: &Viewport) {
+        for (wx, wy) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+            let col = inner.x + vp.world_to_cell_x(inner, wx);
+            let row = inner.y + vp.world_to_cell_y(inner, wy);
+            let cell = buf.cell((col, row)).expect("cell in bounds");
+            assert_eq!(cell.fg, CURVE_COLORS[0], "circle missing at ({wx}, {wy})");
+        }
+    }
+
+    #[test]
+    fn parametric_circle_renders() {
+        // M2 acceptance: (cos(t), sin(t)) renders a circle.
+        let (buf, inner) = render_single("(cos(t), sin(t))", 60, 24);
+        assert_unit_circle_painted(&buf, inner, &App::default().viewport);
+    }
+
+    #[test]
+    fn polar_circle_renders() {
+        // r=1 is the unit circle: same cardinal-point check.
+        let (buf, inner) = render_single("r=1", 60, 24);
+        assert_unit_circle_painted(&buf, inner, &App::default().viewport);
+    }
+
+    #[test]
+    fn point_curve_renders_marker_and_label() {
+        let (buf, inner) = render_single("(2, 3)", 60, 24);
+        let vp = &App::default().viewport;
+        let col = inner.x + vp.world_to_cell_x(inner, 2.0);
+        let row = inner.y + vp.world_to_cell_y(inner, 3.0);
+        let cell = buf.cell((col, row)).expect("cell in bounds");
+        assert_eq!(cell.symbol(), "●");
+        assert_eq!(cell.fg, CURVE_COLORS[0]);
+        // Label "(2, 3)" sits upper-right of the dot.
+        let label = buf.cell((col + 2, row - 1)).expect("label cell");
+        assert_eq!(label.symbol(), "(");
+    }
+
+    #[test]
+    fn trace_snaps_to_point() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("(2, 3)").expect("point");
+        let _buf = render_to_buffer(&mut app, 60, 24);
+        let inner = compute_layout(Rect::new(0, 0, 60, 24)).plot_inner;
+        let col = inner.x + app.viewport.world_to_cell_x(inner, 2.0);
+        let row = inner.y + app.viewport.world_to_cell_y(inner, 3.0);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.trace, Some((0, 2.0, 3.0)));
     }
 }
