@@ -137,6 +137,10 @@ pub struct App {
     pub viewport: Viewport,
     pub help_visible: bool,
     pub curves: Vec<Curve>,
+    /// Index of the selected curve (clamped when used).
+    pub selected: usize,
+    /// Curve being edited, if any (`None` = adding a new expression).
+    pub editing: Option<usize>,
     /// True while the user is typing an expression in the status bar.
     pub input_mode: bool,
     pub input_buffer: String,
@@ -150,6 +154,8 @@ impl Default for App {
             viewport: Viewport::default(),
             help_visible: false,
             curves: Vec::new(),
+            selected: 0,
+            editing: None,
             input_mode: false,
             input_buffer: String::new(),
             last_error: None,
@@ -186,6 +192,29 @@ impl App {
         self.curves.pop()
     }
 
+    /// Index of the selected curve, or `None` when there are no curves.
+    pub fn selected_idx(&self) -> Option<usize> {
+        if self.curves.is_empty() {
+            None
+        } else {
+            Some(self.selected.min(self.curves.len() - 1))
+        }
+    }
+
+    /// Replace the expression of the curve at `idx` (keeps color and slot).
+    pub fn replace_expression(&mut self, idx: usize, input: &str) -> Result<(), String> {
+        let expr = parser::parse(input).map_err(|e| e.to_string())?;
+        match self.curves.get_mut(idx) {
+            Some(c) => {
+                c.input = input.to_string();
+                c.expr = expr;
+                self.last_error = None;
+                Ok(())
+            }
+            None => Err("no such curve".to_string()),
+        }
+    }
+
     /// Pure key handling: mutate state, report whether to quit.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         // Ctrl+C always quits, even mid-input.
@@ -207,6 +236,36 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('d')) => {
                 self.delete_last();
+                self.selected = self.selected.min(self.curves.len().saturating_sub(1));
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('v')) => {
+                if let Some(idx) = self.selected_idx() {
+                    if let Some(c) = self.curves.get_mut(idx) {
+                        c.visible = !c.visible;
+                    }
+                }
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('e')) => {
+                if let Some(idx) = self.selected_idx() {
+                    self.editing = Some(idx);
+                    self.input_mode = true;
+                    self.input_buffer = self.curves[idx].input.clone();
+                    self.last_error = None;
+                }
+                Action::Continue
+            }
+            (_, KeyCode::Tab) | (_, KeyCode::BackTab) => {
+                if !self.curves.is_empty() {
+                    let len = self.curves.len();
+                    let cur = self.selected.min(len - 1);
+                    self.selected = if matches!(key.code, KeyCode::Tab) {
+                        (cur + 1) % len
+                    } else {
+                        (cur + len - 1) % len
+                    };
+                }
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('h')) => {
@@ -251,19 +310,40 @@ impl App {
             KeyCode::Esc => {
                 self.input_mode = false;
                 self.input_buffer.clear();
+                self.editing = None;
                 self.last_error = None;
             }
             KeyCode::Enter => {
                 let input = self.input_buffer.trim().to_string();
-                if !input.is_empty() {
-                    match self.add_expression(&input) {
-                        Ok(()) => {
-                            // Stay in input mode for rapid entry (Desmos-style).
+                match self.editing.take() {
+                    Some(idx) => {
+                        // Editing an existing curve: commit replaces it and
+                        // leaves input mode; an empty commit cancels.
+                        if input.is_empty() {
+                            self.input_mode = false;
                             self.input_buffer.clear();
+                        } else {
+                            match self.replace_expression(idx, &input) {
+                                Ok(()) => {
+                                    self.input_mode = false;
+                                    self.input_buffer.clear();
+                                }
+                                Err(e) => self.last_error = Some(e),
+                            }
                         }
-                        Err(e) => {
-                            // Keep the buffer so the user can fix it.
-                            self.last_error = Some(e);
+                    }
+                    None => {
+                        if !input.is_empty() {
+                            match self.add_expression(&input) {
+                                Ok(()) => {
+                                    // Stay in input mode for rapid entry (Desmos-style).
+                                    self.input_buffer.clear();
+                                }
+                                Err(e) => {
+                                    // Keep the buffer so the user can fix it.
+                                    self.last_error = Some(e);
+                                }
+                            }
                         }
                     }
                 }
@@ -318,20 +398,25 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     if app.curves.is_empty() {
         lines.push(Line::from("  (none — press i)"));
     }
+    let selected = app.selected_idx();
     for (i, curve) in app.curves.iter().enumerate() {
-        let label = format!("{}. {}", i + 1, truncate_chars(&curve.input, 20));
+        let marker = if selected == Some(i) { ">" } else { " " };
+        let label = format!("{}. {}", i + 1, truncate_chars(&curve.input, 12));
         let suffix = if curve.visible { "" } else { " (hidden)" };
         lines.push(Line::from(Span::styled(
-            format!("  {label}{suffix}"),
+            format!(" {marker} {label}{suffix}"),
             curve.color,
         )));
     }
     lines.push(Line::from(""));
     lines.push(Line::from("keys:"));
-    lines.push(Line::from("  i  add expression"));
-    lines.push(Line::from("  d  delete last"));
-    lines.push(Line::from("  h  help"));
-    lines.push(Line::from("  q  quit"));
+    lines.push(Line::from("  i    add expression"));
+    lines.push(Line::from("  e    edit selected"));
+    lines.push(Line::from("  v    toggle visibility"));
+    lines.push(Line::from("  d    delete last"));
+    lines.push(Line::from("  Tab  select curve"));
+    lines.push(Line::from("  h    help"));
+    lines.push(Line::from("  q    quit"));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -378,22 +463,8 @@ fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
         .paint(move |ctx| {
             // Light grid: one line per unit step, clamped to avoid dense
             // grids when zoomed far out.
-            let step_x = {
-                let span = vp.x_span();
-                let mut s = 1.0;
-                while span / s > 40.0 {
-                    s *= 2.0;
-                }
-                s
-            };
-            let step_y = {
-                let span = vp.y_span();
-                let mut s = 1.0;
-                while span / s > 40.0 {
-                    s *= 2.0;
-                }
-                s
-            };
+            let step_x = grid_step(vp.x_span());
+            let step_y = grid_step(vp.y_span());
             let mut gx = (vp.x_min / step_x).ceil() * step_x;
             while gx <= vp.x_max {
                 ctx.draw(&CanvasLine {
@@ -468,6 +539,124 @@ fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
             }
         });
     frame.render_widget(canvas, area);
+    draw_tick_labels(frame, area, app);
+}
+
+/// Map a world x to the terminal column the canvas paints at
+/// (mirrors ratatui's subcell mapping: 2 subcells per cell).
+fn label_col(vp: &Viewport, inner: Rect, x: f64) -> Option<u16> {
+    if !(vp.x_min..=vp.x_max).contains(&x) {
+        return None;
+    }
+    let res = f64::from(inner.width) * 2.0 - 1.0;
+    let g = ((x - vp.x_min) * res / vp.x_span()).round();
+    Some(inner.x + (g / 2.0) as u16)
+}
+
+/// Map a world y to the terminal row the canvas paints at (4 subcells/cell).
+fn label_row(vp: &Viewport, inner: Rect, y: f64) -> Option<u16> {
+    if !(vp.y_min..=vp.y_max).contains(&y) {
+        return None;
+    }
+    let res = f64::from(inner.height) * 4.0 - 1.0;
+    let g = ((vp.y_max - y) * res / vp.y_span()).round();
+    Some(inner.y + (g / 4.0) as u16)
+}
+
+/// Grid step with power-of-two doubling; shared by the canvas grid and the
+/// tick labels so they always agree.
+fn grid_step(span: f64) -> f64 {
+    let mut s = 1.0;
+    while span / s > 40.0 {
+        s *= 2.0;
+    }
+    s
+}
+
+/// Draw numeric tick labels along the axes (M1). Labels are skipped when
+/// ticks would be denser than the label text can fit.
+fn draw_tick_labels(frame: &mut Frame, area: Rect, app: &App) {
+    if area.width < 4 || area.height < 4 {
+        return;
+    }
+    let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
+    let vp = &app.viewport;
+    let mut labels: Vec<(u16, u16, String)> = Vec::new();
+
+    // X-axis labels, pinned just below the x-axis (or the bottom edge when
+    // the axis is off-screen).
+    let step_x = grid_step(vp.x_span());
+    if f64::from(inner.width) * step_x / vp.x_span() >= 3.0 {
+        let axis_row = label_row(vp, inner, 0.0).unwrap_or(if vp.y_max < 0.0 {
+            inner.y
+        } else {
+            inner.y + inner.height - 1
+        });
+        let label_at = (axis_row + 1).min(inner.y + inner.height - 1);
+        let mut gx = (vp.x_min / step_x).ceil() * step_x;
+        while gx <= vp.x_max {
+            if gx.abs() > step_x / 2.0 {
+                if let Some(col) = label_col(vp, inner, gx) {
+                    labels.push((col, label_at, format!("{}", gx.round() as i64)));
+                }
+            }
+            gx += step_x;
+        }
+    }
+
+    // Y-axis labels, right-aligned left of the y-axis (or right of it when
+    // the axis hugs the left edge).
+    let step_y = grid_step(vp.y_span());
+    if f64::from(inner.height) * step_y / vp.y_span() >= 2.0 {
+        let axis_col = label_col(vp, inner, 0.0).unwrap_or(if vp.x_max < 0.0 {
+            inner.x
+        } else {
+            inner.x + inner.width - 1
+        });
+        let on_left = axis_col > inner.x + 6;
+        let mut gy = (vp.y_min / step_y).ceil() * step_y;
+        while gy <= vp.y_max {
+            if gy.abs() > step_y / 2.0 {
+                if let Some(row) = label_row(vp, inner, gy) {
+                    let text = format!("{}", gy.round() as i64);
+                    let col = if on_left {
+                        axis_col.saturating_sub(text.len() as u16 + 1)
+                    } else {
+                        (axis_col + 1).min(inner.x + inner.width.saturating_sub(text.len() as u16))
+                    };
+                    labels.push((col, row, text));
+                }
+            }
+            gy += step_y;
+        }
+    }
+
+    // Origin label, just left-below the origin.
+    if let (Some(col), Some(row)) = (label_col(vp, inner, 0.0), label_row(vp, inner, 0.0)) {
+        labels.push((
+            col.saturating_sub(2),
+            (row + 1).min(inner.y + inner.height - 1),
+            "0".to_string(),
+        ));
+    }
+
+    if labels.is_empty() {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    let style = ratatui::style::Style::default().fg(Color::Gray);
+    for (x, y, text) in labels {
+        for (i, ch) in text.chars().enumerate() {
+            let cx = x + i as u16;
+            if cx < inner.x || cx >= inner.x + inner.width {
+                break;
+            }
+            if let Some(cell) = buf.cell_mut((cx, y)) {
+                cell.set_char(ch);
+                cell.set_style(style);
+            }
+        }
+    }
 }
 
 fn render_status(app: &App, frame: &mut Frame, area: Rect) {
@@ -484,7 +673,7 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
         Line::from(spans)
     } else {
         Line::from(format!(
-            " x [{:.3}, {:.3}]  y [{:.3}, {:.3}]   graphrat M1 — i add · d delete · h help",
+            " x [{:.3}, {:.3}]  y [{:.3}, {:.3}]   graphrat — i add · e edit · v hide · Tab select · h help",
             vp.x_min, vp.x_max, vp.y_min, vp.y_max
         ))
     };
@@ -503,8 +692,8 @@ fn render_help(frame: &mut Frame) {
         Line::from(""),
         Line::from("Navigation"),
         Line::from("  arrows pan · +- zoom · g reset · h help"),
-        Line::from("  i add expression · Enter commit · d delete last"),
-        Line::from("  Esc cancel input · q / Ctrl+C quit"),
+        Line::from("  i add · e edit · v toggle · d delete · Tab select"),
+        Line::from("  Enter commit · Esc cancel · q / Ctrl+C quit"),
         Line::from(""),
         Line::from("Expressions (M1)"),
         Line::from("  f(x) in x:  x^2, sin(x), 2x+1, 1/(x-2)"),
@@ -782,5 +971,95 @@ mod tests {
         // Fully inside: unchanged.
         let inside = clip_segment(0.0, 0.0, 1.0, 1.0, &vp).expect("inside segment");
         assert!((inside.0 - 0.0).abs() < 1e-9 && (inside.2 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn visibility_toggle_via_key() {
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(!app.curves[0].visible);
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(app.curves[0].visible);
+    }
+
+    #[test]
+    fn selection_cycles_with_tab() {
+        let mut app = App::default();
+        app.add_expression("x^2").unwrap();
+        app.add_expression("1/x").unwrap();
+        assert_eq!(app.selected_idx(), Some(0));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.selected_idx(), Some(1));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.selected_idx(), Some(2));
+        // wraps around
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.selected_idx(), Some(0));
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.selected_idx(), Some(2));
+    }
+
+    #[test]
+    fn edit_replaces_selected_curve() {
+        let mut app = App::default();
+        app.add_expression("x^2").unwrap();
+        app.selected = 1;
+        let color_before = app.curves[1].color;
+        // 'e' opens the editor prefilled with the selected curve's input.
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.input_mode);
+        assert_eq!(app.input_buffer, "x^2");
+        assert_eq!(app.editing, Some(1));
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+        for c in "sin(x)".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.curves[1].input, "sin(x)");
+        assert_eq!(app.curves[1].color, color_before);
+        assert!(!app.input_mode, "edit commit leaves input mode");
+        assert_eq!(app.curves.len(), 2, "no new curve added");
+    }
+
+    #[test]
+    fn edit_parse_error_keeps_old_curve() {
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Char('e'))); // edits demo sin(x)
+        app.handle_key(key(KeyCode::Char(')'))); // "sin(x))" is invalid
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.input_mode, "still editing after bad commit");
+        assert!(app.last_error.is_some());
+        assert_eq!(app.curves[0].input, "sin(x)", "curve unchanged");
+        // Esc cancels the edit entirely.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.input_mode);
+        assert_eq!(app.editing, None);
+    }
+
+    #[test]
+    fn replace_expression_updates_in_place() {
+        let mut app = App::default();
+        app.add_expression("x^2").unwrap();
+        let color = app.curves[1].color;
+        app.replace_expression(1, "cos(x)").unwrap();
+        assert_eq!(app.curves[1].input, "cos(x)");
+        assert_eq!(app.curves[1].color, color);
+        assert!(app.replace_expression(5, "x").is_err());
+    }
+
+    #[test]
+    fn tick_labels_render_in_plot_area() {
+        let mut app = App::default(); // default viewport, demo sin(x)
+        let buf = render_to_buffer(&mut app, 100, 24);
+        // Scan plot-area rows (skip status row and sidebar columns).
+        let found = (2..23).any(|y| {
+            let row: String = (27..100)
+                .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol()))
+                .collect();
+            row.contains("10")
+        });
+        assert!(found, "expected x tick labels (e.g. -10..10) in plot area");
     }
 }
