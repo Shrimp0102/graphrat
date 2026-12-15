@@ -45,10 +45,7 @@ KEYS (inside the TUI):
     arrows pan             +/- zoom             h help
     q / Esc quit           mouse: hover traces a curve, wheel zooms
 
-EXAMPLES:
-    graphrat \"tan(x)\"
-    graphrat --opaque \"x^2 - 4\" \"sqrt(x)\" \"2^x\"
-";
+EXAMPLES:\n    graphrat \"tan(x)\"\n    graphrat --opaque \"x^2 - 4\" \"sqrt(x)\" \"2^x\"\n    graphrat \"d/dx sin(x)\" \"int(x^2, x, 0, x)\" \"sum(k=1..5, k*x)\"\n";
 
 fn main() -> Result<(), Box<dyn Error>> {
     // Parse arguments first so bad input exits cleanly before the terminal

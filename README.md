@@ -34,6 +34,12 @@ just rust and a terminal.
   the last list by least squares (linear, quadratic, and constant models);
   single-letter sliders (`y=ax^2`) adjust live with `[` `]` and `,` `.`;
   roots ◇ and intersections ◆ are marked automatically.
+- **Calculus** — summation (`sum(k=1..100, k)`), definite integrals
+  (`int(sin(x), x, 0, pi)`, composite Simpson with Richardson refinement),
+  and derivatives (`d/dx (x^3-3x)` or postfix `(x^3-3x)'`, central
+  differences). Bound indices stay local: a slider named `k` never leaks
+  into `sum(k=1..n, ...)`, and `d/dx int(t^2, t, 0, x)` plots the
+  accumulation function x³/3.
 - **Multi-curve plotting** — each expression gets its own Desmos-palette
   color; toggle visibility, edit, delete, and cycle selection from the
   sidebar.
@@ -93,7 +99,8 @@ Rendered headlessly — these are the actual terminal output of the app, no
 screenshots. Regenerate with `cargo run --example dump -- all` (print every
 scenario) or `cargo run --example dump -- readme` (print this section).
 Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
-`wide`, `m2`, `m3`, `m4`. For a full-color showcase of the theme (24-bit ANSI):
+`wide`, `m2`, `m3`, `m4`, `m6`. For a full-color showcase of the theme
+(24-bit ANSI):
 `cargo run --example dump -- ansi | less -R`.
 
 ### default — sin(x), x², 1/x in the Desmos palette
@@ -303,6 +310,34 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 │                       ││────────────────────────────────-10──────────────────────────────────────│
 ╰───────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
  i add · e edit · v hide · d delete · Tab select · h help · q quit                          a = 0.5
+```
+### m6 — sin(x), its derivative d/dx sin(x) = cos(x), and its accumulation int(sin(x), x, 0, x) = 1-cos(x)
+
+```text
+ graphrat v0.8.0                                                  x [-10.0, 10.0]   y [-10.0, 10.0]
+╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
+│ ● sin(x)              ││─────────────────────────────────10──────────────────────────────────────│
+│ ● d/dx sin(x)         │││      │      │      │       │      │      │       │      │      │      ││
+│ ● int(sin(x), x, 0, … ││──────────────────────────────────8──────────────────────────────────────│
+│ + Add Expression      │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││──────────────────────────────────6──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││──────────────────────────────────4──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││▀▀▀▀▀▛▄▄───────────▄▄▟▀▀▀▀▀▀▛▄▄───2───────▄▄▟▀▀▀▀▀▀▛▄▄───────────▄▄▟▀▀▀▀▀│
+│                       ││▙▄▖    ▝▀◆▄▄▄▄▄▄◆◆▀◆▀▀▀▙▄▖   │▝▀◆▄▄▄▄▄▄◆◆▀◆▀▀▀▙▄   │ ▝▀◆▄▄▄▄▄▄◆◆▀◆▀▀▛▄▄ ││
+│                       ││▄▄◇▄◆▜▀◇▄▄▄▜▀◆─────◇▀▙▄▄▄◇▄◆▜▀◇▄▄▄▜▀◆─────◇▀▙▄▄◇▄▄◆▜▀◇▄▄▄▜▀◆─────◇▀▙▄▄◇▄▄│
+│                       ││-10    -8     -6     -4      -2   0 │      2       4      6      8      ││
+│                       ││─────────────────────────────────-2──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││─────────────────────────────────-4──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││─────────────────────────────────-6──────────────────────────────────────│
+│                       │││      │      │      │       │      │      │       │      │      │      ││
+│                       ││─────────────────────────────────-8──────────────────────────────────────│
+│                       ││────────────────────────────────-10──────────────────────────────────────│
+╰───────────────────────╯╰─────────────────────────────────────────────────────────────────────────╯
+ i add · e edit · v hide · d delete · Tab select · h help · q quit         hover trace · wheel zoom
 ```
 
 ## Keys and mouse

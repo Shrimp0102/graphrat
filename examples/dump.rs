@@ -294,8 +294,20 @@ fn scenario_m4() -> (String, String) {
     )
 }
 
+fn scenario_m6() -> (String, String) {
+    let mut app = App::empty();
+    app.add_expression("sin(x)").expect("sine");
+    app.add_expression("d/dx sin(x)").expect("derivative");
+    app.add_expression("int(sin(x), x, 0, x)").expect("accumulation");
+    (
+        "m6 — sin(x), its derivative d/dx sin(x) = cos(x), and its accumulation int(sin(x), x, 0, x) = 1-cos(x)"
+            .to_string(),
+        render_ascii(&mut app),
+    )
+}
+
 fn main() {
-    let scenarios: [Scenario; 11] = [
+    let scenarios: [Scenario; 12] = [
         ("default", scenario_default),
         ("zoom", scenario_zoom),
         ("trace", scenario_trace),
@@ -307,6 +319,7 @@ fn main() {
         ("m2", scenario_m2),
         ("m3", scenario_m3),
         ("m4", scenario_m4),
+        ("m6", scenario_m6),
     ];
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -323,7 +336,10 @@ fn main() {
         Some("readme") => {
             // Markdown section for README.md: the showcase scenarios.
             for (name, f) in scenarios {
-                if matches!(name, "default" | "trace" | "wide" | "help" | "m2" | "m3" | "m4") {
+                if matches!(
+                    name,
+                    "default" | "trace" | "wide" | "help" | "m2" | "m3" | "m4" | "m6"
+                ) {
                     let (title, art) = f();
                     println!("### {title}\n\n```text\n{art}```");
                 }

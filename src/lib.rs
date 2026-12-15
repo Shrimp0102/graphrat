@@ -1407,6 +1407,10 @@ fn model_degree(model: &parser::Expr) -> usize {
             d
         }
         Expr::Call(_, args) => args.iter().map(model_degree).max().unwrap_or(0),
+        // M6: a derivative keeps its body's degree; sums/integrals evaluate
+        // to curve values, not polynomial models.
+        Expr::Deriv { body, .. } => model_degree(body),
+        Expr::Sum { .. } | Expr::Integral { .. } => 0,
     }
 }
 
@@ -2481,7 +2485,8 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    let height = area.height.min(32);
+    // 36 rows: fits the M6 Calculus section without clipping.
+    let height = area.height.min(36);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -2534,6 +2539,10 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  consts pi e · implicit mul: 2x, 3(x+1)"),
         item("  pi/theta display as π/θ · paste π θ works"),
         item("  2^3^2 = 2^(3^2)  (^ right-assoc)"),
+        Line::from(""),
+        section(" Calculus"),
+        item("  sum(k=1..100, k)  int(sin(x), x, 0, pi)"),
+        item("  d/dx x^2  ·  postfix (x^2)'  derivatives"),
         Line::from(""),
         section(" Analysis"),
         item("  [1, 2, 7]   data list · y~mx+b fits the last list"),

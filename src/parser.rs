@@ -38,6 +38,27 @@ pub enum Expr {
     Pow(Box<Expr>, Box<Expr>),
     /// Single-argument function call (arity validated at parse time).
     Call(String, Vec<Expr>),
+    /// M6 summation `sum(k=1..n, f(k))`: the body at integer steps of the
+    /// index variable from `from` to `to` (inclusive), added up.
+    Sum {
+        var: String,
+        from: Box<Expr>,
+        to: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// M6 definite integral `int(f(x), x, a, b)`: composite Simpson
+    /// quadrature of `body` over the integration variable between the
+    /// bounds (numeric expressions; they may reference the curve variable,
+    /// giving variable-limit integrals for free).
+    Integral {
+        var: String,
+        body: Box<Expr>,
+        from: Box<Expr>,
+        to: Box<Expr>,
+    },
+    /// M6 derivative `d/dx f` or postfix `f'`: central differences of
+    /// `body` with respect to `var` at its current value.
+    Deriv { var: String, body: Box<Expr> },
 }
 
 /// What a top-level expression describes (M3). The curve model keys
@@ -184,6 +205,10 @@ enum TokenKind {
     RBracket,
     LBrace,
     RBrace,
+    /// `..` — summation bound range (`sum(k=1..n, k)`, M6).
+    DotDot,
+    /// `'` — postfix derivative (`x^2'`, M6).
+    Prime,
 }
 
 impl TokenKind {
@@ -220,6 +245,16 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
         if c.is_whitespace() {
             continue;
         }
+        // M6 range operator `..` (sum bounds) — checked before numbers so
+        // `1..n` tokenizes as 1, .., n.
+        if c == '.' && matches!(chars.peek(), Some((_, '.'))) {
+            chars.next();
+            tokens.push(Token {
+                kind: TokenKind::DotDot,
+                pos: i,
+            });
+            continue;
+        }
         // Numbers: digits with an optional single dot; a leading dot only
         // starts a number when followed by a digit (".5").
         if c.is_ascii_digit()
@@ -233,6 +268,16 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
                     full.push(*d);
                     chars.next();
                 } else if *d == '.' && !seen_dot {
+                    // A dot continues a number only when a digit follows
+                    // (1.5) or when it ends the input ("1." == 1.0); `1..n`
+                    // must leave the `..` range operator intact.
+                    let mut ahead = chars.clone();
+                    ahead.next(); // the dot itself
+                    match ahead.peek() {
+                        Some((_, e)) if e.is_ascii_digit() => {}
+                        None => {}
+                        _ => break,
+                    }
                     full.push('.');
                     seen_dot = true;
                     chars.next();
@@ -319,6 +364,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             ']' => TokenKind::RBracket,
             '{' => TokenKind::LBrace,
             '}' => TokenKind::RBrace,
+            '\'' => TokenKind::Prime,
             _ => {
                 return Err(ParseError {
                     message: format!("unexpected character '{c}'"),
@@ -353,7 +399,12 @@ fn with_implicit_multiplication(tokens: Vec<Token>) -> Vec<Token> {
                 Some(Token {
                     kind: TokenKind::Ident(name),
                     ..
-                }) => FUNCTIONS.iter().any(|(n, _)| *n == name.as_str()),
+                }) => {
+                    FUNCTIONS.iter().any(|(n, _)| *n == name.as_str())
+                        // M6: sum/int have dedicated grammars but the same
+                        // `name(` call syntax.
+                        || matches!(name.as_str(), "sum" | "int")
+                }
                 _ => false,
             };
             let is_call = prev_is_known_fn && matches!(tok.kind, TokenKind::LParen);
@@ -377,6 +428,9 @@ struct Parser {
     /// Extra variable names accepted in this context beyond `x`, `pi`, `e`
     /// (`theta` for polar right-hand sides, `t` for parametric components).
     allowed: &'static [&'static str],
+    /// Variable a postfix `'` differentiates with respect to: the form's
+    /// curve variable (theta for polar, t for parametric, x otherwise).
+    prime_var: &'static str,
 }
 
 impl Parser {
@@ -386,6 +440,9 @@ impl Parser {
             pos: 0,
             input_len,
             allowed,
+            // The form's variable: polar parses with ["theta"], parametric
+            // with ["t"], everything else with none (x).
+            prime_var: allowed.first().copied().unwrap_or("x"),
         }
     }
 
@@ -400,6 +457,24 @@ impl Parser {
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_prefix()?;
         while let Some(current) = self.peek().cloned() {
+            // M6 postfix prime: `f'` differentiates what is to its left
+            // with respect to the form's variable. Chains work: `x''` is
+            // the second derivative. Left binding power 25: tighter than
+            // `+`/`-`/`*`/`/` (so `x + 2'` is `x + (2')`) but looser than
+            // `^` (so `x^2'` differentiates the whole `x^2`, not just the
+            // exponent).
+            if current.kind == TokenKind::Prime {
+                const PRIME_LBP: u8 = 25;
+                if PRIME_LBP < min_prec {
+                    break;
+                }
+                self.pos += 1;
+                lhs = Expr::Deriv {
+                    var: self.prime_var.to_string(),
+                    body: Box::new(lhs),
+                };
+                continue;
+            }
             let (lbp, rbp) = match binding_power(&current.kind) {
                 Some(bp) => bp,
                 None => break,
@@ -438,8 +513,53 @@ impl Parser {
             TokenKind::Ident(name) => {
                 self.pos += 1;
                 if self.peek().is_some_and(|t| t.kind == TokenKind::LParen) {
-                    self.parse_call(name, tok.pos)
-                } else {
+                    // M6: sum/int have dedicated grammars; everything else
+                    // is a single-argument function call.
+                    return match name.as_str() {
+                        "sum" => self.parse_sum(),
+                        "int" => self.parse_int(),
+                        _ => self.parse_call(name, tok.pos),
+                    };
+                }
+                // M6 `d/dx expr` derivative prefix: `d` followed by `/` and
+                // a variable name. Checked before the parameter branch so
+                // `d` is not read as a slider parameter here.
+                if name == "d"
+                    && self.peek().is_some_and(|t| t.kind == TokenKind::Slash)
+                    && matches!(
+                        self.tokens.get(self.pos + 1),
+                        Some(t) if matches!(t.kind, TokenKind::Ident(_))
+                    )
+                {
+                    self.pos += 1; // '/'
+                    // The tokenizer merges `dx` into one identifier, so the
+                    // denominator token is `d<var>`; strip the leading `d`
+                    // to recover the variable (`dx`->`x`, `dt`->`t`,
+                    // `dtheta`->`theta`).
+                    let denom = match &self.tokens[self.pos].kind {
+                        TokenKind::Ident(v) => v.clone(),
+                        _ => unreachable!("checked above"),
+                    };
+                    self.pos += 1;
+                    let var = match denom.strip_prefix('d') {
+                        Some(rest) if !rest.is_empty() => rest.to_string(),
+                        _ => denom.clone(),
+                    };
+                    // Skip an implicit-multiplication `*` the tokenizer
+                    // inserts between the derivative variable and the body
+                    // (`d/dx x^2` tokenizes as d / dx * x ^ 2).
+                    if self.peek().is_some_and(|t| t.kind == TokenKind::Star) {
+                        self.pos += 1;
+                    }
+                    // The body binds tighter than `+`/`-` so `d/dx x + 1`
+                    // means (d/dx x) + 1, while `d/dx x^2` is d/dx(x^2).
+                    let body = self.parse_expr(11)?;
+                    return Ok(Expr::Deriv {
+                        var,
+                        body: Box::new(body),
+                    });
+                }
+                {
                     if name == "x" || name == "pi" || name == "e" {
                         return Ok(Expr::Var(name));
                     }
@@ -539,6 +659,87 @@ impl Parser {
             });
         }
         Ok(Expr::Call(known, args))
+    }
+
+    /// M6: `sum(` var `=` from `..` to `,` body `)`. The index variable is
+    /// local to the sum — it never becomes a slider parameter.
+    fn parse_sum(&mut self) -> Result<Expr, ParseError> {
+        self.pos += 1; // '('
+        let var = match self.peek() {
+            Some(Token {
+                kind: TokenKind::Ident(v),
+                ..
+            })
+            if !v.is_empty() =>
+            {
+                v.clone()
+            }
+            _ => {
+                return Err(ParseError {
+                    message: "sum needs an index variable: sum(k=1..n, f(k))".into(),
+                    position: self.peek_pos(),
+                })
+            }
+        };
+        self.pos += 1;
+        self.expect(TokenKind::Eq, "sum: expected '=' after the index variable")?;
+        let from = self.parse_expr(0)?;
+        self.expect(TokenKind::DotDot, "sum: expected '..' between the bounds")?;
+        let to = self.parse_expr(0)?;
+        self.expect(TokenKind::Comma, "sum: expected ',' after the upper bound")?;
+        let body = self.parse_expr(0)?;
+        self.expect(TokenKind::RParen, "sum: expected ')'")?;
+        Ok(Expr::Sum {
+            var,
+            from: Box::new(from),
+            to: Box::new(to),
+            body: Box::new(body),
+        })
+    }
+
+    /// M6: `int(` body `,` var `,` from `,` to `)` — Simpson quadrature of
+    /// `body` over `var` between the bounds.
+    fn parse_int(&mut self) -> Result<Expr, ParseError> {
+        self.pos += 1; // '('
+        let body = self.parse_expr(0)?;
+        self.expect(TokenKind::Comma, "int: expected ',' after the integrand")?;
+        let var = match self.peek() {
+            Some(Token {
+                kind: TokenKind::Ident(v),
+                ..
+            }) => v.clone(),
+            _ => {
+                return Err(ParseError {
+                    message: "int needs the variable of integration: int(f(x), x, a, b)".into(),
+                    position: self.peek_pos(),
+                })
+            }
+        };
+        self.pos += 1;
+        self.expect(TokenKind::Comma, "int: expected ',' after the variable")?;
+        let from = self.parse_expr(0)?;
+        self.expect(TokenKind::Comma, "int: expected ',' after the lower bound")?;
+        let to = self.parse_expr(0)?;
+        self.expect(TokenKind::RParen, "int: expected ')'")?;
+        Ok(Expr::Integral {
+            var,
+            body: Box::new(body),
+            from: Box::new(from),
+            to: Box::new(to),
+        })
+    }
+
+    /// Consume the next token if it is `kind`, else fail with `msg`.
+    fn expect(&mut self, kind: TokenKind, msg: &str) -> Result<(), ParseError> {
+        if self.peek().is_some_and(|t| t.kind == kind) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(ParseError {
+                message: msg.into(),
+                position: self.peek_pos(),
+            })
+        }
     }
 }
 
@@ -1003,69 +1204,207 @@ fn collect_vars(expr: &Expr, out: &mut Vec<String>) {
             collect_vars(a, out);
             collect_vars(b, out);
         }
+        Expr::Sum { from, to, body, .. } => {
+            collect_vars(from, out);
+            collect_vars(to, out);
+            collect_vars(body, out);
+        }
+        Expr::Integral { from, to, body, .. } => {
+            collect_vars(from, out);
+            collect_vars(to, out);
+            collect_vars(body, out);
+        }
+        Expr::Deriv { body, .. } => collect_vars(body, out),
     }
 }
 
-/// Evaluate `expr` substituting variable `name` for `value`; `pi`/`e`
-/// resolve as constants, any other name is NaN. NaN/Inf propagate for
+/// Collect variable names for slider-parameter detection, excluding names
+/// bound by an enclosing `sum`/`int`/derivative (those are local to their
+/// expression — `sum(k=1..n, k)` exposes only `n`, never `k`).
+fn collect_param_vars(expr: &Expr, bound: &[&str], out: &mut Vec<String>) {
+    match expr {
+        Expr::Num(_) => {}
+        Expr::Var(name) => {
+            if !bound.contains(&name.as_str()) {
+                out.push(name.clone());
+            }
+        }
+        Expr::Neg(a) => collect_param_vars(a, bound, out),
+        Expr::Call(_, args) => {
+            for a in args {
+                collect_param_vars(a, bound, out);
+            }
+        }
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => {
+            collect_param_vars(a, bound, out);
+            collect_param_vars(b, bound, out);
+        }
+        Expr::Sum { from, to, body, var } => {
+            collect_param_vars(from, bound, out);
+            collect_param_vars(to, bound, out);
+            let mut nb: Vec<&str> = bound.to_vec();
+            nb.push(var.as_str());
+            collect_param_vars(body, &nb, out);
+        }
+        Expr::Integral { from, to, body, var } => {
+            collect_param_vars(from, bound, out);
+            collect_param_vars(to, bound, out);
+            let mut nb: Vec<&str> = bound.to_vec();
+            nb.push(var.as_str());
+            collect_param_vars(body, &nb, out);
+        }
+        Expr::Deriv { var, body } => {
+            let mut nb: Vec<&str> = bound.to_vec();
+            nb.push(var.as_str());
+            collect_param_vars(body, &nb, out);
+        }
+    }
+}
+
+/// M6 cap on summation terms: `sum(k=1..n, ...)` with more than this many
+/// terms evaluates to NaN (keeps rendering responsive; generous for
+/// interactive use).
+const SUM_MAX_TERMS: i64 = 100_000;
+
+/// Evaluate `expr` with a variable environment. Names resolve innermost-
+/// first (a `sum`/`int`/derivative index shadows an outer binding), then
+/// `pi`/`e` as constants; anything else is NaN. NaN/Inf propagate for
 /// undefined values (asymptotes, domain errors) — callers break segments.
-pub fn eval_var(expr: &Expr, name: &str, value: f64) -> f64 {
+pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
     match expr {
         Expr::Num(n) => *n,
-        Expr::Var(n) if n == name => value,
-        Expr::Var(n) if n == "pi" => std::f64::consts::PI,
-        Expr::Var(n) if n == "e" => std::f64::consts::E,
-        Expr::Var(_) => f64::NAN, // unreachable: validated at parse time
-        Expr::Neg(a) => -eval_var(a, name, value),
-        Expr::Add(a, b) => eval_var(a, name, value) + eval_var(b, name, value),
-        Expr::Sub(a, b) => eval_var(a, name, value) - eval_var(b, name, value),
-        Expr::Mul(a, b) => eval_var(a, name, value) * eval_var(b, name, value),
-        Expr::Div(a, b) => eval_var(a, name, value) / eval_var(b, name, value),
-        Expr::Pow(a, b) => eval_var(a, name, value).powf(eval_var(b, name, value)),
+        Expr::Var(n) => {
+            if let Some((_, v)) = binds.iter().rev().find(|(name, _)| *name == n.as_str()) {
+                *v
+            } else if n == "pi" {
+                std::f64::consts::PI
+            } else if n == "e" {
+                std::f64::consts::E
+            } else {
+                f64::NAN // unreachable: validated at parse time
+            }
+        }
+        Expr::Neg(a) => -eval_bind(a, binds),
+        Expr::Add(a, b) => eval_bind(a, binds) + eval_bind(b, binds),
+        Expr::Sub(a, b) => eval_bind(a, binds) - eval_bind(b, binds),
+        Expr::Mul(a, b) => eval_bind(a, binds) * eval_bind(b, binds),
+        Expr::Div(a, b) => eval_bind(a, binds) / eval_bind(b, binds),
+        Expr::Pow(a, b) => eval_bind(a, binds).powf(eval_bind(b, binds)),
         Expr::Call(fname, args) => {
-            let v = eval_var(&args[0], name, value);
+            let v = eval_bind(&args[0], binds);
             FUNCTIONS
                 .iter()
                 .find(|(n, _)| *n == fname.as_str())
                 .map(|(_, f)| f(v))
                 .unwrap_or(f64::NAN)
         }
+        Expr::Sum { var, from, to, body } => {
+            let a = eval_bind(from, binds);
+            let b = eval_bind(to, binds);
+            if !a.is_finite() || !b.is_finite() {
+                return f64::NAN;
+            }
+            let (lo, hi) = (a.ceil() as i64, b.floor() as i64);
+            if hi < lo {
+                return 0.0; // empty sum
+            }
+            if hi - lo + 1 > SUM_MAX_TERMS {
+                return f64::NAN;
+            }
+            let mut total = 0.0;
+            for k in lo..=hi {
+                let mut nb: Vec<(&str, f64)> = binds.to_vec();
+                nb.push((var.as_str(), k as f64));
+                let term = eval_bind(body, &nb);
+                if term.is_nan() {
+                    return f64::NAN;
+                }
+                total += term;
+            }
+            total
+        }
+        Expr::Integral { var, body, from, to } => {
+            let a = eval_bind(from, binds);
+            let b = eval_bind(to, binds);
+            if !a.is_finite() || !b.is_finite() {
+                return f64::NAN;
+            }
+            simpson(body, var, binds, a, b)
+        }
+        Expr::Deriv { var, body } => {
+            // Central difference at the variable's current value: exact for
+            // polynomials up to cubic order; h scaled with |v| to keep the
+            // truncation/cancellation balance reasonable near zero.
+            let v = match binds.iter().rev().find(|(n, _)| *n == var.as_str()) {
+                Some((_, v)) => *v,
+                None => return f64::NAN, // e.g. d/dt with no t in scope
+            };
+            if !v.is_finite() {
+                return f64::NAN;
+            }
+            let h = 1e-6 * v.abs().max(1.0);
+            let mut fp: Vec<(&str, f64)> = binds.to_vec();
+            fp.push((var.as_str(), v + h));
+            let mut fm: Vec<(&str, f64)> = binds.to_vec();
+            fm.push((var.as_str(), v - h));
+            (eval_bind(body, &fp) - eval_bind(body, &fm)) / (2.0 * h)
+        }
     }
+}
+
+/// Composite Simpson rule over `n` panels.
+fn simpson_panels(body: &Expr, var: &str, binds: &[(&str, f64)], a: f64, b: f64, n: usize) -> f64 {
+    let f = |t: f64| {
+        let mut nb: Vec<(&str, f64)> = binds.to_vec();
+        nb.push((var, t));
+        eval_bind(body, &nb)
+    };
+    let h = (b - a) / n as f64;
+    let mut acc = f(a) + f(b);
+    let mut i = 1usize;
+    while i < n {
+        let w = if i % 2 == 1 { 4.0 } else { 2.0 };
+        acc += w * f(a + i as f64 * h);
+        i += 1;
+    }
+    acc * h / 3.0
+}
+
+/// M6 definite integral: composite Simpson with Richardson refinement —
+/// double the panel count until two successive estimates agree to ~1e-10
+/// relative (capped at 8 refinements).
+fn simpson(body: &Expr, var: &str, binds: &[(&str, f64)], a: f64, b: f64) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    let mut n = 64usize;
+    let mut prev = simpson_panels(body, var, binds, a, b, n);
+    for _ in 0..8 {
+        let next = simpson_panels(body, var, binds, a, b, n * 2);
+        if (next - prev).abs() <= 1e-10 * next.abs().max(1.0) {
+            return next;
+        }
+        prev = next;
+        n *= 2;
+    }
+    prev
+}
+
+/// Evaluate `expr` substituting variable `name` for `value` (polar/parametric
+/// sampling); see [`eval_bind`].
+pub fn eval_var(expr: &Expr, name: &str, value: f64) -> f64 {
+    eval_bind(expr, &[(name, value)])
 }
 
 /// Evaluate a parsed expression at `x` (the explicit-curve variable).
 pub fn eval(expr: &Expr, x: f64) -> f64 {
-    eval_var(expr, "x", x)
+    eval_bind(expr, &[("x", x)])
 }
 
 /// Evaluate an expression at both `x` and `y` (implicit curves, inequality
-/// shading, restrictions). `pi`/`e` resolve as constants; unknown names are
-/// NaN, like [`eval_var`].
+/// shading, restrictions); see [`eval_bind`].
 pub fn eval2(expr: &Expr, x: f64, y: f64) -> f64 {
-    match expr {
-        Expr::Num(n) => *n,
-        Expr::Var(n) => match n.as_str() {
-            "x" => x,
-            "y" => y,
-            "pi" => std::f64::consts::PI,
-            "e" => std::f64::consts::E,
-            _ => f64::NAN, // unreachable: validated at parse time
-        },
-        Expr::Neg(a) => -eval2(a, x, y),
-        Expr::Add(a, b) => eval2(a, x, y) + eval2(b, x, y),
-        Expr::Sub(a, b) => eval2(a, x, y) - eval2(b, x, y),
-        Expr::Mul(a, b) => eval2(a, x, y) * eval2(b, x, y),
-        Expr::Div(a, b) => eval2(a, x, y) / eval2(b, x, y),
-        Expr::Pow(a, b) => eval2(a, x, y).powf(eval2(b, x, y)),
-        Expr::Call(fname, args) => {
-            let v = eval2(&args[0], x, y);
-            FUNCTIONS
-                .iter()
-                .find(|(n, _)| *n == fname.as_str())
-                .map(|(_, f)| f(v))
-                .unwrap_or(f64::NAN)
-        }
-    }
+    eval_bind(expr, &[("x", x), ("y", y)])
 }
 
 /// M4: names of the slider parameters in a parsed curve — single lowercase
@@ -1081,7 +1420,7 @@ pub fn param_names(kind: &Parsed) -> Vec<String> {
     };
     let mut vars = Vec::new();
     for e in exprs {
-        collect_vars(e, &mut vars);
+        collect_param_vars(e, &[], &mut vars);
     }
     let mut out: Vec<String> = Vec::new();
     for v in vars {
@@ -1121,38 +1460,79 @@ fn split_model_idents(toks: &[Token]) -> Vec<Token> {
 
 /// M4: replace slider parameters with their current values (`Var` -> `Num`).
 /// Names absent from `params` are left as-is (they evaluate to NaN until
-/// set), so partial substitution is safe.
+/// set), so partial substitution is safe. M6: variables bound by an
+/// enclosing `sum`/`int`/derivative are never substituted (a slider named
+/// `k` does not leak into `sum(k=1..n, ...)`).
 pub fn subst_params(expr: &Expr, params: &std::collections::HashMap<String, f64>) -> Expr {
+    subst_inner(expr, params, &[])
+}
+
+fn subst_inner(
+    expr: &Expr,
+    params: &std::collections::HashMap<String, f64>,
+    skip: &[&str],
+) -> Expr {
     match expr {
         Expr::Num(n) => Expr::Num(*n),
-        Expr::Var(n) => params.get(n).map_or_else(|| Expr::Var(n.clone()), |v| Expr::Num(*v)),
-        Expr::Neg(a) => Expr::Neg(Box::new(subst_params(a, params))),
+        Expr::Var(n) => match skip.contains(&n.as_str()) {
+            true => Expr::Var(n.clone()),
+            false => params.get(n).map_or_else(|| Expr::Var(n.clone()), |v| Expr::Num(*v)),
+        },
+        Expr::Neg(a) => Expr::Neg(Box::new(subst_inner(a, params, skip))),
         Expr::Add(a, b) => Expr::Add(
-            Box::new(subst_params(a, params)),
-            Box::new(subst_params(b, params)),
+            Box::new(subst_inner(a, params, skip)),
+            Box::new(subst_inner(b, params, skip)),
         ),
         Expr::Sub(a, b) => Expr::Sub(
-            Box::new(subst_params(a, params)),
-            Box::new(subst_params(b, params)),
+            Box::new(subst_inner(a, params, skip)),
+            Box::new(subst_inner(b, params, skip)),
         ),
         Expr::Mul(a, b) => Expr::Mul(
-            Box::new(subst_params(a, params)),
-            Box::new(subst_params(b, params)),
+            Box::new(subst_inner(a, params, skip)),
+            Box::new(subst_inner(b, params, skip)),
         ),
         Expr::Div(a, b) => Expr::Div(
-            Box::new(subst_params(a, params)),
-            Box::new(subst_params(b, params)),
+            Box::new(subst_inner(a, params, skip)),
+            Box::new(subst_inner(b, params, skip)),
         ),
         Expr::Pow(a, b) => Expr::Pow(
-            Box::new(subst_params(a, params)),
-            Box::new(subst_params(b, params)),
+            Box::new(subst_inner(a, params, skip)),
+            Box::new(subst_inner(b, params, skip)),
         ),
         Expr::Call(name, args) => Expr::Call(
             name.clone(),
             args.iter()
-                .map(|a| subst_params(a, params))
+                .map(|a| subst_inner(a, params, skip))
                 .collect(),
         ),
+        Expr::Sum { var, from, to, body } => Expr::Sum {
+            var: var.clone(),
+            from: Box::new(subst_inner(from, params, skip)),
+            to: Box::new(subst_inner(to, params, skip)),
+            body: Box::new({
+                let mut nb: Vec<&str> = skip.to_vec();
+                nb.push(var.as_str());
+                subst_inner(body, params, &nb)
+            }),
+        },
+        Expr::Integral { var, from, to, body } => Expr::Integral {
+            var: var.clone(),
+            from: Box::new(subst_inner(from, params, skip)),
+            to: Box::new(subst_inner(to, params, skip)),
+            body: Box::new({
+                let mut nb: Vec<&str> = skip.to_vec();
+                nb.push(var.as_str());
+                subst_inner(body, params, &nb)
+            }),
+        },
+        Expr::Deriv { var, body } => Expr::Deriv {
+            var: var.clone(),
+            body: Box::new({
+                let mut nb: Vec<&str> = skip.to_vec();
+                nb.push(var.as_str());
+                subst_inner(body, params, &nb)
+            }),
+        },
     }
 }
 
@@ -1747,5 +2127,148 @@ mod tests {
             subst_params_kind(&kind, &params),
             Parsed::Regression(_)
         ));
+    }
+
+    // ---- M6: calculus (summation, integrals, derivatives) ----
+
+    #[test]
+    fn m6_sum_acceptance_5050() {
+        // Roadmap acceptance: sum(k=1..100, k) = 5050.
+        check("sum(k=1..100, k)", 0.0, 5050.0);
+    }
+
+    #[test]
+    fn m6_integral_acceptance_sin() {
+        // Roadmap acceptance: int(sin(x), x, 0, pi) = 2.
+        let v = eval_at("int(sin(x), x, 0, pi)", 0.0);
+        assert!((v - 2.0).abs() < 1e-9, "got {v}");
+    }
+
+    #[test]
+    fn m6_derivative_acceptance_x2_at_3() {
+        // Roadmap acceptance: derivative of x^2 at x=3 is 6 (prefix form).
+        let v = eval_at("d/dx x^2", 3.0);
+        assert!((v - 6.0).abs() < 1e-6, "got {v}");
+    }
+
+    #[test]
+    fn m6_derivative_postfix_prime() {
+        // Postfix form: (x^2)' at x=3 is 6.
+        let v = eval_at("x^2'", 3.0);
+        assert!((v - 6.0).abs() < 1e-6, "got {v}");
+        // Chained primes: second derivative of x^3 at x=2 is 6x = 12.
+        // Nested central differences lose ~8 digits to cancellation, so
+        // the tolerance is loose (1e-3) — chained primes are indicative,
+        // not high-precision.
+        let v2 = eval_at("x^3''", 2.0);
+        assert!((v2 - 12.0).abs() < 1e-3, "got {v2}");
+    }
+
+    #[test]
+    fn m6_derivative_other_variable() {
+        // d/dt t^2 at t=3 is 6 (t bound via eval_var).
+        let e = parse_ok("d/dt t^2");
+        let v = eval_var(&e, "t", 3.0);
+        assert!((v - 6.0).abs() < 1e-6, "got {v}");
+    }
+
+    #[test]
+    fn m6_derivative_unbound_var_is_nan() {
+        // d/dt with no t in scope (eval binds only x) is NaN, not a panic.
+        let e = parse_ok("d/dt t^2");
+        assert!(eval(&e, 3.0).is_nan());
+    }
+
+    #[test]
+    fn m6_polar_prime_uses_theta() {
+        // In polar form `'` differentiates w.r.t. theta: r = theta' is the
+        // constant 1 (a unit circle).
+        let Parsed::Polar(e) = curve("r=theta'") else {
+            panic!("expected polar")
+        };
+        let v = eval_var(&e, "theta", 1.0);
+        assert!((v - 1.0).abs() < 1e-6, "got {v}");
+    }
+
+    #[test]
+    fn m6_integral_of_polynomial_exact() {
+        // Simpson is exact for cubics: int(x^2, x, 0, 3) = 9.
+        check("int(x^2, x, 0, 3)", 0.0, 9.0);
+        // int(cos(x), x, 0, 2pi) = 0 over a full period.
+        let v = eval_at("int(cos(x), x, 0, 2*pi)", 0.0);
+        assert!(v.abs() < 1e-9, "got {v}");
+    }
+
+    #[test]
+    fn m6_variable_upper_limit_ftc() {
+        // d/dx int(t^2, t, 0, x) = x^2 (fundamental theorem of calculus):
+        // at x=2 the derivative is 4.
+        let v = eval_at("d/dx int(t^2, t, 0, x)", 2.0);
+        assert!((v - 4.0).abs() < 1e-6, "got {v}");
+    }
+
+    #[test]
+    fn m6_sum_body_uses_curve_variable() {
+        // The index is local; x stays the curve variable: sum(k=1..3, k*x)
+        // at x=2 is 2*(1+2+3) = 12.
+        check("sum(k=1..3, k*x)", 2.0, 12.0);
+    }
+
+    #[test]
+    fn m6_sum_bound_edges() {
+        // Non-integer bounds: ceil/floor. 1.5..3.7 → k = 2, 3.
+        check("sum(k=1.5..3.7, k)", 0.0, 5.0);
+        // Empty range sums to 0.
+        check("sum(k=5..1, k)", 0.0, 0.0);
+        // Reversed non-empty via float bounds: 2.9..3.1 → k = 3.
+        check("sum(k=2.9..3.1, k)", 0.0, 3.0);
+    }
+
+    #[test]
+    fn m6_sum_cap_is_nan() {
+        // Absurd bounds hit the term cap instead of hanging the renderer.
+        let v = eval_at("sum(k=1..10000000, k)", 0.0);
+        assert!(v.is_nan());
+    }
+
+    #[test]
+    fn m6_decimal_boundaries_tokenize() {
+        // `1.5` stays one number; `1..n` keeps the range operator intact.
+        check("sum(k=1.5..2.5, k)", 0.0, 2.0);
+        check("1.5+1.5", 0.0, 3.0);
+    }
+
+    #[test]
+    fn m6_bound_index_not_a_param() {
+        // `k` bound by the sum is not a slider param; the free `k` after
+        // the sum is — and substitution must not leak into the bound one.
+        let kind = curve("y=sum(k=1..3, k^2) + k");
+        assert_eq!(param_names(&kind), vec!["k".to_string()]);
+        let mut params = std::collections::HashMap::new();
+        params.insert("k".to_string(), 2.0);
+        let Parsed::Explicit(e) = subst_params_kind(&kind, &params) else {
+            panic!("expected explicit")
+        };
+        // sum(1..3, k^2) = 14 stays intact; the free k becomes 2 → 16.
+        assert!((eval(&e, 0.0) - 16.0).abs() < 1e-12, "got {}", eval(&e, 0.0));
+    }
+
+    #[test]
+    fn m6_explicit_form_with_sum() {
+        let Parsed::Explicit(e) = curve("y=sum(k=1..3, k^2)") else {
+            panic!("expected explicit")
+        };
+        assert!((eval(&e, 0.0) - 14.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn m6_errors() {
+        check_err("sum(k=1..100)"); // missing body/comma
+        check_err("sum(k 1..100, k)"); // missing '='
+        check_err("sum(k=1..100, k"); // missing ')'
+        check_err("sum(1..2, k)"); // no index variable
+        check_err("int(x, 0, pi)"); // no variable of integration
+        check_err("int(x, x, 0)"); // missing upper bound
+        check_err("1..2"); // bare range is not an expression
     }
 }
