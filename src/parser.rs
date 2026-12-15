@@ -343,6 +343,8 @@ enum TokenKind {
     Pipe,
     /// `:` — piecewise branch separator (`{x < 0: -x, 1}`).
     Colon,
+    /// `√` — Desmos radical sign; prefix unary operator.
+    Sqrt,
 }
 
 impl TokenKind {
@@ -509,7 +511,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ParseError> {
             '|' => TokenKind::Pipe,
             '%' => TokenKind::Percent,
             ':' => TokenKind::Colon,
-            // Desmos-style paste-friendly operators.
+            '√' => TokenKind::Sqrt,
+            // Desmos-style paste-friendly operators. The big-operator
+            // symbols become their word forms so the existing sum/prod/
+            // int grammars handle them.
+            '∫' => TokenKind::Ident("int".to_string()),
+            '∑' => TokenKind::Ident("sum".to_string()),
+            '∏' => TokenKind::Ident("prod".to_string()),
             '·' | '×' => TokenKind::Star,
             '−' => TokenKind::Minus,
             '≤' => TokenKind::Le,
@@ -539,7 +547,7 @@ fn with_implicit_multiplication(tokens: Vec<Token>) -> Vec<Token> {
         // closing bar of `|-5|`.
         let starts_value = matches!(
             tok.kind,
-            TokenKind::Number(_) | TokenKind::Ident(_) | TokenKind::LParen
+            TokenKind::Number(_) | TokenKind::Ident(_) | TokenKind::LParen | TokenKind::Sqrt
         );
         let ends_value = matches!(
             tok.kind,
@@ -826,6 +834,13 @@ impl Parser {
                 let inner = self.parse_expr(0)?;
                 self.expect(TokenKind::Pipe, "expected closing '|'")?;
                 Ok(Expr::Call("abs".to_string(), vec![inner]))
+            }
+            TokenKind::Sqrt => {
+                // Desmos radical: √9 = 3, √(x+1) = sqrt(x+1). Binding
+                // power 32 (tighter than ^) so √x^2 means (√x)^2.
+                self.pos += 1;
+                let inner = self.parse_expr(32)?;
+                Ok(Expr::Call("sqrt".to_string(), vec![inner]))
             }
             TokenKind::LBracket => {
                 // Literal list for list functions: [1, 2, 3].
@@ -3176,5 +3191,18 @@ mod tests {
         check("pi(x)", 2.0, 2.0 * std::f64::consts::PI);
         check("2(x+1)", 1.0, 4.0);
         check("(x+1)(x-1)", 3.0, 8.0);
+    }
+
+    #[test]
+    fn radical_and_big_operator_symbols() {
+        check("√9", 0.0, 3.0);
+        check("√(x+1)", 3.0, 2.0);
+        check("√x^2", 4.0, 4.0); // (√4)^2 = 4, Desmos-style
+        check("2√4", 0.0, 4.0);
+        check("√4!", 0.0, 24.0f64.sqrt());
+        // Big-operator symbols are the word forms.
+        check("∑(k=1..4, k)", 0.0, 10.0);
+        check("∏(k=1..4, k)", 0.0, 24.0);
+        check("∫(x, x, 0, 1)", 0.0, 0.5); // graphrat int grammar: f, var, a, b
     }
 }
