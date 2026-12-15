@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use image::{Rgb, RgbImage};
 use ratatui::{
     buffer::{Buffer, Cell},
     layout::{Constraint, Layout, Rect},
@@ -382,6 +383,25 @@ pub struct App {
     /// M5: ASCII fallback for analysis markers (`[ui] markers = "ascii"`),
     /// for terminals/fonts that cannot render the diamond/circle glyphs.
     pub markers_ascii: bool,
+    /// Stretch: undo history — document snapshots, oldest first.
+    undo_stack: Vec<UndoSnapshot>,
+    /// Stretch: redo history — undone snapshots, newest first.
+    redo_stack: Vec<UndoSnapshot>,
+    /// Stretch: suppress per-curve snapshots while a session load rebuilds
+    /// the curve list (one snapshot spans the whole load).
+    no_undo: bool,
+}
+
+/// Stretch: undo snapshot of the document state — curve source text,
+/// visibility, and palette color index, plus slider parameters. View state
+/// (viewport, palette choice, equal-aspect) is deliberately not undoable.
+#[derive(Debug, Clone)]
+struct UndoSnapshot {
+    /// (input, visible, palette color index), oldest first.
+    curves: Vec<(String, bool, usize)>,
+    params: HashMap<String, f64>,
+    param_idx: usize,
+    selected: usize,
 }
 
 impl Default for App {
@@ -419,6 +439,9 @@ impl App {
             status_note: None,
             drag: None,
             markers_ascii: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            no_undo: false,
         }
     }
 
@@ -671,6 +694,7 @@ impl App {
     /// message on failure (state unchanged).
     pub fn add_expression(&mut self, input: &str) -> Result<(), String> {
         let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
+        self.push_undo();
         let params = parser::param_names(&kind);
         let kind = self.with_defaults(&kind);
         let pal = palette(self.palette_idx);
@@ -698,6 +722,7 @@ impl App {
     /// M4: set a slider parameter and re-substitute it into every curve
     /// that uses it.
     pub fn set_param(&mut self, name: &str, value: f64) {
+        self.push_undo();
         self.params.insert(name.to_string(), value);
         for curve in &mut self.curves {
             if curve.params.iter().any(|p| p == name) {
@@ -746,6 +771,10 @@ impl App {
 
     /// Remove the most recently added curve.
     pub fn delete_last(&mut self) -> Option<Curve> {
+        if self.curves.is_empty() {
+            return None;
+        }
+        self.push_undo();
         self.curves.pop()
     }
 
@@ -761,6 +790,10 @@ impl App {
     /// Replace the expression of the curve at `idx` (keeps color and slot).
     pub fn replace_expression(&mut self, idx: usize, input: &str) -> Result<(), String> {
         let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
+        if idx >= self.curves.len() {
+            return Err("no such curve".to_string());
+        }
+        self.push_undo();
         let params = parser::param_names(&kind);
         let kind = self.with_defaults(&kind);
         match self.curves.get_mut(idx) {
@@ -773,6 +806,101 @@ impl App {
             }
             None => Err("no such curve".to_string()),
         }
+    }
+
+    // -- Stretch: undo / redo of document edits --------------------------
+
+    /// Undo history depth cap (oldest entries are dropped beyond this).
+    const UNDO_LIMIT: usize = 100;
+
+    /// Capture the current document state as an undo snapshot. Curve colors
+    /// are stored as palette indices so restores recolor with the palette
+    /// that is active at restore time.
+    fn snapshot(&self) -> UndoSnapshot {
+        let pal = palette(self.palette_idx);
+        UndoSnapshot {
+            curves: self
+                .curves
+                .iter()
+                .map(|c| {
+                    let idx = pal.iter().position(|p| *p == c.color).unwrap_or(0);
+                    (c.input.clone(), c.visible, idx)
+                })
+                .collect(),
+            params: self.params.clone(),
+            param_idx: self.param_idx,
+            selected: self.selected,
+        }
+    }
+
+    /// Push the current state onto the undo stack. A new edit clears the
+    /// redo stack; session loads set `no_undo` so rebuilding curves does not
+    /// flood the history.
+    fn push_undo(&mut self) {
+        if self.no_undo {
+            return;
+        }
+        let snap = self.snapshot();
+        self.undo_stack.push(snap);
+        if self.undo_stack.len() > Self::UNDO_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    /// Restore a snapshot: curves are re-parsed from their source text and
+    /// recolored with the current palette.
+    fn restore_snapshot(&mut self, snap: UndoSnapshot) {
+        let pal = palette(self.palette_idx);
+        let mut curves = Vec::with_capacity(snap.curves.len());
+        for (input, visible, color_idx) in &snap.curves {
+            if let Ok(kind) = parser::parse_curve(input) {
+                // Param names come from the raw parse — with_defaults
+                // substitutes values into the kind (same order as
+                // add_expression), which would erase the names.
+                let params = parser::param_names(&kind);
+                let kind = self.with_defaults(&kind);
+                curves.push(Curve {
+                    input: input.clone(),
+                    kind,
+                    color: pal[color_idx % pal.len()],
+                    visible: *visible,
+                    params,
+                });
+            }
+        }
+        self.curves = curves;
+        self.params = snap.params;
+        self.param_idx = snap.param_idx;
+        self.selected = snap.selected.min(self.curves.len().saturating_sub(1));
+        // Stale interactions never survive an undo.
+        self.editing = None;
+        self.trace = None;
+        self.drag = None;
+        self.last_error = None;
+    }
+
+    /// Undo the last document change (add/edit/delete/visibility/parameter).
+    /// Returns whether anything was undone.
+    pub fn undo(&mut self) -> bool {
+        let Some(snap) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.redo_stack.push(current);
+        self.restore_snapshot(snap);
+        true
+    }
+
+    /// Redo the last undone change. Returns whether anything was redone.
+    pub fn redo(&mut self) -> bool {
+        let Some(snap) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = self.snapshot();
+        self.undo_stack.push(current);
+        self.restore_snapshot(snap);
+        true
     }
 
     /// Pure key handling: mutate state, report whether to quit.
@@ -823,10 +951,55 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('v')) => {
                 if let Some(idx) = self.selected_idx() {
-                    if let Some(c) = self.curves.get_mut(idx) {
-                        c.visible = !c.visible;
-                    }
+                    self.push_undo();
+                    self.curves[idx].visible = !self.curves[idx].visible;
                 }
+                Action::Continue
+            }
+            // Stretch: undo / redo of document edits (curves + parameters).
+            (m, KeyCode::Char('z') | KeyCode::Char('Z'))
+                if m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.status_note = Some(if self.undo() {
+                    "undid".to_string()
+                } else {
+                    "nothing to undo".to_string()
+                });
+                Action::Continue
+            }
+            (m, KeyCode::Char('y') | KeyCode::Char('Y'))
+                if m.contains(KeyModifiers::CONTROL) =>
+            {
+                self.status_note = Some(if self.redo() {
+                    "redid".to_string()
+                } else {
+                    "nothing to redo".to_string()
+                });
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('u')) => {
+                self.status_note = Some(if self.undo() {
+                    "undid".to_string()
+                } else {
+                    "nothing to undo".to_string()
+                });
+                Action::Continue
+            }
+            (_, KeyCode::Char('U')) => {
+                self.status_note = Some(if self.redo() {
+                    "redid".to_string()
+                } else {
+                    "nothing to redo".to_string()
+                });
+                Action::Continue
+            }
+            // Stretch: image export of the current view.
+            (KeyModifiers::NONE, KeyCode::Char('p')) => {
+                self.export_png_default();
+                Action::Continue
+            }
+            (_, KeyCode::Char('P')) => {
+                self.export_svg_default();
                 Action::Continue
             }
             (_, KeyCode::Tab) | (_, KeyCode::BackTab) => {
@@ -1239,6 +1412,26 @@ impl App {
         let path = std::path::Path::new("graphrat.csv");
         match export_csv(self, path) {
             Ok(n) => self.status_note = Some(format!("exported {n} points → graphrat.csv")),
+            Err(e) => self.status_note = Some(format!("export failed: {e}")),
+        }
+    }
+
+    /// Stretch: export the current view as `graphrat.png`.
+    fn export_png_default(&mut self) {
+        let path = std::path::Path::new("graphrat.png");
+        match export_png(self, path) {
+            Ok((w, h)) => {
+                self.status_note = Some(format!("exported {w}×{h} → graphrat.png"))
+            }
+            Err(e) => self.status_note = Some(format!("export failed: {e}")),
+        }
+    }
+
+    /// Stretch: export the current view as `graphrat.svg`.
+    fn export_svg_default(&mut self) {
+        let path = std::path::Path::new("graphrat.svg");
+        match export_svg(self, path) {
+            Ok(n) => self.status_note = Some(format!("exported {n} bytes → graphrat.svg")),
             Err(e) => self.status_note = Some(format!("export failed: {e}")),
         }
     }
@@ -2839,9 +3032,9 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 40 rows: fits the M5 session/export keys plus the M6 Calculus
-    // section without clipping.
-    let height = area.height.min(40);
+    // 42 rows: fits the M5 session/export keys, the M6 Calculus section,
+    // and the stretch undo/export keys without clipping.
+    let height = area.height.min(42);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -2908,6 +3101,8 @@ fn render_help(app: &App, frame: &mut Frame) {
         section(" Session"),
         item("  s save · o load (~/.local/share/graphrat/)"),
         item("  x export data list → graphrat.csv"),
+        item("  p export view → graphrat.png · P → graphrat.svg"),
+        item("  u / Ctrl+Z undo · U / Ctrl+Y redo"),
         item("  c palette · = equal aspect"),
         Line::from(""),
         Line::from(Span::styled(
@@ -3049,6 +3244,10 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
         parser::parse_curve(input).map_err(|e| format!("curve {input:?}: {e}"))?;
     }
     // Apply.
+    // Stretch: one undo snapshot spans the whole load — undo restores the
+    // pre-load document; the per-curve rebuild is not individually undoable.
+    app.push_undo();
+    app.no_undo = true;
     app.curves.clear();
     app.params.clear();
     for (name, value) in params {
@@ -3067,6 +3266,7 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
         app.curves[last].visible = visible;
         app.curves[last].color = pal[color_idx % pal.len()];
     }
+    app.no_undo = false;
     app.selected = selected.min(app.curves.len().saturating_sub(1));
     app.param_idx = 0;
     app.trace = None;
@@ -3099,6 +3299,700 @@ pub fn export_csv(app: &App, path: &std::path::Path) -> Result<usize, String> {
     }
     std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(data.len())
+}
+
+// ---------------------------------------------------------------------------
+// Stretch: image export (PNG / SVG) of the current view.
+// ---------------------------------------------------------------------------
+
+/// Canvas size for image exports: 1200 px wide, height following the on-screen
+/// plot aspect (so the export matches what the user sees), falling back to a
+/// 3:2 canvas before the first frame has set `last_area`.
+fn export_canvas(app: &App) -> (u32, u32) {
+    let area = app.last_area;
+    let inner = compute_layout(area).plot_inner;
+    if inner.width >= 8 && inner.height >= 8 {
+        let h = (1200 * u32::from(inner.height) / u32::from(inner.width)).clamp(400, 2000);
+        (1200, h)
+    } else {
+        (1200, 800)
+    }
+}
+
+/// One drawable of the export scene, all coordinates in world space — the
+/// same sampling the TUI renderer uses, decoupled from the terminal buffer.
+#[derive(Default)]
+struct Scene {
+    /// Polylines; `(f64::NAN, f64::NAN)` entries separate runs.
+    runs: Vec<(Color, Vec<(f64, f64)>)>,
+    /// Marching-squares boundary segments (implicit curves, inequality edges).
+    segments: Vec<(Color, Vec<[(f64, f64); 2]>)>,
+    /// Data-list points, drawn as dots.
+    dots: Vec<(Color, Vec<(f64, f64)>)>,
+    /// Analysis markers `(x, y, kind, color)`; kind: 0 root, 1 intersection,
+    /// 2 plotted point.
+    markers: Vec<(f64, f64, u8, Color)>,
+    /// Shaded inequality regions `(color, kind, restriction)`.
+    shaded: Vec<(Color, parser::Parsed, Option<parser::Constraint>)>,
+}
+
+/// Collect everything drawable for the current viewport. `w`/`h` are the
+/// export canvas size in pixels; the marching-squares lattice samples at
+/// half resolution and explicit curves at 2 samples per pixel.
+fn build_scene(app: &App, w: u32, h: u32) -> Scene {
+    let vp = &app.viewport;
+    let mut scene = Scene::default();
+    let lattice = Rect::new(0, 0, (w / 2).max(2) as u16, (h / 2).max(2) as u16);
+    let x_samples = (w as usize) * 2;
+    for curve in app.curves.iter().filter(|c| c.visible) {
+        let (kind, restriction) = curve_parts(&curve.kind);
+        match kind {
+            parser::Parsed::Point(..) => {
+                if let Some((x, y)) = curve.as_point() {
+                    scene.markers.push((x, y, 2, curve.color));
+                }
+            }
+            parser::Parsed::Explicit(expr) => {
+                let pts: Vec<(f64, f64)> = (0..=x_samples)
+                    .map(|i| {
+                        let x = vp.x_min + vp.x_span() * (i as f64) / (x_samples as f64);
+                        let y = parser::eval(expr, x);
+                        match restriction {
+                            Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
+                            _ => (x, y),
+                        }
+                    })
+                    .collect();
+                scene.runs.push((curve.color, pts));
+            }
+            parser::Parsed::Polar(expr) => {
+                let pts: Vec<(f64, f64)> = (0..=PARAM_SAMPLES)
+                    .map(|i| {
+                        let th = -PARAM_RANGE
+                            + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                        let r = parser::eval_var(expr, "theta", th);
+                        let (x, y) = (r * th.cos(), r * th.sin());
+                        match restriction {
+                            Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
+                            _ => (x, y),
+                        }
+                    })
+                    .collect();
+                scene.runs.push((curve.color, pts));
+            }
+            parser::Parsed::Parametric(xe, ye) => {
+                let pts: Vec<(f64, f64)> = (0..=PARAM_SAMPLES)
+                    .map(|i| {
+                        let t = -PARAM_RANGE
+                            + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                        let (x, y) = (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
+                        match restriction {
+                            Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
+                            _ => (x, y),
+                        }
+                    })
+                    .collect();
+                scene.runs.push((curve.color, pts));
+            }
+            parser::Parsed::Implicit(expr) => {
+                let f = |x: f64, y: f64| parser::eval2(expr, x, y);
+                let segments = marching_squares(&f, vp, lattice);
+                let kept: Vec<[(f64, f64); 2]> = segments
+                    .into_iter()
+                    .filter(|seg| segment_allowed(seg, restriction))
+                    .collect();
+                scene.segments.push((curve.color, kept));
+            }
+            parser::Parsed::Inequality(lhs, op, rhs) => {
+                // Boundary F = lhs - rhs = 0 (same expression as plot_curves).
+                let f_expr = parser::Expr::Sub(Box::new(lhs.clone()), Box::new(rhs.clone()));
+                let f = |x: f64, y: f64| parser::eval2(&f_expr, x, y);
+                let segments = marching_squares(&f, vp, lattice);
+                let kept: Vec<[(f64, f64); 2]> = segments
+                    .into_iter()
+                    .filter(|seg| segment_allowed(seg, restriction))
+                    .collect();
+                scene.segments.push((curve.color, kept));
+                if *op != parser::CmpOp::Ne {
+                    let shaded_kind = parser::Parsed::Inequality(lhs.clone(), *op, rhs.clone());
+                    scene
+                        .shaded
+                        .push((curve.color, shaded_kind, restriction.cloned()));
+                }
+            }
+            parser::Parsed::List(values) => {
+                let dots: Vec<(f64, f64)> = values
+                    .iter()
+                    .take(10_000)
+                    .enumerate()
+                    .map(|(i, v)| (i as f64 + 1.0, *v))
+                    .collect();
+                scene.dots.push((curve.color, dots));
+            }
+            parser::Parsed::Regression(model) => {
+                // Fit the most recent visible data list (same as plot_curves).
+                let Some(data) = app.curves.iter().rev().find_map(|c| {
+                    if !c.visible {
+                        return None;
+                    }
+                    match &c.kind {
+                        parser::Parsed::List(values) => Some(
+                            values
+                                .iter()
+                                .enumerate()
+                                .map(|(i, v)| (i as f64 + 1.0, *v))
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    }
+                }) else {
+                    continue;
+                };
+                let Some(fitted) = fit_regression(model, &data) else {
+                    continue;
+                };
+                let x_min = data.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let x_max = data.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                if !(x_min.is_finite() && x_max.is_finite()) || x_max <= x_min {
+                    continue;
+                }
+                let samples = (x_samples).clamp(64, 1024);
+                let step = (x_max - x_min) / samples as f64;
+                let pts: Vec<(f64, f64)> = (0..=samples)
+                    .map(|i| {
+                        let x = x_min + step * i as f64;
+                        let y = parser::eval(&fitted, x);
+                        match restriction {
+                            Some(c) if !c.holds(x, y) || !y.is_finite() => (f64::NAN, f64::NAN),
+                            _ => (x, y),
+                        }
+                    })
+                    .collect();
+                scene.runs.push((curve.color, pts));
+            }
+            parser::Parsed::Constrained(..) => {}
+        }
+    }
+    // Analysis markers — same rules as draw_analysis_markers (explicit curves
+    // only, capped counts).
+    const MAX_CURVES: usize = 8;
+    const MAX_MARKS: usize = 8;
+    let explicit: Vec<(&Curve, &parser::Expr)> = app
+        .curves
+        .iter()
+        .filter(|c| c.visible)
+        .filter_map(|c| match &c.kind {
+            parser::Parsed::Explicit(e) => Some((c, e)),
+            _ => None,
+        })
+        .collect();
+    if !explicit.is_empty() && explicit.len() <= MAX_CURVES {
+        for (curve, expr) in &explicit {
+            let expr = *expr;
+            for x in find_roots(|x| parser::eval(expr, x), vp.x_min, vp.x_max, MAX_MARKS) {
+                if vp.on_screen(x, 0.0) {
+                    scene.markers.push((x, 0.0, 0, curve.color));
+                }
+            }
+        }
+        for (i, (ca, ea)) in explicit.iter().enumerate() {
+            for (_cb, eb) in &explicit[i + 1..] {
+                let ea = *ea;
+                let eb = *eb;
+                let xs = find_intersections(
+                    |x| parser::eval(ea, x),
+                    |x| parser::eval(eb, x),
+                    vp.x_min,
+                    vp.x_max,
+                    MAX_MARKS,
+                );
+                for x in xs {
+                    let y = parser::eval(ea, x);
+                    if vp.on_screen(x, y) {
+                        scene.markers.push((x, y, 1, ca.color));
+                    }
+                }
+            }
+        }
+    }
+    scene
+}
+
+/// RGB triple for a ratatui color. Curves always carry palette RGBs; anything
+/// else falls back to the Mocha text color.
+fn color_hex(c: Color) -> (u8, u8, u8) {
+    match c {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (205, 214, 244),
+    }
+}
+
+fn hex_str(c: Color) -> String {
+    let (r, g, b) = color_hex(c);
+    format!("{r:02x}{g:02x}{b:02x}")
+}
+
+fn svg_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Split a world-space series into runs of finite points, breaking at
+/// non-finite values and asymptote-sized jumps (same rule as
+/// `rasterize_series`: a world-space jump of one viewport height or more).
+fn split_runs(pts: &[(f64, f64)], y_span: f64) -> Vec<Vec<(f64, f64)>> {
+    let mut runs = Vec::new();
+    let mut cur: Vec<(f64, f64)> = Vec::new();
+    let mut prev: Option<f64> = None;
+    for &(x, y) in pts {
+        if !x.is_finite() || !y.is_finite() {
+            if cur.len() > 1 {
+                runs.push(std::mem::take(&mut cur));
+            }
+            prev = None;
+            continue;
+        }
+        if let Some(py) = prev {
+            if (y - py).abs() >= y_span {
+                if cur.len() > 1 {
+                    runs.push(std::mem::take(&mut cur));
+                }
+            }
+        }
+        cur.push((x, y));
+        prev = Some(y);
+    }
+    if cur.len() > 1 {
+        runs.push(cur);
+    }
+    runs
+}
+
+/// Stretch: export the current view as a standalone SVG — vectors, grid with
+/// tick labels, shaded inequality regions, analysis markers, and a legend
+/// carrying each curve's input text. Returns the file size in bytes.
+pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
+    let (w, h) = export_canvas(app);
+    let vp = &app.viewport;
+    let scene = build_scene(app, w, h);
+    let sx = |x: f64| (x - vp.x_min) / vp.x_span() * (w as f64 - 1.0);
+    let sy = |y: f64| (vp.y_max - y) / vp.y_span() * (h as f64 - 1.0);
+    // Keep far-offscreen coordinates bounded so the file stays sane.
+    let lim = (h as f64) * 2.0;
+    let clamp_x = |v: f64| v.clamp(-lim, w as f64 + lim);
+    let clamp_y = |v: f64| v.clamp(-lim, h as f64 + lim);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"monospace\">\n"
+    ));
+    // Background.
+    let bg = match app.theme.canvas() {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (17, 17, 27), // crust
+    };
+    out.push_str(&format!(
+        "<rect width=\"{w}\" height=\"{h}\" fill=\"#{:02x}{:02x}{:02x}\"/>\n",
+        bg.0, bg.1, bg.2
+    ));
+    // Grid + axes + tick labels.
+    let (gr, gg, gb) = color_hex(GRID_COLOR);
+    let (ar, ag, ab) = color_hex(AXIS_COLOR);
+    let (tr, tg, tb) = color_hex(Color::Reset);
+    let text_hex = format!("{tr:02x}{tg:02x}{tb:02x}");
+    let step_x = grid_step(vp.x_span());
+    let step_y = grid_step(vp.y_span());
+    let mut gx = (vp.x_min / step_x).ceil() * step_x;
+    while gx <= vp.x_max + step_x * 1e-9 {
+        let cx = sx(gx);
+        let is_axis = gx.abs() < step_x * 1e-9;
+        let (hex, width) = if is_axis {
+            (format!("{ar:02x}{ag:02x}{ab:02x}"), 1.5)
+        } else {
+            (format!("{gr:02x}{gg:02x}{gb:02x}"), 1.0)
+        };
+        out.push_str(&format!(
+            "<line x1=\"{cx:.1}\" y1=\"0\" x2=\"{cx:.1}\" y2=\"{h}\" stroke=\"#{hex}\" stroke-width=\"{width}\"/>\n"
+        ));
+        if !is_axis {
+            let ty = (sy(0.0) + 16.0).clamp(14.0, h as f64 - 6.0);
+            out.push_str(&format!(
+                "<text x=\"{cx:.1}\" y=\"{ty:.1}\" fill=\"#{text_hex}\" font-size=\"12\" text-anchor=\"middle\">{}</text>\n",
+                fmt_num(gx)
+            ));
+        }
+        gx += step_x;
+    }
+    let mut gy = (vp.y_min / step_y).ceil() * step_y;
+    while gy <= vp.y_max + step_y * 1e-9 {
+        let cy = sy(gy);
+        let is_axis = gy.abs() < step_y * 1e-9;
+        let (hex, width) = if is_axis {
+            (format!("{ar:02x}{ag:02x}{ab:02x}"), 1.5)
+        } else {
+            (format!("{gr:02x}{gg:02x}{gb:02x}"), 1.0)
+        };
+        out.push_str(&format!(
+            "<line x1=\"0\" y1=\"{cy:.1}\" x2=\"{w}\" y2=\"{cy:.1}\" stroke=\"#{hex}\" stroke-width=\"{width}\"/>\n"
+        ));
+        if !is_axis {
+            let tx = (sx(0.0) - 6.0).clamp(34.0, w as f64 - 6.0);
+            out.push_str(&format!(
+                "<text x=\"{tx:.1}\" y=\"{:.1}\" fill=\"#{text_hex}\" font-size=\"12\" text-anchor=\"end\">{}</text>\n",
+                cy + 4.0,
+                fmt_num(gy)
+            ));
+        }
+        gy += step_y;
+    }
+    // Shaded inequality regions (coarse cell grid, like the TUI's ░ fill).
+    let cell = 8.0;
+    for (color, kind, restriction) in &scene.shaded {
+        let (lhs, op, rhs) = match kind {
+            parser::Parsed::Inequality(lhs, op, rhs) => (lhs, *op, rhs),
+            _ => continue,
+        };
+        let hex = hex_str(*color);
+        let mut py = 0.0;
+        while py < h as f64 {
+            let mut px = 0.0;
+            while px < w as f64 {
+                let wx = vp.x_min + (px + cell / 2.0) / (w as f64) * vp.x_span();
+                let wy = vp.y_max - (py + cell / 2.0) / (h as f64) * vp.y_span();
+                let holds = op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy))
+                    && restriction
+                        .as_ref()
+                        .map_or(true, |c| c.holds(wx, wy));
+                if holds {
+                    out.push_str(&format!(
+                        "<rect x=\"{px:.0}\" y=\"{py:.0}\" width=\"{cell:.0}\" height=\"{cell:.0}\" fill=\"#{hex}\" fill-opacity=\"0.22\"/>\n"
+                    ));
+                }
+                px += cell;
+            }
+            py += cell;
+        }
+    }
+    // Curve runs as polylines.
+    for (color, pts) in &scene.runs {
+        let hex = hex_str(*color);
+        for run in split_runs(pts, vp.y_span()) {
+            let mut points = String::new();
+            for &(x, y) in &run {
+                points.push_str(&format!(
+                    "{:.1},{:.1} ",
+                    clamp_x(sx(x)),
+                    clamp_y(sy(y))
+                ));
+            }
+            out.push_str(&format!(
+                "<polyline points=\"{}\" fill=\"none\" stroke=\"#{hex}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\n",
+                points.trim_end()
+            ));
+        }
+    }
+    // Implicit / inequality boundaries.
+    for (color, segs) in &scene.segments {
+        let hex = hex_str(*color);
+        let mut d = String::new();
+        for seg in segs {
+            d.push_str(&format!(
+                "M{:.1} {:.1} L{:.1} {:.1} ",
+                clamp_x(sx(seg[0].0)),
+                clamp_y(sy(seg[0].1)),
+                clamp_x(sx(seg[1].0)),
+                clamp_y(sy(seg[1].1))
+            ));
+        }
+        if !d.is_empty() {
+            out.push_str(&format!(
+                "<path d=\"{}\" fill=\"none\" stroke=\"#{hex}\" stroke-width=\"2\"/>\n",
+                d.trim_end()
+            ));
+        }
+    }
+    // Data-list dots.
+    for (color, dots) in &scene.dots {
+        let hex = hex_str(*color);
+        for &(x, y) in dots {
+            let (cx, cy) = (sx(x), sy(y));
+            if cx < -4.0 || cx > w as f64 + 4.0 || cy < -4.0 || cy > h as f64 + 4.0 {
+                continue;
+            }
+            out.push_str(&format!(
+                "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"3\" fill=\"#{hex}\"/>\n"
+            ));
+        }
+    }
+    // Analysis markers: roots = hollow diamond, intersections = filled
+    // diamond, points = filled disc with coordinate label.
+    for (x, y, kind, color) in &scene.markers {
+        let (cx, cy) = (sx(*x), sy(*y));
+        if cx < -10.0 || cx > w as f64 + 10.0 || cy < -10.0 || cy > h as f64 + 10.0 {
+            continue;
+        }
+        let hex = hex_str(*color);
+        let r = 6.0;
+        match kind {
+            0 => out.push_str(&format!(
+                "<path d=\"M{cx:.1} {:.1} L{:.1} {cy:.1} L{cx:.1} {:.1} L{:.1} {cy:.1} Z\" fill=\"none\" stroke=\"#{hex}\" stroke-width=\"2\"/>\n",
+                cy - r, cx + r, cy + r, cx - r
+            )),
+            1 => out.push_str(&format!(
+                "<path d=\"M{cx:.1} {:.1} L{:.1} {cy:.1} L{cx:.1} {:.1} L{:.1} {cy:.1} Z\" fill=\"#{hex}\"/>\n",
+                cy - r, cx + r, cy + r, cx - r
+            )),
+            _ => {
+                out.push_str(&format!(
+                    "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"4\" fill=\"#{hex}\"/>\n"
+                ));
+                out.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#{hex}\" font-size=\"12\">({}, {})</text>\n",
+                    cx + 8.0,
+                    cy - 8.0,
+                    fmt_num(*x),
+                    fmt_num(*y)
+                ));
+            }
+        }
+    }
+    // Legend: curve swatches with input text, top right.
+    let mut ly = 24.0;
+    for curve in app.curves.iter().filter(|c| c.visible) {
+        let hex = hex_str(curve.color);
+        out.push_str(&format!(
+            "<line x1=\"{}\" y1=\"{ly:.0}\" x2=\"{}\" y2=\"{ly:.0}\" stroke=\"#{hex}\" stroke-width=\"3\"/>\n",
+            w as f64 - 250.0,
+            w as f64 - 226.0
+        ));
+        out.push_str(&format!(
+            "<text x=\"{}\" y=\"{:.0}\" fill=\"#{text_hex}\" font-size=\"13\">{}</text>\n",
+            w as f64 - 218.0,
+            ly + 4.0,
+            svg_escape(&curve.input)
+        ));
+        ly += 18.0;
+    }
+    out.push_str("</svg>\n");
+    std::fs::write(path, &out).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(out.len())
+}
+
+/// Set one pixel, ignoring out-of-bounds coordinates.
+fn png_set(img: &mut RgbImage, x: i64, y: i64, rgb: (u8, u8, u8)) {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    if x >= 0 && y >= 0 && x < w && y < h {
+        img.put_pixel(x as u32, y as u32, Rgb([rgb.0, rgb.1, rgb.2]));
+    }
+}
+
+/// Fill an axis-aligned block (clipped to the canvas).
+fn png_block(img: &mut RgbImage, x: i64, y: i64, w: i64, h: i64, rgb: (u8, u8, u8)) {
+    for dy in 0..h {
+        for dx in 0..w {
+            png_set(img, x + dx, y + dy, rgb);
+        }
+    }
+}
+
+/// Bresenham line, `thick` px wide.
+fn png_line(
+    img: &mut RgbImage,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    rgb: (u8, u8, u8),
+    thick: i64,
+) {
+    let mut x = x0.round() as i64;
+    let mut y = y0.round() as i64;
+    let (xe, ye) = (x1.round() as i64, y1.round() as i64);
+    let dx = (xe - x).abs();
+    let dy = (ye - y).abs();
+    let sxg = if x < xe { 1 } else { -1 };
+    let syg = if y < ye { 1 } else { -1 };
+    let mut err = dx - dy;
+    loop {
+        png_block(img, x - thick / 2, y - thick / 2, thick, thick, rgb);
+        if x == xe && y == ye {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 > -dy {
+            err -= dy;
+            x += sxg;
+        }
+        if e2 < dx {
+            err += dx;
+            y += syg;
+        }
+    }
+}
+
+/// Diamond marker; `hollow` draws a ring instead of a filled shape.
+fn png_diamond(img: &mut RgbImage, cx: i64, cy: i64, r: i64, rgb: (u8, u8, u8), hollow: bool) {
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let d = dx.abs() + dy.abs(); // Manhattan distance = diamond
+            if d <= r && (!hollow || d >= r - 1) {
+                png_set(img, cx + dx, cy + dy, rgb);
+            }
+        }
+    }
+}
+
+/// Filled disc.
+fn png_disc(img: &mut RgbImage, cx: i64, cy: i64, r: i64, rgb: (u8, u8, u8)) {
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r * r {
+                png_set(img, cx + dx, cy + dy, rgb);
+            }
+        }
+    }
+}
+
+/// Stretch: export the current view as a PNG raster — grid, shaded regions,
+/// curves, dots, and analysis markers (no text labels; use the SVG export
+/// for labeled output). Returns the canvas size.
+pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), String> {
+    let (w, h) = export_canvas(app);
+    let vp = &app.viewport;
+    let scene = build_scene(app, w, h);
+    let bg = match app.theme.canvas() {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (17, 17, 27), // crust
+    };
+    let mut img = RgbImage::from_pixel(w, h, Rgb([bg.0, bg.1, bg.2]));
+    let sx = |x: f64| (x - vp.x_min) / vp.x_span() * (w as f64 - 1.0);
+    let sy = |y: f64| (vp.y_max - y) / vp.y_span() * (h as f64 - 1.0);
+    // Grid + axes.
+    let grid_rgb = color_hex(GRID_COLOR);
+    let axis_rgb = color_hex(AXIS_COLOR);
+    let step_x = grid_step(vp.x_span());
+    let step_y = grid_step(vp.y_span());
+    let mut gx = (vp.x_min / step_x).ceil() * step_x;
+    while gx <= vp.x_max + step_x * 1e-9 {
+        let is_axis = gx.abs() < step_x * 1e-9;
+        let rgb = if is_axis { axis_rgb } else { grid_rgb };
+        let cx = sx(gx).round() as i64;
+        for y in 0..h as i64 {
+            png_set(&mut img, cx, y, rgb);
+        }
+        gx += step_x;
+    }
+    let mut gy = (vp.y_min / step_y).ceil() * step_y;
+    while gy <= vp.y_max + step_y * 1e-9 {
+        let is_axis = gy.abs() < step_y * 1e-9;
+        let rgb = if is_axis { axis_rgb } else { grid_rgb };
+        let cy = sy(gy).round() as i64;
+        for x in 0..w as i64 {
+            png_set(&mut img, x, cy, rgb);
+        }
+        gy += step_y;
+    }
+    // Shaded regions: 2 px cells blended 25% toward the curve color.
+    let shade = |c: (u8, u8, u8)| -> (u8, u8, u8) {
+        (
+            ((u16::from(bg.0) * 3 + u16::from(c.0)) / 4) as u8,
+            ((u16::from(bg.1) * 3 + u16::from(c.1)) / 4) as u8,
+            ((u16::from(bg.2) * 3 + u16::from(c.2)) / 4) as u8,
+        )
+    };
+    for (color, kind, restriction) in &scene.shaded {
+        let (lhs, op, rhs) = match kind {
+            parser::Parsed::Inequality(lhs, op, rhs) => (lhs, *op, rhs),
+            _ => continue,
+        };
+        let rgb = shade(color_hex(*color));
+        let mut py = 0i64;
+        while py < h as i64 {
+            let mut px = 0i64;
+            while px < w as i64 {
+                let wx = vp.x_min + (px as f64 + 1.0) / (w as f64) * vp.x_span();
+                let wy = vp.y_max - (py as f64 + 1.0) / (h as f64) * vp.y_span();
+                if op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy))
+                    && restriction
+                        .as_ref()
+                        .map_or(true, |c| c.holds(wx, wy))
+                {
+                    png_block(&mut img, px, py, 2, 2, rgb);
+                }
+                px += 2;
+            }
+            py += 2;
+        }
+    }
+    // Curve runs: clamp endpoints to just outside the canvas; the run-split
+    // rules (non-finite, asymptote jumps) prevent false connections.
+    for (color, pts) in &scene.runs {
+        let rgb = color_hex(*color);
+        let mut prev: Option<(f64, f64)> = None;
+        for &(x, y) in pts {
+            if !x.is_finite() || !y.is_finite() {
+                prev = None;
+                continue;
+            }
+            let (px, py) = (sx(x), sy(y));
+            if let Some((qx, qy)) = prev {
+                png_line(
+                    &mut img,
+                    qx.clamp(-2.0, w as f64 + 1.0),
+                    qy.clamp(-2.0, h as f64 + 1.0),
+                    px.clamp(-2.0, w as f64 + 1.0),
+                    py.clamp(-2.0, h as f64 + 1.0),
+                    rgb,
+                    2,
+                );
+            }
+            prev = Some((px, py));
+        }
+    }
+    // Boundaries (implicit / inequality edges).
+    for (color, segs) in &scene.segments {
+        let rgb = color_hex(*color);
+        for seg in segs {
+            png_line(
+                &mut img,
+                sx(seg[0].0),
+                sy(seg[0].1),
+                sx(seg[1].0),
+                sy(seg[1].1),
+                rgb,
+                2,
+            );
+        }
+    }
+    // Data dots.
+    for (color, dots) in &scene.dots {
+        let rgb = color_hex(*color);
+        for &(x, y) in dots {
+            let (cx, cy) = (sx(x).round() as i64, sy(y).round() as i64);
+            png_block(&mut img, cx - 1, cy - 1, 3, 3, rgb);
+        }
+    }
+    // Analysis markers.
+    for (x, y, kind, color) in &scene.markers {
+        let (cx, cy) = (sx(*x).round() as i64, sy(*y).round() as i64);
+        let rgb = color_hex(*color);
+        match kind {
+            0 => png_diamond(&mut img, cx, cy, 5, rgb, true),
+            1 => png_diamond(&mut img, cx, cy, 5, rgb, false),
+            _ => png_disc(&mut img, cx, cy, 3, rgb),
+        }
+    }
+    img.save(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((w, h))
 }
 
 #[cfg(test)]
@@ -4633,4 +5527,145 @@ unknown = 42
         });
         assert!(app.input_mode, "add row starts a new expression");
     }
+
+    // -- Stretch: undo / redo ----------------------------------------------
+
+    #[test]
+    fn undo_redo_add_and_delete() {
+        let mut app = App::empty();
+        assert!(!app.undo(), "nothing to undo on a fresh app");
+        assert!(!app.redo(), "nothing to redo on a fresh app");
+        app.add_expression("x^2").expect("add");
+        app.add_expression("sin(x)").expect("add");
+        assert_eq!(app.curves.len(), 2);
+        assert!(app.undo(), "undo removes the last add");
+        assert_eq!(app.curves.len(), 1);
+        assert_eq!(app.curves[0].input, "x^2");
+        assert!(app.redo(), "redo restores the removed curve");
+        assert_eq!(app.curves.len(), 2);
+        assert_eq!(app.curves[1].input, "sin(x)");
+        assert!(app.undo(), "undo again");
+        assert!(app.undo(), "undo removes the first add");
+        assert_eq!(app.curves.len(), 0);
+        assert!(app.redo(), "redo restores it");
+        assert_eq!(app.curves.len(), 1);
+    }
+
+    #[test]
+    fn undo_redo_via_keys() {
+        let mut app = App::empty();
+        app.add_expression("x^2").expect("add");
+        app.add_expression("cos(x)").expect("add");
+        let ctrl_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        app.handle_key(ctrl_z);
+        assert_eq!(app.curves.len(), 1, "Ctrl+Z undoes the last add");
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.curves.len(), 0, "u also undoes");
+        app.handle_key(key(KeyCode::Char('U')));
+        assert_eq!(app.curves.len(), 1, "U redoes");
+        app.handle_key(ctrl_y);
+        assert_eq!(app.curves.len(), 2, "Ctrl+Y also redoes");
+        assert_eq!(app.curves[1].input, "cos(x)");
+    }
+
+    #[test]
+    fn undo_redo_visibility_and_params() {
+        let mut app = App::empty();
+        app.add_expression("a*sin(x)").expect("add");
+        assert!(app.curves[0].visible);
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(!app.curves[0].visible, "v hides the selected curve");
+        app.handle_key(key(KeyCode::Char('u')));
+        assert!(app.curves[0].visible, "undo restores visibility");
+        app.nudge_param(0.5);
+        assert_eq!(app.params.get("a"), Some(&1.5));
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.params.get("a"), Some(&1.0), "undo restores the slider");
+    }
+
+    #[test]
+    fn redo_cleared_by_new_edit() {
+        let mut app = App::empty();
+        app.add_expression("x^2").expect("add");
+        app.add_expression("sin(x)").expect("add");
+        app.handle_key(key(KeyCode::Char('u'))); // undo the second add
+        assert_eq!(app.curves.len(), 1);
+        app.add_expression("cos(x)").expect("add");
+        assert!(!app.redo(), "a new edit clears the redo stack");
+        assert_eq!(app.curves.len(), 2);
+        assert_eq!(app.curves[1].input, "cos(x)");
+    }
+
+    #[test]
+    fn undo_spans_whole_session_load() {
+        let dir = std::env::temp_dir().join(format!("graphrat-undo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("session.gr");
+        let mut app = App::empty();
+        app.add_expression("x^2").expect("add");
+        save_session(&app, &path).expect("save");
+        let mut loaded = App::empty();
+        loaded.add_expression("sin(x)").expect("add");
+        load_session(&mut loaded, &path).expect("load");
+        assert_eq!(loaded.curves.len(), 1);
+        assert_eq!(loaded.curves[0].input, "x^2");
+        assert!(
+            loaded.undo(),
+            "one undo step restores the pre-load document"
+        );
+        assert_eq!(loaded.curves.len(), 1);
+        assert_eq!(loaded.curves[0].input, "sin(x)");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -- Stretch: image export ----------------------------------------------
+
+    #[test]
+    fn export_svg_writes_scene() {
+        let dir = std::env::temp_dir().join(format!("graphrat-svg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("view.svg");
+        let mut app = App::empty();
+        app.add_expression("x^2").expect("add");
+        app.add_expression("y > x^2 - 1").expect("add");
+        app.add_expression("(2, 3)").expect("add");
+        app.last_area = Rect::new(0, 0, 120, 36);
+        let n = export_svg(&app, &path).expect("svg export");
+        let svg = std::fs::read_to_string(&path).expect("read svg");
+        assert!(svg.starts_with("<svg xmlns="), "svg header");
+        assert!(svg.contains("</svg>"), "svg footer");
+        assert!(svg.contains("<polyline"), "curve polylines");
+        assert!(svg.contains("fill-opacity"), "shaded inequality region");
+        assert!(svg.contains("<circle"), "point marker");
+        assert!(svg.contains("x^2"), "legend carries the input text");
+        assert!(svg.contains("<text"), "tick labels");
+        assert_eq!(n, svg.len(), "reported byte count matches the file");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn export_png_writes_raster() {
+        let dir = std::env::temp_dir().join(format!("graphrat-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("view.png");
+        let mut app = App::empty();
+        app.add_expression("sin(x)").expect("add");
+        app.add_expression("y < x").expect("add");
+        app.last_area = Rect::new(0, 0, 120, 36);
+        let (w, h) = export_png(&app, &path).expect("png export");
+        assert_eq!(w, 1200);
+        assert!((400..=2000).contains(&h), "height follows the view aspect");
+        let bytes = std::fs::read(&path).expect("read png");
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n", "PNG magic");
+        // Decode and confirm the curves actually rasterized: the canvas must
+        // contain pixels that differ from the background.
+        let img = image::open(&path).expect("decode png").to_rgb8();
+        assert_eq!((img.width(), img.height()), (w, h));
+        let corner = img.get_pixel(0, 0);
+        let drawn = img.pixels().any(|p| p != corner);
+        assert!(drawn, "curve pixels were rasterized");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

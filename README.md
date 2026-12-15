@@ -43,8 +43,15 @@ just rust and a terminal.
 - **Sessions & export** — `s`/`o` save and reload the whole workspace
   (curves, parameters, viewport, palette, selection) to
   `~/.local/share/graphrat/session.gr`; `x` exports the last data list to
-  `graphrat.csv`. Color palettes cycle with `c` (including a colorblind-safe
-  set); `=` toggles equal-aspect plotting.
+  `graphrat.csv`; `p`/`P` export the current view as `graphrat.png` /
+  `graphrat.svg` (vectors with tick labels and a legend for the SVG, a
+  1200 px raster matched to the view aspect for the PNG). Color palettes
+  cycle with `c` (including a colorblind-safe set); `=` toggles
+  equal-aspect plotting.
+- **Undo / redo** — `u` / `Ctrl+Z` undo and `U` / `Ctrl+Y` redo document
+  edits: adds, edits, deletes, visibility toggles, and slider changes. A
+  session load is one undoable step. View state (pan, zoom, palette) is
+  deliberately not part of the history.
 - **Multi-curve plotting** — each expression gets its own Desmos-palette
   color; toggle visibility, edit, delete, and cycle selection from the
   sidebar.
@@ -371,6 +378,9 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | `s` | save session to `~/.local/share/graphrat/session.gr` |
 | `o` | load session from the same file |
 | `x` | export the last data list to `graphrat.csv` |
+| `p` / `P` | export the view to `graphrat.png` / `graphrat.svg` |
+| `u` / `Ctrl+Z` | undo the last document edit |
+| `U` / `Ctrl+Y` | redo |
 | `c` | cycle color palette (Desmos, colorblind-safe, …) |
 | `=` | toggle equal aspect (1:1 world units on screen) |
 | `g` | reset view |
