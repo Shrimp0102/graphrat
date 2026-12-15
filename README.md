@@ -2,10 +2,11 @@
 
 An extremely lightweight Desmos-style graphing calculator for the terminal.
 
-> **Status: M0 + M1 complete.** Expression parser, multi-curve plotting,
-> viewport controls, mouse tracing, and a Desmos-inspired visual refresh —
-> rounded borders, solid block-glyph curves, and the Desmos color palette.
-> All in a single static binary with no runtime dependencies.
+> **Status: M0 + M1 + visual redesign complete.** Expression parser,
+> multi-curve plotting, viewport controls, mouse tracing, and a
+> Desmos-inspired visual refresh — rounded borders, solid block-glyph
+> curves, and the Desmos color palette. All in a single static binary with
+> no runtime dependencies.
 
 ## Why
 
