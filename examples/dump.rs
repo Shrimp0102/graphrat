@@ -11,8 +11,10 @@
 //!   cargo run --example dump -- readme       # print the README demo section
 //!   cargo run --example dump -- ansi         # full-color showcase (24-bit
 //!                                            # ANSI; view with `less -R`)
+//!   cargo run --example dump -- transparent  # transparent + custom-palette
+//!                                            # showcase (view with `less -R`)
 
-use graphrat::{compute_layout, render, App};
+use graphrat::{compute_layout, render, App, Theme};
 use ratatui::{
     backend::TestBackend,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
@@ -301,6 +303,29 @@ fn main() {
             let mut app = three_curves();
             app.add_expression("2^x").expect("2^x");
             print!("{}", render_ansi(&mut app, 140, 36));
+        }
+        Some("transparent") => {
+            // Transparent + custom-palette showcase (view with `less -R`).
+            // Frame 1: transparent mode — surfaces fall back to the terminal
+            // default, so a wallpaper/blur/opacity terminal shows through.
+            let mut app = three_curves().with_theme(Theme::default().with_transparent(true));
+            print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
+            // Frame 2: help modal in transparent mode — no backdrop dimming,
+            // but the card stays solid so curves can't bleed through.
+            let mut app = three_curves().with_theme(Theme::default().with_transparent(true));
+            app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+            print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
+            // Frame 3: custom palette — the same knobs a [theme] config
+            // section sets (canvas_bg/panel_bg/bar_bg/select_bg).
+            let custom = Theme {
+                transparent: false,
+                canvas_bg: Color::Rgb(250, 250, 250),
+                panel_bg: Color::Rgb(235, 235, 240),
+                bar_bg: Color::Rgb(215, 215, 222),
+                select_bg: Color::Rgb(190, 190, 200),
+            };
+            let mut app = three_curves().with_theme(custom);
+            print!("{}", render_ansi(&mut app, WIDTH, HEIGHT));
         }
         Some(name) => match scenarios.iter().find(|(n, _)| *n == name) {
             Some((_, f)) => {
