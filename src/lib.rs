@@ -2855,52 +2855,61 @@ fn dashed_points(
 
 /// Pass 1 of [`plot_curves`]: paint every visible inequality's shaded
 /// region before any curve or boundary is drawn, so fills never block
-/// curves (Desmos layering). `Ne` has no side to fill — boundary only.
+/// curves (Desmos layering). Where two or more regions overlap the fill
+/// darkens one step (░ → ▒ → ▓), the way Desmos darkens stacked
+/// inequality shading. `Ne` has no side to fill — boundary only.
 fn shade_inequality_regions(buf: &mut Buffer, inner: Rect, app: &App) {
     let vp = &app.viewport;
-    for curve in app.curves.iter().filter(|c| c.visible) {
-        let (kind, restriction) = curve_parts(&curve.kind);
-        let fills = matches!(
-            kind,
-            parser::Parsed::Inequality(
-                _,
-                parser::CmpOp::Lt | parser::CmpOp::Le | parser::CmpOp::Gt | parser::CmpOp::Ge,
-                _
-            )
-        );
-        if fills {
-            shade_region(buf, inner, vp, curve.color, kind, restriction);
-        }
+    // Fills in list order; the last fill covering a cell sets its color.
+    let fills: Vec<(
+        &parser::Expr,
+        parser::CmpOp,
+        &parser::Expr,
+        Color,
+        Option<&parser::Constraint>,
+    )> = app
+        .curves
+        .iter()
+        .filter(|c| c.visible)
+        .filter_map(|curve| {
+            let (kind, restriction) = curve_parts(&curve.kind);
+            match kind {
+                parser::Parsed::Inequality(lhs, op, rhs) if !matches!(op, parser::CmpOp::Ne) => {
+                    Some((lhs, *op, rhs, curve.color, restriction))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    if fills.is_empty() {
+        return;
     }
-}
-
-/// Shade every cell whose center satisfies `lhs op rhs` (inequality fill).
-fn shade_region(
-    buf: &mut Buffer,
-    inner: Rect,
-    vp: &Viewport,
-    color: Color,
-    kind: &parser::Parsed,
-    restriction: Option<&parser::Constraint>,
-) {
-    let (lhs, op, rhs) = match kind {
-        parser::Parsed::Inequality(lhs, op, rhs) => (lhs, *op, rhs),
-        _ => return,
-    };
-    let style = Style::default().fg(color).add_modifier(Modifier::DIM);
     for row in 0..inner.height {
         for col in 0..inner.width {
             let (wx, wy) = vp.cell_to_world(inner, col, row);
-            if !op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy)) {
-                continue;
-            }
-            if let Some(c) = restriction {
-                if !c.holds(wx, wy) {
+            let mut depth = 0usize;
+            let mut color = None;
+            for (lhs, op, rhs, c, restriction) in &fills {
+                if !op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy)) {
                     continue;
                 }
+                if let Some(r) = restriction {
+                    if !r.holds(wx, wy) {
+                        continue;
+                    }
+                }
+                depth += 1;
+                color = Some(*c);
             }
+            let Some(color) = color else { continue };
+            let glyph = match depth {
+                1 => '░',
+                2 => '▒',
+                _ => '▓',
+            };
+            let style = Style::default().fg(color).add_modifier(Modifier::DIM);
             if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
-                cell.set_char('░');
+                cell.set_char(glyph);
                 paint_cell(cell, style);
             }
         }
@@ -5258,6 +5267,32 @@ unknown = 42
             ))
             .expect("cell in bounds");
         assert_ne!(below.symbol(), "░", "region below parabola not shaded");
+    }
+
+    #[test]
+    fn overlapping_inequality_shading_darkens() {
+        // -2 < y < 2 via two inequalities: the overlap band is darker
+        // (▒) than the single-fill regions (░), Desmos-style.
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("y<2").expect("upper");
+        app.add_expression("y>-2").expect("lower");
+        let buf = render_to_buffer(&mut app, 60, 24);
+        let inner = compute_layout(Rect::new(0, 0, 60, 24)).plot_inner;
+        let vp = &App::default().viewport;
+        let cell_at = |wx: f64, wy: f64| {
+            buf.cell((
+                inner.x + vp.world_to_cell_x(inner, wx),
+                inner.y + vp.world_to_cell_y(inner, wy),
+            ))
+            .expect("cell in bounds")
+        };
+        // (0, 1): inside both fills -> darkened ▒.
+        assert_eq!(cell_at(0.0, 1.0).symbol(), "▒", "overlap darkened");
+        // (0, 5): only y > -2 holds -> single fill ░.
+        assert_eq!(cell_at(0.0, 5.0).symbol(), "░", "single fill light");
+        // (0, -5): only y < 2 holds -> single fill ░.
+        assert_eq!(cell_at(0.0, -5.0).symbol(), "░", "single fill light");
     }
 
     #[test]

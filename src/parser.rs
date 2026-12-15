@@ -167,7 +167,7 @@ type MathFn = fn(f64) -> f64;
 
 /// Single-argument functions available to expressions. Multi-argument and
 /// list functions live in [`NARY`].
-const FUNCTIONS: [(&str, MathFn); 29] = [
+const FUNCTIONS: [(&str, MathFn); 32] = [
     ("sin", f64::sin),
     ("cos", f64::cos),
     ("tan", f64::tan),
@@ -180,6 +180,9 @@ const FUNCTIONS: [(&str, MathFn); 29] = [
     ("csch", |v| 1.0 / v.sinh()),
     ("sech", |v| 1.0 / v.cosh()),
     ("coth", |v| v.cosh() / v.sinh()),
+    ("asinh", f64::asinh),
+    ("acosh", f64::acosh),
+    ("atanh", f64::atanh),
     ("exp", f64::exp),
     ("ln", f64::ln),
     ("sqrt", f64::sqrt),
@@ -260,7 +263,7 @@ const GREEK_VARS: &[&str] = &[
     "nu", "xi", "rho", "sigma", "upsilon", "chi", "psi", "omega",
 ];
 
-/// Trig names that support the Desmos `sin^-1(x)` inverse syntax.
+/// Trig/hyperbolic names that support the Desmos `sin^-1(x)` inverse syntax.
 fn inverse_trig_name(name: &str) -> Option<&'static str> {
     Some(match name {
         "sin" => "asin",
@@ -269,6 +272,9 @@ fn inverse_trig_name(name: &str) -> Option<&'static str> {
         "sec" => "arcsec",
         "csc" => "arccsc",
         "cot" => "arccot",
+        "sinh" => "asinh",
+        "cosh" => "acosh",
+        "tanh" => "atanh",
         _ => return None,
     })
 }
@@ -3546,6 +3552,23 @@ mod tests {
         check("∑(k=1..4, k)", 0.0, 10.0);
         check("∏(k=1..4, k)", 0.0, 24.0);
         check("∫(x, x, 0, 1)", 0.0, 0.5); // graphrat int grammar: f, var, a, b
+    }
+
+    #[test]
+    fn inverse_hyperbolic_functions() {
+        // asinh/acosh/atanh evaluate (Desmos parity).
+        let y = eval(&parse_ok("asinh(1)"), 0.0);
+        assert!((y - f64::asinh(1.0)).abs() < 1e-12);
+        assert!((eval(&parse_ok("acosh(2)"), 0.0) - f64::acosh(2.0)).abs() < 1e-12);
+        assert!((eval(&parse_ok("atanh(0.5)"), 0.0) - f64::atanh(0.5)).abs() < 1e-12);
+        // Domain guards: atanh outside [-1, 1] and acosh below 1 are NaN.
+        assert!(eval(&parse_ok("atanh(2)"), 0.0).is_nan());
+        assert!(eval(&parse_ok("acosh(0.5)"), 0.0).is_nan());
+        // Desmos inverse syntax works for hyperbolics too: sinh^-1(sinh(2)) = 2.
+        let e = parse_ok("sinh^-1(x)");
+        assert!((eval(&e, f64::sinh(2.0)) - 2.0).abs() < 1e-12);
+        let e2 = parse_ok("tanh^-1(x)");
+        assert!((eval(&e2, f64::tanh(0.25)) - 0.25).abs() < 1e-12);
     }
 
     #[test]
