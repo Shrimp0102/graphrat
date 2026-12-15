@@ -430,16 +430,8 @@ fn inline(e: &Expr) -> String {
             // "(x + 1)/(x − 1)", "2/(x/3)" — without double wrapping.
             let num = inline(a);
             let den = inline(b);
-            let num = if prec(a) < 2 {
-                format!("({num})")
-            } else {
-                num
-            };
-            let den = if prec(b) < 3 {
-                format!("({den})")
-            } else {
-                den
-            };
+            let num = if prec(a) < 2 { format!("({num})") } else { num };
+            let den = if prec(b) < 3 { format!("({den})") } else { den };
             format!("{num}/{den}")
         }
         Expr::Neg(a) => {
@@ -562,7 +554,11 @@ pub fn inline_curve(parsed: &Parsed, fallback: &str) -> String {
                 .iter()
                 .map(|(l, op, r)| format!("{} {} {}", inline(l), cmp_sym(*op), inline(r)))
                 .collect();
-            format!("{}  {{{}}}", inline_curve(inner, fallback), checks.join(", "))
+            format!(
+                "{}  {{{}}}",
+                inline_curve(inner, fallback),
+                checks.join(", ")
+            )
         }
         Parsed::Implicit(e) => inline(e),
         Parsed::List(_) | Parsed::Regression(_) => fallback.to_string(),

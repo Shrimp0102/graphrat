@@ -1622,11 +1622,8 @@ impl App {
                 if self.divider_drag {
                     let body = body_rect(self.last_area);
                     let max_sw = body.width.saturating_sub(20).max(MIN_SIDEBAR);
-                    self.sidebar_w = Some(
-                        m.column
-                            .saturating_sub(body.x)
-                            .clamp(MIN_SIDEBAR, max_sw),
-                    );
+                    self.sidebar_w =
+                        Some(m.column.saturating_sub(body.x).clamp(MIN_SIDEBAR, max_sw));
                     return Action::Continue;
                 }
                 let inner = self.plot_inner();
@@ -2383,10 +2380,7 @@ pub fn find_extrema(
         if !y.is_finite() || y.abs() > 1e8 {
             continue;
         }
-        if out
-            .last()
-            .is_none_or(|&(px, _, _)| (px - x).abs() > dedupe)
-        {
+        if out.last().is_none_or(|&(px, _, _)| (px - x).abs() > dedupe) {
             out.push((x, y, is_max));
         }
         if out.len() >= max {
@@ -2551,12 +2545,8 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
                 );
             }
         }
-        for (x, y, is_max) in find_extrema(
-            |x| parser::eval(expr, x),
-            vp.x_min,
-            vp.x_max,
-            MAX_MARKS,
-        ) {
+        for (x, y, is_max) in find_extrema(|x| parser::eval(expr, x), vp.x_min, vp.x_max, MAX_MARKS)
+        {
             if vp.on_screen(x, y) {
                 let glyph = marker_glyphs(app.markers_ascii)[if is_max { 4 } else { 5 }];
                 draw_marker(
@@ -4206,7 +4196,9 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                 find_extrema(|x| parser::eval(expr, x), vp.x_min, vp.x_max, MAX_MARKS)
             {
                 if vp.on_screen(x, y) {
-                    scene.markers.push((x, y, if is_max { 4 } else { 5 }, curve.color));
+                    scene
+                        .markers
+                        .push((x, y, if is_max { 4 } else { 5 }, curve.color));
                 }
             }
         }
@@ -5918,7 +5910,10 @@ unknown = 42
         let ex = find_extrema(|x| 1.0 / x, -5.0, 5.0, 8);
         assert!(ex.is_empty(), "1/x has no extrema, got {ex:?}");
         let ex = find_extrema(|x| x.tan(), 0.0, std::f64::consts::PI, 8);
-        assert!(ex.is_empty(), "tan has no extrema between poles, got {ex:?}");
+        assert!(
+            ex.is_empty(),
+            "tan has no extrema between poles, got {ex:?}"
+        );
         // The cap is respected with many wiggles.
         let ex = find_extrema(|x| (x * 4.0).sin(), 0.0, 10.0, 4);
         assert!(ex.len() <= 4);
@@ -6469,7 +6464,10 @@ unknown = 42
         // The swatch column is one cell past the indent.
         let swatch_col = sidebar.x + 2;
         let row = sidebar.y + 1; // first curve row
-        assert_eq!(app.sidebar_hit(swatch_col, row), Some(SidebarHit::Swatch(0)));
+        assert_eq!(
+            app.sidebar_hit(swatch_col, row),
+            Some(SidebarHit::Swatch(0))
+        );
         app.handle_mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: swatch_col,
