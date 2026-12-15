@@ -424,7 +424,24 @@ fn call_block(name: &str, args: &[Expr]) -> Blk {
 /// (list items, constraint checks, point coordinates, big-operator bounds).
 fn inline(e: &Expr) -> String {
     match e {
-        Expr::Div(a, b) => format!("({}/{})", inline(a), inline(b)),
+        Expr::Div(a, b) => {
+            // Inline fraction: group additive numerators and non-atomic
+            // denominators so the division can't be misread —
+            // "(x + 1)/(x − 1)", "2/(x/3)" — without double wrapping.
+            let num = inline(a);
+            let den = inline(b);
+            let num = if prec(a) < 2 {
+                format!("({num})")
+            } else {
+                num
+            };
+            let den = if prec(b) < 3 {
+                format!("({den})")
+            } else {
+                den
+            };
+            format!("{num}/{den}")
+        }
         Expr::Neg(a) => {
             let s = inline(a);
             if prec(a) < 2 {
@@ -435,6 +452,12 @@ fn inline(e: &Expr) -> String {
         }
         Expr::Pow(a, b) => {
             let base = inline(a);
+            // Group composite bases: "(x + 1)²", not "x + 1²".
+            let base = if prec(a) < 3 {
+                format!("({base})")
+            } else {
+                base
+            };
             let exp = inline(b);
             match superscript(&exp) {
                 Some(sup) => format!("{base}{sup}"),
@@ -448,7 +471,7 @@ fn inline(e: &Expr) -> String {
             body,
         } => {
             format!(
-                "sum({var}={}..{}, {})",
+                "∑({var}={}..{}, {})",
                 inline(from),
                 inline(to),
                 inline(body)
@@ -461,7 +484,7 @@ fn inline(e: &Expr) -> String {
             body,
         } => {
             format!(
-                "prod({var}={}..{}, {})",
+                "∏({var}={}..{}, {})",
                 inline(from),
                 inline(to),
                 inline(body)
@@ -474,7 +497,7 @@ fn inline(e: &Expr) -> String {
             to,
         } => {
             format!(
-                "int({}, {var}, {}, {})",
+                "∫({}, {var}, {}, {})",
                 inline(body),
                 inline(from),
                 inline(to)
@@ -519,6 +542,33 @@ pub fn curve_lines(parsed: &Parsed, fallback: &str) -> Vec<String> {
     }
 }
 
+/// Single-line display form of a parsed curve — the compact sibling of
+/// [`curve_lines`]. Fractions render inline (`1/x`), big operators keep
+/// their symbol but drop the stacked bounds (`sum(k=1..4, k²)`), and
+/// exponents stay superscripted. Used where vertical space is at a premium
+/// (the expressions sidebar), so a stack of curves stays one row each.
+pub fn inline_curve(parsed: &Parsed, fallback: &str) -> String {
+    match parsed {
+        Parsed::Explicit(e) => inline(e),
+        Parsed::Polar(e) => format!("r = {}", inline(e)),
+        Parsed::Point(x, y) => format!("({}, {})", inline(x), inline(y)),
+        Parsed::Parametric(x, y) => format!("({}, {})", inline(x), inline(y)),
+        Parsed::Inequality(l, op, r) => {
+            format!("{} {} {}", inline(l), cmp_sym(*op), inline(r))
+        }
+        Parsed::Constrained(inner, c) => {
+            let checks: Vec<String> = c
+                .checks
+                .iter()
+                .map(|(l, op, r)| format!("{} {} {}", inline(l), cmp_sym(*op), inline(r)))
+                .collect();
+            format!("{}  {{{}}}", inline_curve(inner, fallback), checks.join(", "))
+        }
+        Parsed::Implicit(e) => inline(e),
+        Parsed::List(_) | Parsed::Regression(_) => fallback.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,6 +585,34 @@ mod tests {
         assert_eq!(lines_of("(x+1)/(x-1)"), vec!["x + 1", "─────", "x − 1"]);
         assert_eq!(lines_of("1/2"), vec!["1", "─", "2"]);
         assert_eq!(lines_of("1/(x+1)"), vec!["  1  ", "─────", "x + 1"]);
+    }
+
+    #[test]
+    fn inline_curve_is_single_line() {
+        // Fractions inline, big operators keep their symbol, no stacked rows.
+        let cases: Vec<(&str, &str)> = vec![
+            ("1/x", "1/x"),
+            ("x^2", "x²"),
+            ("sin(x)", "sin(x)"),
+            ("(x + 1)/(x - 1)", "(x + 1)/(x − 1)"),
+            ("sum(k=1..4, k^2)", "∑(k=1..4, k²)"),
+            ("int(x^2, x, 0, 1)", "∫(x², x, 0, 1)"),
+            ("sqrt(x)", "√x"),
+            ("pi*x", "π·x"),
+        ];
+        for (src, want) in cases {
+            let parsed = parse_curve(src).expect(src);
+            let line = inline_curve(&parsed, src);
+            assert_eq!(line, want, "inline_curve({src:?})");
+            assert!(!line.contains('\n'), "inline form must be one line");
+        }
+        // Curve kinds wrap the inline expression.
+        let polar = parse_curve("r=cos(2theta)").expect("parse");
+        assert_eq!(inline_curve(&polar, ""), "r = cos(2θ)");
+        let pt = parse_curve("(2, 3)").expect("parse");
+        assert_eq!(inline_curve(&pt, ""), "(2, 3)");
+        let ineq = parse_curve("y > x^2").expect("parse");
+        assert_eq!(inline_curve(&ineq, ""), "y > x²");
     }
 
     #[test]

@@ -225,14 +225,14 @@ pub fn palette(idx: usize) -> &'static [Color; 6] {
     }
 }
 
-/// M5: marker glyphs in (root, intersection, point, hole) order. Unicode by
-/// default; `[ui] markers = "ascii"` swaps in plain-ASCII fallbacks for
-/// terminals/fonts without the diamond/circle glyphs.
-pub fn marker_glyphs(ascii: bool) -> [char; 4] {
+/// M5: marker glyphs in (root, intersection, point, hole, max, min) order.
+/// Unicode by default; `[ui] markers = "ascii"` swaps in plain-ASCII
+/// fallbacks for terminals/fonts without the diamond/circle glyphs.
+pub fn marker_glyphs(ascii: bool) -> [char; 6] {
     if ascii {
-        ['r', 'i', '*', 'o']
+        ['r', 'i', '*', 'o', '^', 'v']
     } else {
-        ['◇', '◆', '●', '○']
+        ['◇', '◆', '●', '○', '▴', '▾']
     }
 }
 
@@ -264,17 +264,8 @@ pub fn sidebar_width(terminal_width: u16) -> u16 {
         .min(terminal_width.saturating_sub(20))
 }
 
-/// Responsive UI regions — every rect derived from the terminal size, so the
-/// app fills any window from a phone-sized pane up to ultrawide (btop-style,
-/// no fixed dimensions).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UiLayout {
-    pub header: Rect,
-    pub sidebar: Rect,
-    pub plot: Rect,
-    pub plot_inner: Rect,
-    pub status: Rect,
-}
+/// Minimum sidebar width when the user drags the divider (cells).
+pub const MIN_SIDEBAR: u16 = 8;
 
 /// Compute the full UI layout for a terminal area. Degrades gracefully on
 /// tiny terminals (rects collapse to zero rather than panicking).
@@ -315,6 +306,65 @@ pub fn compute_layout(area: Rect) -> UiLayout {
     }
 }
 
+/// The body rect between the header and status bars (shared by the layout
+/// and the divider drag).
+fn body_rect(area: Rect) -> Rect {
+    Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(2),
+    )
+}
+
+/// Layout with an explicit sidebar width (the divider-drag override). The
+/// width is clamped to [`MIN_SIDEBAR`]..(body width - 20) so the plot keeps
+/// at least 20 columns wherever the terminal allows it.
+pub fn compute_layout_with(area: Rect, sidebar_w: u16) -> UiLayout {
+    let body = body_rect(area);
+    let max_sw = body.width.saturating_sub(20).max(MIN_SIDEBAR);
+    let sw = sidebar_w.clamp(MIN_SIDEBAR, max_sw).min(body.width);
+    let header = Rect::new(area.x, area.y, area.width, area.height.min(1));
+    let status = Rect::new(
+        area.x,
+        area.y + area.height.saturating_sub(1),
+        area.width,
+        area.height.min(1),
+    );
+    let sidebar = Rect::new(body.x, body.y, sw, body.height);
+    let plot = Rect::new(
+        body.x + sw,
+        body.y,
+        body.width.saturating_sub(sw),
+        body.height,
+    );
+    let plot_inner = Rect::new(
+        plot.x.saturating_add(1),
+        plot.y.saturating_add(1),
+        plot.width.saturating_sub(2),
+        plot.height.saturating_sub(2),
+    );
+    UiLayout {
+        header,
+        sidebar,
+        plot,
+        plot_inner,
+        status,
+    }
+}
+
+/// Responsive UI regions — every rect derived from the terminal size, so the
+/// app fills any window from a phone-sized pane up to ultrawide (btop-style,
+/// no fixed dimensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiLayout {
+    pub header: Rect,
+    pub sidebar: Rect,
+    pub plot: Rect,
+    pub plot_inner: Rect,
+    pub status: Rect,
+}
+
 /// Active left-button drag on the plot (M5): the viewport pans while the
 /// cursor moves; a release that never moved counts as a click.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -327,9 +377,12 @@ pub struct Drag {
 /// What a sidebar click landed on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SidebarHit {
-    /// A curve row (index into [`App::curves`]).
+    /// Curve row (index into `App::curves`): select it, or re-click the
+    /// already-selected row to open it for editing.
     Curve(usize),
-    /// The "+ Add Expression" affordance.
+    /// Visibility swatch (the ● / ○ column): toggle the curve.
+    Swatch(usize),
+    /// "+ Add Expression" affordance.
     Add,
 }
 
@@ -379,6 +432,12 @@ pub struct App {
     pub status_note: Option<String>,
     /// M5: active plot drag, if any.
     pub drag: Option<Drag>,
+    /// User sidebar width override (cells), set by dragging the divider
+    /// between the sidebar and the plot. `None` = automatic width
+    /// ([`sidebar_width`]).
+    pub sidebar_w: Option<u16>,
+    /// True while dragging the sidebar/plot divider (resizes the split).
+    pub divider_drag: bool,
     /// M5: ASCII fallback for analysis markers (`[ui] markers = "ascii"`),
     /// for terminals/fonts that cannot render the diamond/circle glyphs.
     pub markers_ascii: bool,
@@ -544,6 +603,8 @@ impl App {
             equal_aspect: false,
             status_note: None,
             drag: None,
+            sidebar_w: None,
+            divider_drag: false,
             markers_ascii: false,
             angle_mode: parser::AngleMode::Radians,
             table_visible: false,
@@ -1174,12 +1235,7 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('e')) => {
                 if let Some(idx) = self.selected_idx() {
-                    self.editing = Some(idx);
-                    self.input_mode = true;
-                    self.input_buffer = self.curves[idx].input.clone();
-                    self.input_caret = self.input_buffer.chars().count();
-                    self.history_idx = None;
-                    self.last_error = None;
+                    self.edit_curve(idx);
                     Action::Continue
                 } else {
                     Action::Continue
@@ -1514,9 +1570,32 @@ impl App {
                 Action::Continue
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                // Divider drag first: the sidebar's right border (and the
+                // plot's left border) resize the panel split.
+                let layout = self.layout();
+                let divider_x = layout.plot.x;
+                if layout.sidebar.width > 0
+                    && m.column >= divider_x.saturating_sub(1)
+                    && m.column <= divider_x
+                {
+                    self.divider_drag = true;
+                    self.drag = None;
+                    return Action::Continue;
+                }
                 match self.sidebar_hit(m.column, m.row) {
                     Some(SidebarHit::Curve(i)) => {
-                        self.selected = i;
+                        // Desmos-style: clicking the already-selected row
+                        // opens it for editing.
+                        if self.selected == i && !self.input_mode {
+                            self.edit_curve(i);
+                        } else {
+                            self.selected = i;
+                        }
+                        self.drag = None;
+                    }
+                    Some(SidebarHit::Swatch(i)) => {
+                        self.push_undo();
+                        self.curves[i].visible = !self.curves[i].visible;
                         self.drag = None;
                     }
                     Some(SidebarHit::Add) => {
@@ -1539,6 +1618,17 @@ impl App {
                 Action::Continue
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                // Divider drag: the sidebar follows the cursor column.
+                if self.divider_drag {
+                    let body = body_rect(self.last_area);
+                    let max_sw = body.width.saturating_sub(20).max(MIN_SIDEBAR);
+                    self.sidebar_w = Some(
+                        m.column
+                            .saturating_sub(body.x)
+                            .clamp(MIN_SIDEBAR, max_sw),
+                    );
+                    return Action::Continue;
+                }
                 let inner = self.plot_inner();
                 if let (Some(drag), Some(inner)) = (self.drag.as_mut(), inner) {
                     let dcol = i64::from(m.column) - i64::from(drag.last_col);
@@ -1561,6 +1651,7 @@ impl App {
             }
             MouseEventKind::Drag(_) => Action::Continue,
             MouseEventKind::Up(MouseButton::Left) => {
+                self.divider_drag = false;
                 // A press that never moved was a click: select the curve
                 // the trace snapped to (Desmos-style click-to-select).
                 let was_click = self.drag.as_ref().map(|d| !d.moved).unwrap_or(false);
@@ -1573,6 +1664,7 @@ impl App {
                 Action::Continue
             }
             MouseEventKind::Up(_) => {
+                self.divider_drag = false;
                 self.drag = None;
                 Action::Continue
             }
@@ -1582,8 +1674,12 @@ impl App {
 
     /// What a click inside the sidebar landed on, mirroring the windowed
     /// list windowing in [`render_sidebar`]. `None` outside the panel.
+    /// Each curve is exactly one row (inline display form): definitions
+    /// first (`a = 3`, `g(x) = x^2`), then curve *i* at row
+    /// `def_rows + i`. The swatch column (first cell past the indent)
+    /// toggles visibility; the rest of the row selects.
     fn sidebar_hit(&self, col: u16, row: u16) -> Option<SidebarHit> {
-        let area = compute_layout(self.last_area).sidebar;
+        let area = self.layout().sidebar;
         if col < area.x || col >= area.x + area.width || row < area.y || row >= area.y + area.height
         {
             return None;
@@ -1606,43 +1702,18 @@ impl App {
         if r >= list_h {
             return Some(SidebarHit::Add);
         }
-        // Mirror render_sidebar's row list exactly: definition rows first
-        // (one row each, not selectable), then one or more pretty rows per
-        // curve. Keep in sync with render_sidebar.
-        let max_w = usize::from(inner.width).saturating_sub(4);
         let def_rows = self.user_vars.len() + self.user_funcs.len();
-        let mut rows: Vec<(Option<usize>, bool)> = Vec::new();
-        for _ in 0..def_rows {
-            rows.push((None, true));
+        if n == 0 {
+            return None; // definition / placeholder rows are not interactive
         }
-        if n == 0 && def_rows == 0 {
-            rows.push((None, true)); // placeholder row
+        let curve_idx = r.checked_sub(def_rows).filter(|&i| i < n);
+        // Swatch column: the dot/marker one cell past the indent.
+        let on_swatch = col == inner.x + 1;
+        match curve_idx {
+            Some(i) if on_swatch => Some(SidebarHit::Swatch(i)),
+            Some(i) => Some(SidebarHit::Curve(i)),
+            None => None,
         }
-        for (i, curve) in self.curves.iter().enumerate() {
-            let disp = if max_w >= 8 {
-                pretty::curve_lines(&curve.kind, &curve.input)
-            } else {
-                vec![String::new()]
-            };
-            for (j, _) in disp.into_iter().enumerate() {
-                rows.push((Some(i), j == 0));
-            }
-        }
-        let selected = self.selected.min(n.saturating_sub(1));
-        let sel_row = rows
-            .iter()
-            .rposition(|(c, first)| *c == Some(selected) && *first)
-            .unwrap_or(0);
-        let start = if rows.len() <= list_h {
-            0
-        } else {
-            sel_row
-                .saturating_sub(list_h.saturating_sub(1))
-                .min(rows.len() - list_h)
-        };
-        rows.get(start + r)
-            .and_then(|(c, _)| *c)
-            .map(SidebarHit::Curve)
     }
 
     /// M5: begin adding a new expression (the `i` key and the sidebar's
@@ -1651,6 +1722,17 @@ impl App {
         self.input_mode = true;
         self.input_buffer.clear();
         self.input_caret = 0;
+        self.history_idx = None;
+        self.last_error = None;
+    }
+
+    /// Open a curve for editing: the `e` key and a second click on its
+    /// sidebar row both land here (Desmos-style direct editing).
+    fn edit_curve(&mut self, idx: usize) {
+        self.editing = Some(idx);
+        self.input_mode = true;
+        self.input_buffer = self.curves[idx].input.clone();
+        self.input_caret = self.input_buffer.chars().count();
         self.history_idx = None;
         self.last_error = None;
     }
@@ -1730,8 +1812,17 @@ impl App {
     /// Plot-area inner rect derived from the last rendered frame, or `None`
     /// if the terminal is too small.
     fn plot_inner(&self) -> Option<Rect> {
-        let inner = compute_layout(self.last_area).plot_inner;
+        let inner = self.layout().plot_inner;
         (inner.width >= 2 && inner.height >= 2).then_some(inner)
+    }
+
+    /// The UI layout for the last rendered area, applying the user's
+    /// sidebar-width override (divider drag) when set.
+    pub fn layout(&self) -> UiLayout {
+        match self.sidebar_w {
+            Some(w) => compute_layout_with(self.last_area, w),
+            None => compute_layout(self.last_area),
+        }
     }
 
     /// Snap the trace to the visible curve nearest the cursor: explicit
@@ -1857,11 +1948,11 @@ fn display_expr(s: &str) -> String {
 }
 
 /// Render the whole UI: header bar, expressions sidebar, plot canvas, status
-/// bar, and the help modal. Every region comes from [`compute_layout`], so
-/// the app fills the entire terminal at any resolution.
+/// bar, and the help modal. Every region comes from [`App::layout`], so the
+/// app fills the entire terminal at any resolution.
 pub fn render(app: &mut App, frame: &mut Frame) {
     app.last_area = frame.area();
-    let layout = compute_layout(frame.area());
+    let layout = app.layout();
     // M5: equal-aspect mode rescales the y span to match the x span before
     // anything (plot, trace, mouse) uses the viewport.
     if app.equal_aspect {
@@ -1869,6 +1960,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     }
     render_header(app, frame, layout.header);
     render_sidebar(app, frame, layout.sidebar);
+    draw_divider_hint(frame, layout.sidebar);
     render_plot(frame, layout.plot, app);
     if app.table_visible {
         render_table(app, frame, layout.plot_inner);
@@ -1876,6 +1968,22 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     render_status(app, frame, layout.status);
     if app.help_visible {
         render_help(app, frame);
+    }
+}
+
+/// Draw the resize-handle hint on the divider: the sidebar's right border
+/// column becomes a heavy `┃` (drag it to move the sidebar/plot split). The
+/// rounded corners are left untouched so the panel keeps its shape.
+fn draw_divider_hint(frame: &mut Frame, sidebar: Rect) {
+    if sidebar.width < 2 || sidebar.height < 3 {
+        return;
+    }
+    let col = sidebar.x + sidebar.width - 1;
+    let buf = frame.buffer_mut();
+    for row in sidebar.y + 1..sidebar.y + sidebar.height - 1 {
+        if let Some(cell) = buf.cell_mut((col, row)) {
+            cell.set_char('┃');
+        }
     }
 }
 
@@ -1935,9 +2043,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// Expressions panel (tuicord/btop style): rounded box with a titled border,
-/// one row per curve with a color swatch, full-row highlight on the selected
-/// entry, dimmed hidden curves, a windowed list for long stacks, and an
-/// always-visible add affordance at the bottom (Desmos-style).
+/// one compact row per expression — inline display form (fractions as `1/x`,
+/// ∑ ∏ ∫ symbols, superscripts), colored with the curve's own color
+/// (Desmos-style density) — plus a color swatch that toggles visibility on
+/// click, full-row highlight on the selected entry, a windowed list for long
+/// stacks, and an always-visible add affordance at the bottom.
 fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     if area.is_empty() {
         return;
@@ -1963,14 +2073,13 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     // Reserve the last row for the add affordance.
     let list_h = inner.height.saturating_sub(1) as usize;
     let max_w = usize::from(inner.width).saturating_sub(4);
-    // Build display rows for every curve. Pretty rendering can span multiple
-    // lines (stacked fractions, big-operator bounds); continuation lines are
-    // indented under their curve's swatch row. User definitions (`a = 3`,
-    // `g(x) = x^2`) render above the curves with their own swatch.
+    // One row per expression: user definitions (`a = 3`, `g(x) = x^2`) first
+    // with their own marker, then each curve as a single inline line. No
+    // multi-line stacks — a stack of curves stays one row each, so the list
+    // never wastes vertical space.
     struct Row {
         curve: usize,
         text: String,
-        first: bool,
         /// Definition swatch: '\0' for curve rows, 'ƒ' for function defs,
         /// '=' for variable defs.
         defsw: char,
@@ -1982,7 +2091,6 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         rows.push(Row {
             curve: usize::MAX,
             text: format!("{name} = {}", display_expr(rhs)),
-            first: true,
             defsw: '=',
         });
     }
@@ -1991,7 +2099,6 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         rows.push(Row {
             curve: usize::MAX,
             text: format!("{name}({param}) = {}", display_expr(rhs)),
-            first: true,
             defsw: 'ƒ',
         });
     }
@@ -1999,30 +2106,18 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         rows.push(Row {
             curve: usize::MAX,
             text: " (no expressions yet)".to_string(),
-            first: true,
             defsw: '\0',
         });
     }
     for (i, curve) in app.curves.iter().enumerate() {
-        let disp = if max_w >= 8 {
-            pretty::curve_lines(&curve.kind, &curve.input)
-        } else {
-            vec![display_expr(&curve.input)]
-        };
-        for (j, l) in disp.into_iter().enumerate() {
-            rows.push(Row {
-                curve: i,
-                text: l,
-                first: j == 0,
-                defsw: '\0',
-            });
-        }
+        rows.push(Row {
+            curve: i,
+            text: pretty::inline_curve(&curve.kind, &curve.input),
+            defsw: '\0',
+        });
     }
-    // Window the rows so the selected curve's first row is always visible.
-    let sel_row = rows
-        .iter()
-        .rposition(|r| r.curve == selected && r.first)
-        .unwrap_or(0);
+    // Window the rows so the selected curve's row is always visible.
+    let sel_row = rows.iter().position(|r| r.curve == selected).unwrap_or(0);
     let start = if rows.len() <= list_h {
         0
     } else {
@@ -2032,42 +2127,39 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     };
     let mut lines: Vec<Line> = Vec::with_capacity(list_h + 2);
     for row in rows.iter().skip(start).take(list_h) {
-        let is_sel = row.curve == selected && row.first;
+        let is_sel = row.curve == selected;
         // Selection highlight: full-row bg when opaque; in transparent mode
         // select() is None and bold text carries the selection instead.
         let sel_bg = app.theme.select().unwrap_or(Color::Reset);
         let base = Style::default().bg(if is_sel { sel_bg } else { Color::Reset });
-        // Visibility swatch on the first row; continuation lines indent under
-        // the swatch column so stacked blocks stay attached to their curve.
-        let (swatch, swatch_style) = if row.first {
-            if row.defsw != '\0' {
-                // Definition row: function/variable marker in the label color.
-                (row.defsw, Style::default().fg(LABEL_COLOR).patch(base))
-            } else if row.curve == usize::MAX {
-                (' ', Style::default().fg(DIM_TEXT).patch(base))
-            } else if app.curves[row.curve].visible {
-                (
-                    '●',
-                    Style::default().fg(app.curves[row.curve].color).patch(base),
-                )
-            } else {
-                ('○', Style::default().fg(DIM_TEXT).patch(base))
-            }
+        // Visibility swatch: filled dot for visible curves (click it to
+        // toggle), dim ring for hidden ones, definition markers for defs.
+        let (swatch, swatch_style) = if row.defsw != '\0' {
+            (row.defsw, Style::default().fg(LABEL_COLOR).patch(base))
+        } else if row.curve == usize::MAX {
+            (' ', Style::default().fg(DIM_TEXT).patch(base))
+        } else if app.curves[row.curve].visible {
+            (
+                '●',
+                Style::default().fg(app.curves[row.curve].color).patch(base),
+            )
         } else {
-            (' ', base)
+            ('○', Style::default().fg(DIM_TEXT).patch(base))
         };
         let curve = app.curves.get(row.curve);
-        let text_style = (if row.defsw != '\0' {
+        // Curve-colored text (Desmos style); defs use the label color,
+        // hidden curves dim, selection adds bold.
+        let mut text_style = (if row.defsw != '\0' {
             Style::default().fg(LABEL_COLOR)
         } else if row.curve == usize::MAX || curve.is_some_and(|c| !c.visible) {
             Style::default().fg(DIM_TEXT)
-        } else if is_sel {
-            Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(TEXT_COLOR)
+            Style::default().fg(curve.map(|c| c.color).unwrap_or(TEXT_COLOR))
         })
         .patch(base);
-        // Display form first (pi -> π, theta -> θ), then truncate.
+        if is_sel {
+            text_style = text_style.add_modifier(Modifier::BOLD);
+        }
         let expr = truncate_chars(&row.text, max_w);
         let expr_len = expr.chars().count() as u16;
         let mut spans = vec![
@@ -2241,6 +2333,69 @@ fn bisect_sign_changes(g: impl Fn(f64) -> f64, x_min: f64, x_max: f64, max: usiz
     roots
 }
 
+/// Local extrema of `f` in `[x_min, x_max]`: samples are scanned for
+/// interior samples above (or below) both neighbours, then refined by
+/// ternary search on the bracketing triple. Returns `(x, y, is_max)`
+/// pairs, deduplicated and capped at `max`. Poles are rejected: a
+/// candidate whose refined value diverges (asymptote jump) is dropped.
+pub fn find_extrema(
+    f: impl Fn(f64) -> f64,
+    x_min: f64,
+    x_max: f64,
+    max: usize,
+) -> Vec<(f64, f64, bool)> {
+    let mut out = Vec::new();
+    if max == 0 || !x_min.is_finite() || !x_max.is_finite() || x_max <= x_min {
+        return out;
+    }
+    let n = ANALYSIS_SAMPLES;
+    let step = (x_max - x_min) / n as f64;
+    let dedupe = step / 100.0;
+    // Sample the whole interval once.
+    let xs: Vec<f64> = (0..=n).map(|i| x_min + step * i as f64).collect();
+    let ys: Vec<f64> = xs.iter().map(|&x| f(x)).collect();
+    for i in 1..n {
+        let (yp, y0, yn) = (ys[i - 1], ys[i], ys[i + 1]);
+        if !(yp.is_finite() && y0.is_finite() && yn.is_finite()) {
+            continue;
+        }
+        let is_max = y0 > yp && y0 > yn;
+        let is_min = y0 < yp && y0 < yn;
+        if !is_max && !is_min {
+            continue;
+        }
+        // Ternary search on the bracketing triple: maximise `f` (or `-f`
+        // for minima) on [xs[i-1], xs[i+1]].
+        let (mut lo, mut hi) = (xs[i - 1], xs[i + 1]);
+        let sign = if is_max { 1.0 } else { -1.0 };
+        for _ in 0..50 {
+            let m1 = lo + (hi - lo) / 3.0;
+            let m2 = hi - (hi - lo) / 3.0;
+            if sign * f(m1) < sign * f(m2) {
+                lo = m1;
+            } else {
+                hi = m2;
+            }
+        }
+        let x = (lo + hi) / 2.0;
+        let y = f(x);
+        // Reject poles / divergent refinement (asymptote jumps).
+        if !y.is_finite() || y.abs() > 1e8 {
+            continue;
+        }
+        if out
+            .last()
+            .is_none_or(|&(px, _, _)| (px - x).abs() > dedupe)
+        {
+            out.push((x, y, is_max));
+        }
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
 /// Highest power of `x` in a regression model (0 = constant, 1 = linear,
 /// 2 = quadratic, ...). Only literal `x^k` powers count — write `x^2`,
 /// not `x*x`.
@@ -2378,7 +2533,8 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
     if explicit.is_empty() || explicit.len() > MAX_CURVES {
         return;
     }
-    // Roots: sign changes of each curve against y = 0.
+    // Roots: sign changes of each curve against y = 0. Extrema: interior
+    // samples above/below both neighbours, refined by ternary search.
     for (curve, expr) in &explicit {
         let expr = *expr;
         let roots = find_roots(|x| parser::eval(expr, x), vp.x_min, vp.x_max, MAX_MARKS);
@@ -2391,6 +2547,25 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
                     x,
                     0.0,
                     marker_glyphs(app.markers_ascii)[0],
+                    Style::default().fg(curve.color),
+                );
+            }
+        }
+        for (x, y, is_max) in find_extrema(
+            |x| parser::eval(expr, x),
+            vp.x_min,
+            vp.x_max,
+            MAX_MARKS,
+        ) {
+            if vp.on_screen(x, y) {
+                let glyph = marker_glyphs(app.markers_ascii)[if is_max { 4 } else { 5 }];
+                draw_marker(
+                    buf,
+                    inner,
+                    vp,
+                    x,
+                    y,
+                    glyph,
                     Style::default().fg(curve.color),
                 );
             }
@@ -2459,32 +2634,31 @@ fn draw_grid(buf: &mut Buffer, inner: Rect, vp: &Viewport) {
     }
 }
 
-/// Quadrant coverage bits for block-glyph selection.
-const TL: u8 = 1;
-const TR: u8 = 2;
-const BL: u8 = 4;
-const BR: u8 = 8;
+/// Braille dot bits within a character cell (2 columns x 4 rows of dots).
+/// Dot *n* has bit value `1 << (n-1)`; the cell layout is
+///
+/// ```text
+/// 1 4      row 0
+/// 2 5      row 1
+/// 3 6      row 2
+/// 7 8      row 3
+/// ```
+///
+/// Curves rasterize into these 8 sub-cells per character, giving 8x the
+/// vertical resolution of the old quadrant-block glyphs: thin, smooth,
+/// readable strokes instead of chunky blocks.
+const BRAILLE_ROW0_L: u8 = 0x01; // dot 1
+const BRAILLE_ROW0_R: u8 = 0x08; // dot 4
+const BRAILLE_ROW1_L: u8 = 0x02; // dot 2
+const BRAILLE_ROW1_R: u8 = 0x10; // dot 5
+const BRAILLE_ROW2_L: u8 = 0x04; // dot 3
+const BRAILLE_ROW2_R: u8 = 0x20; // dot 6
+const BRAILLE_ROW3_L: u8 = 0x40; // dot 7
+const BRAILLE_ROW3_R: u8 = 0x80; // dot 8
 
-/// Block glyph for a quadrant-coverage mask — solid Desmos-style strokes,
-/// no braille. Masks are bit sets: 1=TL, 2=TR, 4=BL, 8=BR.
-fn block_glyph(mask: u8) -> char {
-    match mask {
-        1 => '▘',
-        2 => '▝',
-        4 => '▖',
-        8 => '▗',
-        3 => '▀',
-        12 => '▄',
-        5 => '▌',
-        10 => '▐',
-        9 => '▚',
-        6 => '▞',
-        13 => '▙', // missing TR
-        11 => '▛', // missing BR
-        14 => '▜', // missing BL
-        7 => '▟',  // missing TL
-        _ => '█',  // 15: all four
-    }
+/// Braille glyph for a dot-coverage mask (U+2800 base).
+fn braille_glyph(mask: u8) -> char {
+    char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ')
 }
 
 /// Parameter range for polar/parametric curves: theta, t in [-4pi, 4pi].
@@ -2494,7 +2668,8 @@ const PARAM_SAMPLES: usize = 1440;
 
 /// Rasterize a series of world-space points into `buf`: clip each segment,
 /// break at non-finite values and asymptote-sized jumps, and paint the
-/// per-cell quadrant coverage with solid block glyphs.
+/// per-cell braille dot coverage (thin smooth strokes, 8 sub-cells per
+/// character).
 fn rasterize_series(
     buf: &mut Buffer,
     inner: Rect,
@@ -2521,7 +2696,7 @@ fn rasterize_series(
     let style = Style::default().fg(color);
     for (&(col, row), &mask) in &coverage {
         if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
-            cell.set_char(block_glyph(mask));
+            cell.set_char(braille_glyph(mask));
             paint_cell(cell, style);
         }
     }
@@ -3048,7 +3223,8 @@ fn removable_limit(expr: &parser::Expr, x: f64, vp: &Viewport) -> Option<f64> {
     Some((left + right) / 2.0)
 }
 
-/// Mark quadrant coverage of a clipped world-space segment (32 samples).
+/// Mark braille dot coverage of a clipped world-space segment (32 samples):
+/// each sample lands in one of the cell's 8 sub-dots (2 cols x 4 rows).
 fn rasterize_segment(
     coverage: &mut BTreeMap<(u16, u16), u8>,
     vp: &Viewport,
@@ -3073,16 +3249,21 @@ fn rasterize_segment(
         let fy = (vp.y_max - y) / vp.y_span() * h;
         let col = (fx as i64).clamp(0, last_col) as u16;
         let row = (fy as i64).clamp(0, last_row) as u16;
-        let bit = if fx - f64::from(col) < 0.5 {
-            if fy - f64::from(row) < 0.5 {
-                TL
-            } else {
-                BL
-            }
-        } else if fy - f64::from(row) < 0.5 {
-            TR
-        } else {
-            BR
+        // Sub-cell position within the braille dot grid: 2 columns x 4 rows.
+        let frac_x = fx - fx.floor();
+        let frac_y = fy - fy.floor();
+        let right = frac_x >= 0.5;
+        let sub_row = ((frac_y * 4.0) as usize).min(3);
+        let bit = match (sub_row, right) {
+            (0, false) => BRAILLE_ROW0_L,
+            (0, true) => BRAILLE_ROW0_R,
+            (1, false) => BRAILLE_ROW1_L,
+            (1, true) => BRAILLE_ROW1_R,
+            (2, false) => BRAILLE_ROW2_L,
+            (2, true) => BRAILLE_ROW2_R,
+            (3, false) => BRAILLE_ROW3_L,
+            (3, true) => BRAILLE_ROW3_R,
+            _ => unreachable!(),
         };
         *coverage.entry((col, row)).or_default() |= bit;
     }
@@ -3522,7 +3703,8 @@ fn render_help(app: &App, frame: &mut Frame) {
         Line::from(""),
         section(" Mouse"),
         item("  hover traces · click pins/selects · wheel zooms"),
-        item("  drag pans the view · sidebar clicks select"),
+        item("  drag pans · sidebar clicks select · re-click edits"),
+        item("  click ● toggles visibility · drag ┃ resizes panels"),
         Line::from(""),
         section(" Expressions"),
         item("  y = f(x):  x^2, sin(x), 1/(x-2)"),
@@ -3549,7 +3731,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  y=ax^2      single letters are sliders"),
         item("  [ ] adjust ±0.1 · a animate · , . switch parameter"),
         item("  t value table (right panel)"),
-        item("  ◇ root · ◆ intersection (marked automatically)"),
+        item("  ◇ root · ◆ intersection · ▴/▼ extrema (auto-marked)"),
         Line::from(""),
         section(" Session"),
         item("  s save · o load (~/.local/share/graphrat/)"),
@@ -4020,6 +4202,13 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                     scene.markers.push((x, 0.0, 0, curve.color));
                 }
             }
+            for (x, y, is_max) in
+                find_extrema(|x| parser::eval(expr, x), vp.x_min, vp.x_max, MAX_MARKS)
+            {
+                if vp.on_screen(x, y) {
+                    scene.markers.push((x, y, if is_max { 4 } else { 5 }, curve.color));
+                }
+            }
         }
         for (i, (ca, ea)) in explicit.iter().enumerate() {
             for (_cb, eb) in &explicit[i + 1..] {
@@ -4252,7 +4441,8 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
         }
     }
     // Analysis markers: roots = hollow diamond, intersections = filled
-    // diamond, points = filled disc with coordinate label.
+    // diamond, extrema = triangles (up = max, down = min), points = filled
+    // disc with coordinate label.
     for (x, y, kind, color) in &scene.markers {
         let (cx, cy) = (sx(*x), sy(*y));
         if cx < -10.0 || cx > w as f64 + 10.0 || cy < -10.0 || cy > h as f64 + 10.0 {
@@ -4269,6 +4459,18 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
                 "<path d=\"M{cx:.1} {:.1} L{:.1} {cy:.1} L{cx:.1} {:.1} L{:.1} {cy:.1} Z\" fill=\"#{hex}\"/>\n",
                 cy - r, cx + r, cy + r, cx - r
             )),
+            4 | 5 => {
+                // Extremum triangle: apex up for maxima, down for minima.
+                let (ty, by) = if *kind == 4 {
+                    (cy - r, cy + r)
+                } else {
+                    (cy + r, cy - r)
+                };
+                out.push_str(&format!(
+                    "<path d=\"M{cx:.1} {ty:.1} L{:.1} {by:.1} L{:.1} {by:.1} Z\" fill=\"#{hex}\"/>\n",
+                    cx + r, cx - r
+                ));
+            }
             _ => {
                 out.push_str(&format!(
                     "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"4\" fill=\"#{hex}\"/>\n"
@@ -4368,6 +4570,23 @@ fn png_disc(img: &mut RgbImage, cx: i64, cy: i64, r: i64, rgb: (u8, u8, u8)) {
             if dx * dx + dy * dy <= r * r {
                 png_set(img, cx + dx, cy + dy, rgb);
             }
+        }
+    }
+}
+
+/// Filled triangle for extrema markers: apex up (`up = true`, maxima) or
+/// down (minima), base horizontal through the centroid row.
+fn png_tri(img: &mut RgbImage, cx: i64, cy: i64, r: i64, rgb: (u8, u8, u8), up: bool) {
+    for dy in -r..=r {
+        // Half-width shrinks linearly from the base to the apex.
+        let t = if up {
+            (r - dy) as f64 / (2 * r) as f64
+        } else {
+            (r + dy) as f64 / (2 * r) as f64
+        };
+        let half = (r as f64 * t).round() as i64;
+        for dx in -half..=half {
+            png_set(img, cx + dx, cy + dy, rgb);
         }
     }
 }
@@ -4496,6 +4715,8 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
         match kind {
             0 => png_diamond(&mut img, cx, cy, 5, rgb, true),
             1 => png_diamond(&mut img, cx, cy, 5, rgb, false),
+            4 => png_tri(&mut img, cx, cy, 5, rgb, true),
+            5 => png_tri(&mut img, cx, cy, 5, rgb, false),
             _ => png_disc(&mut img, cx, cy, 3, rgb),
         }
     }
@@ -4612,10 +4833,10 @@ mod tests {
         let mut app = App::default();
         let buf = render_to_buffer(&mut app, 60, 20);
         let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
-        // Solid block-glyph curve content (no braille).
+        // Braille curve content (thin smooth strokes, U+2800 block).
         assert!(
-            text.chars().any(|c| ('\u{2580}'..='\u{259f}').contains(&c)),
-            "expected block-glyph curve content"
+            text.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
+            "expected braille curve content"
         );
         // Rounded block borders (sidebar + plot) must be present.
         assert!(text.contains('╭'), "expected rounded block borders");
@@ -5160,8 +5381,8 @@ unknown = 42
         assert!(config::parse("[ui]\nmarkers = 3\n").is_err());
         assert_eq!(
             marker_glyphs(true),
-            ['r', 'i', '*', 'o'],
-            "ascii fallback glyphs"
+            ['r', 'i', '*', 'o', '^', 'v'],
+            "ascii fallback glyphs",
         );
         assert_eq!(marker_glyphs(false)[0], '◇');
     }
@@ -5669,6 +5890,53 @@ unknown = 42
     }
 
     #[test]
+    fn extrema_quadratic_min() {
+        // x^2 has a minimum at x = 0.
+        let ex = find_extrema(|x| x * x, -5.0, 5.0, 8);
+        assert_eq!(ex.len(), 1);
+        let (x, y, is_max) = ex[0];
+        assert!(!is_max);
+        assert!(x.abs() < 1e-6, "min at x=0, got {x}");
+        assert!(y.abs() < 1e-9);
+    }
+
+    #[test]
+    fn extrema_sine_max_and_min() {
+        // sin has a max at pi/2 and a min at 3pi/2 in [0, 2pi].
+        let ex = find_extrema(|x| x.sin(), 0.0, 2.0 * std::f64::consts::PI, 8);
+        assert_eq!(ex.len(), 2);
+        let (x0, y0, max0) = ex[0];
+        assert!(max0 && (x0 - std::f64::consts::FRAC_PI_2).abs() < 1e-6 && (y0 - 1.0).abs() < 1e-6);
+        let (x1, y1, max1) = ex[1];
+        assert!(!max1 && (x1 - 1.5 * std::f64::consts::PI).abs() < 1e-6 && (y1 + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extrema_rejects_poles_and_caps() {
+        // 1/x diverges at 0 but has no extremum there; tan(x) poles must
+        // not produce markers.
+        let ex = find_extrema(|x| 1.0 / x, -5.0, 5.0, 8);
+        assert!(ex.is_empty(), "1/x has no extrema, got {ex:?}");
+        let ex = find_extrema(|x| x.tan(), 0.0, std::f64::consts::PI, 8);
+        assert!(ex.is_empty(), "tan has no extrema between poles, got {ex:?}");
+        // The cap is respected with many wiggles.
+        let ex = find_extrema(|x| (x * 4.0).sin(), 0.0, 10.0, 4);
+        assert!(ex.len() <= 4);
+        assert!(!ex.is_empty());
+    }
+
+    #[test]
+    fn extrema_marker_glyphs_render() {
+        // A parabola's minimum gets the ▾ marker in the plot.
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("x^2").expect("add");
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let min_marks = count_in_plot(&buf, 80, 24, |c| c.symbol() == "▾");
+        assert!(min_marks > 0, "parabola minimum marked with ▾");
+    }
+
+    #[test]
     fn m4_find_intersections() {
         // y = x and y = 2 - x meet at x = 1.
         let xs = find_intersections(|x| x, |x| 2.0 - x, -5.0, 5.0, 8);
@@ -6167,7 +6435,8 @@ unknown = 42
         app.add_expression("x^2").expect("add");
         let _buf = render_to_buffer(&mut app, 80, 24);
         let sidebar = compute_layout(Rect::new(0, 0, 80, 24)).sidebar;
-        let col = sidebar.x + 2;
+        // Text column (past the swatch) selects the curve row.
+        let col = sidebar.x + 3;
         // First curve row (inner row 0, below the top border).
         let row = sidebar.y + 1;
         assert_eq!(app.sidebar_hit(col, row), Some(SidebarHit::Curve(0)));
@@ -6190,6 +6459,104 @@ unknown = 42
             modifiers: KeyModifiers::NONE,
         });
         assert!(app.input_mode, "add row starts a new expression");
+    }
+
+    #[test]
+    fn sidebar_swatch_click_toggles_visibility() {
+        let mut app = App::default();
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        let sidebar = compute_layout(Rect::new(0, 0, 80, 24)).sidebar;
+        // The swatch column is one cell past the indent.
+        let swatch_col = sidebar.x + 2;
+        let row = sidebar.y + 1; // first curve row
+        assert_eq!(app.sidebar_hit(swatch_col, row), Some(SidebarHit::Swatch(0)));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: swatch_col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.curves[0].visible, "swatch click hides the curve");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: swatch_col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.curves[0].visible, "swatch click again shows it");
+    }
+
+    #[test]
+    fn sidebar_second_click_opens_edit() {
+        let mut app = App::default();
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        let sidebar = compute_layout(Rect::new(0, 0, 80, 24)).sidebar;
+        let col = sidebar.x + 3; // text column
+        let row = sidebar.y + 1; // first curve row
+        app.selected = 0;
+        // First click on an already-selected row: opens it for editing.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.input_mode, "re-click edits the selected curve");
+        assert_eq!(app.editing, Some(0));
+        assert_eq!(app.input_buffer, app.curves[0].input);
+        // A click on a different row only selects (no edit).
+        let mut app2 = App::default();
+        app2.add_expression("cos(x)").expect("add");
+        let _b = render_to_buffer(&mut app2, 80, 24);
+        app2.selected = 0;
+        app2.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row: sidebar.y + 2, // second curve row
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app2.selected, 1);
+        assert!(!app2.input_mode, "selecting another row does not edit");
+    }
+
+    #[test]
+    fn divider_drag_resizes_sidebar() {
+        let mut app = App::default();
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        let layout = app.layout();
+        // Press on the divider (sidebar right border column).
+        let divider_col = layout.plot.x; // == sidebar.x + sidebar.width - 1 + 1... plot.x
+        let mid_row = layout.sidebar.y + layout.sidebar.height / 2;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: divider_col,
+            row: mid_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.divider_drag, "divider press starts a resize drag");
+        // Drag right: the sidebar widens to the cursor column.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 40,
+            row: mid_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.sidebar_w, Some(40), "sidebar follows the drag");
+        let widened = app.layout();
+        assert_eq!(widened.sidebar.width, 40);
+        assert_eq!(widened.plot.width, 60);
+        // Release ends the drag.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 40,
+            row: mid_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.divider_drag);
+        // The override survives and keeps the plot usable on tiny terminals.
+        app.sidebar_w = Some(999);
+        let clamped = app.layout();
+        assert!(clamped.plot.width >= 20 || clamped.sidebar.width <= 20);
     }
 
     // -- Stretch: undo / redo ----------------------------------------------
