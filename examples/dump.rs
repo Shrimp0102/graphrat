@@ -1,18 +1,20 @@
 //! Headless demo renderer for graphrat.
 //!
 //! Renders app states as ASCII (TestBackend) so progress is visible without
-//! running the TUI. Snapshots are committed under `demos/` and refreshed on
-//! every feature milestone.
+//! running the TUI. Demo art is embedded in README.md — regenerate the
+//! markdown section with `cargo run --example dump -- readme`.
 //!
 //! Usage:
-//!   cargo run --example dump                # print the "default" scenario
-//!   cargo run --example dump -- <scenario>  # print one scenario
-//!   cargo run --example dump -- all         # write every scenario to demos/
+//!   cargo run --example dump                 # print the "default" scenario
+//!   cargo run --example dump -- <scenario>   # print one scenario
+//!   cargo run --example dump -- all          # print every scenario
+//!   cargo run --example dump -- readme       # print the README demo section
 
-use graphrat::{render, App};
+use graphrat::{render, App, SIDEBAR_WIDTH};
 use ratatui::{
     backend::TestBackend,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    layout::Rect,
     Terminal,
 };
 
@@ -48,6 +50,16 @@ fn type_keys(app: &mut App, s: &str) {
     }
 }
 
+/// Synthesize a mouse click at a terminal cell and feed it to the app.
+fn click(app: &mut App, col: u16, row: u16) {
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
 /// Three demo curves: the seeded sin(x) plus x^2 and 1/x.
 fn three_curves() -> App {
     let mut app = App::default();
@@ -56,9 +68,14 @@ fn three_curves() -> App {
     app
 }
 
+/// Plot inner rect for a WIDTH x HEIGHT frame (sidebar + borders + status).
+fn plot_inner() -> Rect {
+    Rect::new(SIDEBAR_WIDTH + 1, 1, WIDTH - SIDEBAR_WIDTH - 2, HEIGHT - 3)
+}
+
 fn scenario_default() -> (String, String) {
     (
-        "default — three curves (sin(x), x^2, 1/x) with M1 tick labels".to_string(),
+        "default — sin(x), x², 1/x in the Desmos palette".to_string(),
         render_ascii(&mut three_curves()),
     )
 }
@@ -75,13 +92,31 @@ fn scenario_zoom() -> (String, String) {
     )
 }
 
+fn scenario_trace() -> (String, String) {
+    let mut app = three_curves();
+    // Render once so last_area is set, then click on the sin(x) peak
+    // (x = pi/2) where it is unambiguously the nearest curve.
+    let mut term = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).expect("test backend");
+    term.draw(|f| render(&mut app, f)).expect("draw");
+    let inner = plot_inner();
+    let x = std::f64::consts::FRAC_PI_2;
+    let col = inner.x + app.viewport.world_to_cell_x(inner, x);
+    let y = graphrat::parser::eval(&app.curves[0].expr, x);
+    let row = inner.y + app.viewport.world_to_cell_y(inner, y);
+    click(&mut app, col, row);
+    (
+        "trace — mouse click near the sin(x) peak snaps to the curve, shows (x, y)".to_string(),
+        render_ascii(&mut app),
+    )
+}
+
 fn scenario_edit() -> (String, String) {
     let mut app = three_curves();
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // select x^2
     app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)); // edit it
     type_keys(&mut app, "x^2 + 1"); // pre-filled buffer, uncommitted
     (
-        "edit — editing curve 2 (x^2), buffer pre-filled, uncommitted".to_string(),
+        "edit — editing curve 2 (x²), buffer pre-filled, uncommitted".to_string(),
         render_ascii(&mut app),
     )
 }
@@ -90,7 +125,7 @@ fn scenario_hidden() -> (String, String) {
     let mut app = three_curves();
     app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE)); // hide sin(x)
     (
-        "hidden — curve 1 toggled off with 'v'".to_string(),
+        "hidden — curve 1 toggled off with 'v' (dimmed in the sidebar)".to_string(),
         render_ascii(&mut app),
     )
 }
@@ -108,15 +143,16 @@ fn scenario_help() -> (String, String) {
     let mut app = three_curves();
     app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
     (
-        "help — key help overlay".to_string(),
+        "help — key + mouse help overlay".to_string(),
         render_ascii(&mut app),
     )
 }
 
 fn main() {
-    let scenarios: [Scenario; 6] = [
+    let scenarios: [Scenario; 7] = [
         ("default", scenario_default),
         ("zoom", scenario_zoom),
+        ("trace", scenario_trace),
         ("edit", scenario_edit),
         ("hidden", scenario_hidden),
         ("error", scenario_error),
@@ -129,13 +165,18 @@ fn main() {
             println!("== {title} ==\n{art}");
         }
         Some("all") => {
-            std::fs::create_dir_all("demos").expect("create demos/");
             for (name, f) in scenarios {
                 let (title, art) = f();
-                let path = format!("demos/{name}.txt");
-                std::fs::write(&path, format!("graphrat demo: {title}\n\n{art}"))
-                    .unwrap_or_else(|e| panic!("write {path}: {e}"));
-                println!("wrote {path}");
+                println!("== {name}: {title} ==\n{art}");
+            }
+        }
+        Some("readme") => {
+            // Markdown section for README.md: the showcase scenarios.
+            for (name, f) in scenarios {
+                if matches!(name, "default" | "trace" | "help") {
+                    let (title, art) = f();
+                    println!("### {title}\n\n```text\n{art}```");
+                }
             }
         }
         Some(name) => match scenarios.iter().find(|(n, _)| *n == name) {

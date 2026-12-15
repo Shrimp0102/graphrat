@@ -9,16 +9,15 @@ pub mod parser;
 
 use parser::Expr;
 
+use std::collections::BTreeMap;
+
 use ratatui::{
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    buffer::Buffer,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind},
     layout::{Constraint, Layout, Rect},
-    style::{Color, Stylize},
-    symbols::Marker,
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        canvas::{Canvas, Line as CanvasLine},
-        Block, Paragraph,
-    },
+    widgets::{Block, BorderType, Paragraph},
     Frame,
 };
 
@@ -61,18 +60,20 @@ impl Viewport {
         self.y_max - self.y_min
     }
 
-    /// Map world x to a cell column within `area` (cell centers align with
-    /// the world grid; result clamped to the area).
+    /// Map world x to a cell column within `area` (left-edge convention:
+    /// column `col` covers `[x_min + col*span/w, x_min + (col+1)*span/w)`;
+    /// cell centers align with `cell_to_world`; clamped to the area).
     pub fn world_to_cell_x(&self, area: Rect, x: f64) -> u16 {
         let frac = (x - self.x_min) / self.x_span();
-        let col = frac * f64::from(area.width) - 0.5;
+        let col = frac * f64::from(area.width);
         col.clamp(0.0, f64::from(area.width.saturating_sub(1))) as u16
     }
 
-    /// Map world y to a cell row within `area` (row 0 is the top).
+    /// Map world y to a cell row within `area` (left-edge convention,
+    /// y_max at the top; clamped to the area).
     pub fn world_to_cell_y(&self, area: Rect, y: f64) -> u16 {
         let frac = (self.y_max - y) / self.y_span();
-        let row = frac * f64::from(area.height) - 0.5;
+        let row = frac * f64::from(area.height);
         row.clamp(0.0, f64::from(area.height.saturating_sub(1))) as u16
     }
 
@@ -121,15 +122,27 @@ pub struct Curve {
     pub visible: bool,
 }
 
-/// Per-expression color cycle.
+/// Per-expression color cycle — Desmos palette.
 pub const CURVE_COLORS: [Color; 6] = [
-    Color::Cyan,
-    Color::Green,
-    Color::Yellow,
-    Color::Magenta,
-    Color::Red,
-    Color::Blue,
+    Color::Rgb(0x2d, 0x70, 0xb3), // blue
+    Color::Rgb(0xc7, 0x44, 0x40), // red
+    Color::Rgb(0x38, 0x8c, 0x46), // green
+    Color::Rgb(0x60, 0x42, 0xa6), // purple
+    Color::Rgb(0xfa, 0x7e, 0x19), // orange
+    Color::Rgb(0x15, 0xa3, 0xa3), // teal
 ];
+
+/// Muted Desmos-like grays — readable on dark terminals, still visible on
+/// light ones.
+const GRID_COLOR: Color = Color::Rgb(52, 52, 58);
+const AXIS_COLOR: Color = Color::Rgb(116, 116, 124);
+const LABEL_COLOR: Color = Color::Rgb(150, 150, 158);
+const BORDER_COLOR: Color = Color::Rgb(70, 70, 78);
+const TRACE_LABEL_COLOR: Color = Color::Rgb(226, 226, 230);
+const ERROR_COLOR: Color = Color::Rgb(0xc7, 0x44, 0x40);
+
+/// Sidebar width in cells (shared by layout and mouse mapping).
+pub const SIDEBAR_WIDTH: u16 = 26;
 
 /// Top-level application state.
 #[derive(Debug)]
@@ -146,6 +159,10 @@ pub struct App {
     pub input_buffer: String,
     /// Parse error from the last committed expression, if any.
     pub last_error: Option<String>,
+    /// Mouse trace point: (curve index, world x, world y).
+    pub trace: Option<(usize, f64, f64)>,
+    /// Area of the last rendered frame (for mapping mouse coordinates).
+    pub last_area: Rect,
 }
 
 impl Default for App {
@@ -159,6 +176,8 @@ impl Default for App {
             input_mode: false,
             input_buffer: String::new(),
             last_error: None,
+            trace: None,
+            last_area: Rect::default(),
         };
         // Seed with the demo curve so first launch shows something.
         let _ = app.add_expression("sin(x)");
@@ -225,8 +244,17 @@ impl App {
             return self.handle_input_key(key);
         }
         match (key.modifiers, key.code) {
-            (KeyModifiers::NONE, KeyCode::Char('q')) | (KeyModifiers::NONE, KeyCode::Esc) => {
-                Action::Quit
+            (KeyModifiers::NONE, KeyCode::Char('q')) => Action::Quit,
+            // Esc unwinds: trace point first, then help, then quit.
+            (KeyModifiers::NONE, KeyCode::Esc) => {
+                if self.trace.take().is_some() {
+                    Action::Continue
+                } else if self.help_visible {
+                    self.help_visible = false;
+                    Action::Continue
+                } else {
+                    Action::Quit
+                }
             }
             (KeyModifiers::NONE, KeyCode::Char('i')) => {
                 self.input_mode = true;
@@ -362,16 +390,102 @@ impl App {
         }
         Action::Continue
     }
+
+    /// Mouse handling (0-based cell coordinates): hover/click/drag over the
+    /// plot traces the nearest visible curve; scroll zooms.
+    pub fn handle_mouse(&mut self, m: MouseEvent) -> Action {
+        match m.kind {
+            MouseEventKind::ScrollUp => {
+                self.viewport.zoom(1.0 / ZOOM_STEP);
+                Action::Continue
+            }
+            MouseEventKind::ScrollDown => {
+                self.viewport.zoom(ZOOM_STEP);
+                Action::Continue
+            }
+            MouseEventKind::Moved
+            | MouseEventKind::Down(_)
+            | MouseEventKind::Up(_)
+            | MouseEventKind::Drag(_) => {
+                self.update_trace(m.column, m.row);
+                Action::Continue
+            }
+            _ => Action::Continue,
+        }
+    }
+
+    /// Plot-area inner rect derived from the last rendered frame
+    /// (sidebar | plot block | 1-cell border), or `None` if too small.
+    fn plot_inner(&self) -> Option<Rect> {
+        let area = self.last_area;
+        if area.width <= SIDEBAR_WIDTH + 2 || area.height <= 3 {
+            return None;
+        }
+        let body_h = area.height - 1; // last row is the status bar
+        let plot = Rect::new(
+            area.x + SIDEBAR_WIDTH,
+            area.y,
+            area.width - SIDEBAR_WIDTH,
+            body_h,
+        );
+        Some(Rect::new(
+            plot.x + 1,
+            plot.y + 1,
+            plot.width - 2,
+            plot.height - 2,
+        ))
+    }
+
+    /// Snap the trace to the visible curve nearest the cursor (within ~2
+    /// cells vertically); clear it when nothing is close.
+    fn update_trace(&mut self, col: u16, row: u16) {
+        let Some(inner) = self.plot_inner() else {
+            return;
+        };
+        if col < inner.x
+            || col >= inner.x + inner.width
+            || row < inner.y
+            || row >= inner.y + inner.height
+        {
+            return; // outside the plot: keep the last trace point
+        }
+        let (wx, wy) = self
+            .viewport
+            .cell_to_world(inner, col - inner.x, row - inner.y);
+        let mut best: Option<(usize, f64)> = None;
+        for (i, c) in self.curves.iter().enumerate() {
+            if !c.visible {
+                continue;
+            }
+            let y = parser::eval(&c.expr, wx);
+            if !y.is_finite() {
+                continue;
+            }
+            let d = (y - wy).abs() * f64::from(inner.height) / self.viewport.y_span();
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((i, d));
+            }
+        }
+        match best {
+            Some((i, d)) if d <= 2.0 => {
+                let y = parser::eval(&self.curves[i].expr, wx);
+                self.trace = Some((i, wx, y));
+            }
+            _ => self.trace = None,
+        }
+    }
 }
 
-/// Render the whole UI: sidebar, plot area, and status bar.
-pub fn render(app: &App, frame: &mut Frame) {
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(frame.area());
-    let body = Layout::horizontal([Constraint::Length(26), Constraint::Min(0)]).split(chunks[1]);
+/// Render the whole UI: sidebar, plot area, status bar (Desmos layout).
+pub fn render(app: &mut App, frame: &mut Frame) {
+    app.last_area = frame.area();
+    let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(frame.area());
+    let body = Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)])
+        .split(chunks[0]);
 
     render_sidebar(frame, body[0], app);
     render_plot(frame, body[1], app);
-    render_status(app, frame, chunks[0]);
+    render_status(app, frame, chunks[1]);
 
     if app.help_visible {
         render_help(frame);
@@ -389,34 +503,54 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::bordered().title(" expressions ");
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_COLOR));
+    let inner_w = usize::from(block.inner(area).width);
     let mut lines = vec![
-        Line::from("graphrat".bold()),
+        Line::from(Span::styled(
+            "graphrat",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
         Line::from(""),
-        Line::from("expressions:"),
     ];
     if app.curves.is_empty() {
-        lines.push(Line::from("  (none — press i)"));
+        lines.push(Line::from(Span::styled(
+            "(none — press i)",
+            Style::default().fg(Color::DarkGray),
+        )));
     }
     let selected = app.selected_idx();
     for (i, curve) in app.curves.iter().enumerate() {
-        let marker = if selected == Some(i) { ">" } else { " " };
-        let label = format!("{}. {}", i + 1, truncate_chars(&curve.input, 12));
-        let suffix = if curve.visible { "" } else { " (hidden)" };
+        let marker = if selected == Some(i) { "▸" } else { " " };
+        // Hidden curves dim to gray (Desmos grays them out too).
+        let style = if curve.visible {
+            Style::default().fg(curve.color)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
         lines.push(Line::from(Span::styled(
-            format!(" {marker} {label}{suffix}"),
-            curve.color,
+            format!(
+                "{marker} {}",
+                truncate_chars(&curve.input, inner_w.saturating_sub(2))
+            ),
+            style,
         )));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from("keys:"));
-    lines.push(Line::from("  i    add expression"));
-    lines.push(Line::from("  e    edit selected"));
-    lines.push(Line::from("  v    toggle visibility"));
-    lines.push(Line::from("  d    delete last"));
-    lines.push(Line::from("  Tab  select curve"));
-    lines.push(Line::from("  h    help"));
-    lines.push(Line::from("  q    quit"));
+    for hint in [
+        "i add · e edit · v hide",
+        "d del · Tab select",
+        "h help · q quit",
+        "mouse trace · wheel zoom",
+    ] {
+        lines.push(Line::from(Span::styled(
+            hint,
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -454,118 +588,177 @@ fn clip_segment(x1: f64, y1: f64, x2: f64, y2: f64, vp: &Viewport) -> Option<(f6
 }
 
 fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
-    let vp = &app.viewport;
-    let canvas = Canvas::default()
-        .block(Block::bordered().title(" plot "))
-        .marker(Marker::Braille)
-        .x_bounds([vp.x_min, vp.x_max])
-        .y_bounds([vp.y_min, vp.y_max])
-        .paint(move |ctx| {
-            // Light grid: one line per unit step, clamped to avoid dense
-            // grids when zoomed far out.
-            let step_x = grid_step(vp.x_span());
-            let step_y = grid_step(vp.y_span());
-            let mut gx = (vp.x_min / step_x).ceil() * step_x;
-            while gx <= vp.x_max {
-                ctx.draw(&CanvasLine {
-                    x1: gx,
-                    y1: vp.y_min,
-                    x2: gx,
-                    y2: vp.y_max,
-                    color: Color::DarkGray,
-                });
-                gx += step_x;
-            }
-            let mut gy = (vp.y_min / step_y).ceil() * step_y;
-            while gy <= vp.y_max {
-                ctx.draw(&CanvasLine {
-                    x1: vp.x_min,
-                    y1: gy,
-                    x2: vp.x_max,
-                    y2: gy,
-                    color: Color::DarkGray,
-                });
-                gy += step_y;
-            }
-            // Axes at x=0 / y=0 when visible.
-            if vp.x_min <= 0.0 && 0.0 <= vp.x_max {
-                ctx.draw(&CanvasLine {
-                    x1: 0.0,
-                    y1: vp.y_min,
-                    x2: 0.0,
-                    y2: vp.y_max,
-                    color: Color::Gray,
-                });
-            }
-            if vp.y_min <= 0.0 && 0.0 <= vp.y_max {
-                ctx.draw(&CanvasLine {
-                    x1: vp.x_min,
-                    y1: 0.0,
-                    x2: vp.x_max,
-                    y2: 0.0,
-                    color: Color::Gray,
-                });
-            }
-            // Curves: sample densely, break on NaN/Inf (undefined) or on
-            // jumps larger than the visible span (asymptotes, e.g. 1/x),
-            // and clip each segment to the viewport so extreme values never
-            // reach the canvas mapper.
-            let samples = usize::from(area.width) * 2;
-            let jump_limit = vp.y_span();
-            for curve in app.curves.iter().filter(|c| c.visible) {
-                let mut prev: Option<(f64, f64)> = None;
-                for i in 0..=samples {
-                    let x = vp.x_min + vp.x_span() * (i as f64) / (samples as f64);
-                    let y = parser::eval(&curve.expr, x);
-                    if let Some((px, py)) = prev {
-                        let clipped =
-                            if y.is_finite() && py.is_finite() && (y - py).abs() < jump_limit {
-                                clip_segment(px, py, x, y, vp)
-                            } else {
-                                None
-                            };
-                        if let Some((cx1, cy1, cx2, cy2)) = clipped {
-                            ctx.draw(&CanvasLine {
-                                x1: cx1,
-                                y1: cy1,
-                                x2: cx2,
-                                y2: cy2,
-                                color: curve.color,
-                            });
-                        }
-                    }
-                    prev = Some((x, y));
-                }
-            }
-        });
-    frame.render_widget(canvas, area);
-    draw_tick_labels(frame, area, app);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_COLOR));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width < 2 || inner.height < 2 {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    draw_grid(buf, inner, &app.viewport);
+    plot_curves(buf, inner, app);
+    draw_tick_labels(buf, inner, app);
+    draw_trace(buf, inner, app);
 }
 
-/// Map a world x to the terminal column the canvas paints at
-/// (mirrors ratatui's subcell mapping: 2 subcells per cell).
+/// Faint graph-paper grid with brighter axes (Desmos-like).
+fn draw_grid(buf: &mut Buffer, inner: Rect, vp: &Viewport) {
+    let grid = Style::default().fg(GRID_COLOR);
+    let axis = Style::default().fg(AXIS_COLOR);
+    let step_x = grid_step(vp.x_span());
+    let mut gx = (vp.x_min / step_x).ceil() * step_x;
+    while gx <= vp.x_max {
+        let col = vp.world_to_cell_x(inner, gx);
+        let style = if gx.abs() < step_x * 1e-6 { axis } else { grid };
+        for row in inner.y..inner.y + inner.height {
+            if let Some(cell) = buf.cell_mut((inner.x + col, row)) {
+                cell.set_char('│');
+                cell.set_style(style);
+            }
+        }
+        gx += step_x;
+    }
+    let step_y = grid_step(vp.y_span());
+    let mut gy = (vp.y_min / step_y).ceil() * step_y;
+    while gy <= vp.y_max {
+        let row = vp.world_to_cell_y(inner, gy);
+        let style = if gy.abs() < step_y * 1e-6 { axis } else { grid };
+        for col in inner.x..inner.x + inner.width {
+            if let Some(cell) = buf.cell_mut((col, inner.y + row)) {
+                cell.set_char('─');
+                cell.set_style(style);
+            }
+        }
+        gy += step_y;
+    }
+}
+
+/// Quadrant coverage bits for block-glyph selection.
+const TL: u8 = 1;
+const TR: u8 = 2;
+const BL: u8 = 4;
+const BR: u8 = 8;
+
+/// Block glyph for a quadrant-coverage mask — solid Desmos-style strokes,
+/// no braille. Masks are bit sets: 1=TL, 2=TR, 4=BL, 8=BR.
+fn block_glyph(mask: u8) -> char {
+    match mask {
+        1 => '▘',
+        2 => '▝',
+        4 => '▖',
+        8 => '▗',
+        3 => '▀',
+        12 => '▄',
+        5 => '▌',
+        10 => '▐',
+        9 => '▚',
+        6 => '▞',
+        13 => '▙', // missing TR
+        11 => '▛', // missing BR
+        14 => '▜', // missing BL
+        7 => '▟',  // missing TL
+        _ => '█',  // 15: all four
+    }
+}
+
+/// Plot every visible curve with solid block glyphs (no braille): sample
+/// along x, clip segments to the viewport, break at asymptote-sized jumps,
+/// and rasterize each segment into per-cell quadrant coverage.
+fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
+    let vp = &app.viewport;
+    let samples = usize::from(inner.width) * 3;
+    let jump_limit = vp.y_span();
+    for curve in app.curves.iter().filter(|c| c.visible) {
+        let mut coverage: BTreeMap<(u16, u16), u8> = BTreeMap::new();
+        let mut prev: Option<(f64, f64)> = None;
+        for i in 0..=samples {
+            let x = vp.x_min + vp.x_span() * (i as f64) / (samples as f64);
+            let y = parser::eval(&curve.expr, x);
+            if let Some((px, py)) = prev {
+                let clipped = if y.is_finite() && py.is_finite() && (y - py).abs() < jump_limit {
+                    clip_segment(px, py, x, y, vp)
+                } else {
+                    None
+                };
+                if let Some((cx1, cy1, cx2, cy2)) = clipped {
+                    rasterize_segment(&mut coverage, vp, cx1, cy1, cx2, cy2, inner);
+                }
+            }
+            prev = Some((x, y));
+        }
+        let style = Style::default().fg(curve.color);
+        for (&(col, row), &mask) in &coverage {
+            if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
+                cell.set_char(block_glyph(mask));
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+/// Mark quadrant coverage of a clipped world-space segment (32 samples).
+fn rasterize_segment(
+    coverage: &mut BTreeMap<(u16, u16), u8>,
+    vp: &Viewport,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    inner: Rect,
+) {
+    const STEPS: usize = 32;
+    let w = f64::from(inner.width);
+    let h = f64::from(inner.height);
+    let last_col = i64::from(inner.width) - 1;
+    let last_row = i64::from(inner.height) - 1;
+    for s in 0..=STEPS {
+        let t = s as f64 / STEPS as f64;
+        let x = x1 + (x2 - x1) * t;
+        let y = y1 + (y2 - y1) * t;
+        // Continuous cell coords (left-edge convention, matching
+        // world_to_cell_*): fx in [0, w], fy in [0, h].
+        let fx = (x - vp.x_min) / vp.x_span() * w;
+        let fy = (vp.y_max - y) / vp.y_span() * h;
+        let col = (fx as i64).clamp(0, last_col) as u16;
+        let row = (fy as i64).clamp(0, last_row) as u16;
+        let bit = if fx - f64::from(col) < 0.5 {
+            if fy - f64::from(row) < 0.5 {
+                TL
+            } else {
+                BL
+            }
+        } else if fy - f64::from(row) < 0.5 {
+            TR
+        } else {
+            BR
+        };
+        *coverage.entry((col, row)).or_default() |= bit;
+    }
+}
+
+/// Terminal column for a world x — same left-edge convention as the curve
+/// plotter, so labels line up with grid lines and curves. Absolute
+/// coordinates; `None` when the value is outside the viewport.
 fn label_col(vp: &Viewport, inner: Rect, x: f64) -> Option<u16> {
     if !(vp.x_min..=vp.x_max).contains(&x) {
         return None;
     }
-    let res = f64::from(inner.width) * 2.0 - 1.0;
-    let g = ((x - vp.x_min) * res / vp.x_span()).round();
-    Some(inner.x + (g / 2.0) as u16)
+    Some(inner.x + vp.world_to_cell_x(inner, x))
 }
 
-/// Map a world y to the terminal row the canvas paints at (4 subcells/cell).
+/// Terminal row for a world y (absolute; `None` when outside the viewport).
 fn label_row(vp: &Viewport, inner: Rect, y: f64) -> Option<u16> {
     if !(vp.y_min..=vp.y_max).contains(&y) {
         return None;
     }
-    let res = f64::from(inner.height) * 4.0 - 1.0;
-    let g = ((vp.y_max - y) * res / vp.y_span()).round();
-    Some(inner.y + (g / 4.0) as u16)
+    Some(inner.y + vp.world_to_cell_y(inner, y))
 }
 
-/// Grid step with power-of-two doubling; shared by the canvas grid and the
-/// tick labels so they always agree. The threshold keeps roughly ≤ 12 grid
-/// lines per axis so curves stay readable at any zoom level.
+/// Grid step with power-of-two doubling; shared by the grid and the tick
+/// labels so they always agree. The threshold keeps roughly ≤ 12 grid lines
+/// per axis so curves stay readable at any zoom level.
 fn grid_step(span: f64) -> f64 {
     let mut s = 1.0;
     while span / s > 12.0 {
@@ -574,13 +767,12 @@ fn grid_step(span: f64) -> f64 {
     s
 }
 
-/// Draw numeric tick labels along the axes (M1). Labels are skipped when
-/// ticks would be denser than the label text can fit.
-fn draw_tick_labels(frame: &mut Frame, area: Rect, app: &App) {
-    if area.width < 4 || area.height < 4 {
+/// Draw numeric tick labels along the axes. Labels are skipped when ticks
+/// would be denser than the label text can fit.
+fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
+    if inner.width < 4 || inner.height < 4 {
         return;
     }
-    let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
     let vp = &app.viewport;
     let mut labels: Vec<(u16, u16, String)> = Vec::new();
 
@@ -600,7 +792,7 @@ fn draw_tick_labels(frame: &mut Frame, area: Rect, app: &App) {
                 if let Some(col) = label_col(vp, inner, gx) {
                     let text = format!("{}", gx.round() as i64);
                     // Skip labels that would overflow the plot edge.
-                    if col + (text.len() as u16) < inner.x + inner.width {
+                    if col + (text.len() as u16) <= inner.x + inner.width {
                         labels.push((col, label_at, text));
                     }
                 }
@@ -649,8 +841,7 @@ fn draw_tick_labels(frame: &mut Frame, area: Rect, app: &App) {
     if labels.is_empty() {
         return;
     }
-    let buf = frame.buffer_mut();
-    let style = ratatui::style::Style::default().fg(Color::Gray);
+    let style = Style::default().fg(LABEL_COLOR);
     for (x, y, text) in labels {
         for (i, ch) in text.chars().enumerate() {
             let cx = x + i as u16;
@@ -665,50 +856,136 @@ fn draw_tick_labels(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
+/// Draw the mouse trace point: a filled dot on the curve plus its coordinates.
+fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
+    let Some((idx, x, y)) = app.trace else {
+        return;
+    };
+    let Some(curve) = app.curves.get(idx).filter(|c| c.visible) else {
+        return;
+    };
+    let vp = &app.viewport;
+    let col = vp.world_to_cell_x(inner, x);
+    let row = vp.world_to_cell_y(inner, y);
+    let style = Style::default().fg(curve.color);
+    if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
+        cell.set_char('●');
+        cell.set_style(style);
+    }
+    // Coordinate label, preferred upper-right of the dot, flipped to fit.
+    let text = format!("({}, {})", fmt_num(x), fmt_num(y));
+    let tw = text.chars().count() as u16;
+    let lx = if col + 2 + tw <= inner.width {
+        col + 2
+    } else {
+        col.saturating_sub(tw + 1)
+    };
+    let ly = row.saturating_sub(1);
+    let label_style = Style::default().fg(TRACE_LABEL_COLOR);
+    for (i, ch) in text.chars().enumerate() {
+        let cx = lx + i as u16;
+        if cx >= inner.width {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((inner.x + cx, inner.y + ly)) {
+            cell.set_char(ch);
+            cell.set_style(label_style);
+        }
+    }
+}
+
+/// Compact number formatting for trace labels: up to 3 decimals with
+/// trailing zeros trimmed (Desmos-style).
+fn fmt_num(v: f64) -> String {
+    let s = format!("{:.3}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn render_status(app: &App, frame: &mut Frame, area: Rect) {
     let vp = &app.viewport;
-    let text = if app.input_mode {
-        let mut spans = vec![Span::raw(" > "), Span::raw(app.input_buffer.clone())];
+    if app.input_mode {
+        // Desmos-style "y =" input line.
+        let mut line_spans = vec![
+            Span::styled(" y = ", Style::default().fg(Color::White)),
+            Span::raw(app.input_buffer.clone()),
+        ];
         match &app.last_error {
-            Some(err) => spans.push(Span::styled(format!("   ERR: {err}"), Color::Red)),
-            None => spans.push(Span::styled(
-                "   (Enter commits · Esc cancels)",
-                Color::DarkGray,
+            Some(err) => line_spans.push(Span::styled(
+                format!("   ✕ {err}"),
+                Style::default().fg(ERROR_COLOR),
+            )),
+            None => line_spans.push(Span::styled(
+                "   Enter commits · Esc cancels",
+                Style::default().fg(Color::DarkGray),
             )),
         }
-        Line::from(spans)
+        frame.render_widget(Paragraph::new(Line::from(line_spans)), area);
     } else {
-        Line::from(format!(
-            " x [{:.3}, {:.3}]  y [{:.3}, {:.3}]   graphrat — i add · e edit · v hide · Tab select · h help",
+        let hints = " i add · e edit · v hide · Tab select · h help · q quit";
+        let view = format!(
+            "x [{:.1}, {:.1}]  y [{:.1}, {:.1}]",
             vp.x_min, vp.x_max, vp.y_min, vp.y_max
-        ))
-    };
-    frame.render_widget(Paragraph::new(text), area);
+        );
+        let pad = area
+            .width
+            .saturating_sub(hints.chars().count() as u16 + view.chars().count() as u16);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(hints, Style::default().fg(Color::DarkGray)),
+                Span::raw(" ".repeat(pad as usize)),
+                Span::styled(view, Style::default().fg(AXIS_COLOR)),
+            ])),
+            area,
+        );
+    }
 }
 
 fn render_help(frame: &mut Frame) {
     let area = Rect {
         x: frame.area().width / 5,
-        y: frame.area().height / 5,
+        y: frame.area().height / 8,
         width: frame.area().width * 3 / 5,
-        height: frame.area().height * 3 / 5,
+        height: frame.area().height * 7 / 8,
     };
     let text = vec![
-        Line::from("graphrat help".bold()),
+        Line::from(Span::styled(
+            "graphrat help",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
         Line::from(""),
         Line::from("Navigation"),
         Line::from("  arrows pan · +- zoom · g reset · h help"),
-        Line::from("  i add · e edit · v toggle · d delete · Tab select"),
-        Line::from("  Enter commit · Esc cancel · q / Ctrl+C quit"),
+        Line::from("  i add · e edit · v toggle · d delete"),
+        Line::from("  Tab/Shift-Tab select · Enter commit"),
+        Line::from("  Esc: trace → help → quit · q quit"),
         Line::from(""),
-        Line::from("Expressions (M1)"),
+        Line::from("Mouse"),
+        Line::from("  hover / click a curve → trace (x, y)"),
+        Line::from("  scroll → zoom in / out"),
+        Line::from(""),
+        Line::from("Expressions"),
         Line::from("  f(x) in x:  x^2, sin(x), 2x+1, 1/(x-2)"),
-        Line::from("  funcs: sin cos tan exp ln log sqrt abs floor ceil asin acos atan"),
-        Line::from("  consts: pi e · implicit mul: 2x, 3(x+1), (x+1)(x-1)"),
-        Line::from("  -x^2 = -(x^2) · 2^3^2 = 2^(3^2) (^ right-assoc)"),
+        Line::from("  funcs: sin cos tan exp ln log sqrt abs"),
+        Line::from("         floor ceil asin acos atan"),
+        Line::from("  consts: pi e · implicit mul: 2x, 3(x+1)"),
+        Line::from("         (x+1)(x-1) · -x^2 = -(x^2)"),
+        Line::from("  2^3^2 = 2^(3^2) (^ right-assoc)"),
     ];
     frame.render_widget(
-        Paragraph::new(text).block(Block::bordered().title(" help ")),
+        Paragraph::new(text).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_COLOR))
+                .title(" help ")
+                .style(Style::default().bg(Color::Rgb(22, 22, 26))),
+        ),
         area,
     );
 }
@@ -821,16 +1098,13 @@ mod tests {
         let mut app = App::default();
         let buf = render_to_buffer(&mut app, 60, 20);
         let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
-        // Braille dots from the demo curve/grid must appear somewhere.
+        // Solid block-glyph curve content (no braille).
         assert!(
-            text.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
-            "expected braille curve content"
+            text.chars().any(|c| ('\u{2580}'..='\u{259f}').contains(&c)),
+            "expected block-glyph curve content"
         );
-        // Bordered blocks (sidebar + plot) must be present.
-        assert!(
-            text.contains('┌') || text.contains('╭'),
-            "expected block borders"
-        );
+        // Rounded block borders (sidebar + plot) must be present.
+        assert!(text.contains('╭'), "expected rounded block borders");
     }
 
     #[test]
@@ -939,11 +1213,12 @@ mod tests {
             y_min: -10.0,
             y_max: 10.0,
         };
+        let curve_color = app.curves[0].color;
         let buf = render_to_buffer(&mut app, 100, 24);
         // Collect plot-area columns (x >= 27: 26-col sidebar + border)
-        // containing cyan (curve-colored) pixels.
+        // containing curve-colored pixels.
         let mut cols: Vec<u16> = (27..100)
-            .filter(|x| (0..24).any(|y| buf.content()[(y * 100 + x) as usize].fg == Color::Cyan))
+            .filter(|x| (0..24).any(|y| buf.content()[(y * 100 + x) as usize].fg == curve_color))
             .collect();
         assert!(!cols.is_empty(), "curve should render");
         cols.sort();
@@ -1067,5 +1342,87 @@ mod tests {
             row.contains("10")
         });
         assert!(found, "expected x tick labels (e.g. -10..10) in plot area");
+    }
+
+    #[test]
+    fn mouse_trace_snaps_to_curve_and_esc_clears() {
+        let mut app = App::default(); // sin(x)
+        let _buf = render_to_buffer(&mut app, 100, 24); // sets last_area
+                                                        // "Click" on the sin curve near x = 1.
+        let inner = Rect::new(27, 1, 72, 21);
+        let col = inner.x + app.viewport.world_to_cell_x(inner, 1.0);
+        let y = parser::eval(&app.curves[0].expr, 1.0);
+        let row = inner.y + app.viewport.world_to_cell_y(inner, y);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let (idx, x, ty) = app.trace.expect("trace set on curve hover");
+        assert_eq!(idx, 0);
+        assert!((x - 1.0).abs() < 0.4, "traced x near click: {x}");
+        assert!((ty - y).abs() < 0.2, "traced y on curve: {ty}");
+        // First Esc clears the trace without quitting.
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Continue);
+        assert!(app.trace.is_none());
+        // Second Esc quits.
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
+    }
+
+    #[test]
+    fn mouse_scroll_zooms() {
+        let mut app = App::default();
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 50,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.viewport.x_span() < 20.0, "scroll up zooms in");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.viewport.x_span() > 19.9, "scroll down zooms out");
+    }
+
+    #[test]
+    fn trace_point_renders_dot_and_label() {
+        let mut app = App {
+            trace: Some((0, 0.0, 0.0)), // origin: sin(0) = 0
+            ..App::default()
+        };
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains('●'), "trace dot rendered");
+        assert!(text.contains("(0, 0)"), "trace coordinates rendered");
+    }
+
+    #[test]
+    fn curve_pixels_clipped_outside_viewport() {
+        let mut app = App::default();
+        app.add_expression("x^2").expect("x^2");
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let inner = Rect::new(27, 1, 72, 21);
+        let color = app.curves[1].color; // x^2 (curves[0] is the default sin)
+        let fg = |x: u16, y: u16| buf.content()[(y * 100 + x) as usize].fg == color;
+
+        // x = 3 -> y = 9 (visible): the parabola must paint near that cell.
+        let col = inner.x + app.viewport.world_to_cell_x(inner, 3.0);
+        let row = inner.y + app.viewport.world_to_cell_y(inner, 9.0);
+        let painted = (col.saturating_sub(1)..=col + 1)
+            .any(|x| (row.saturating_sub(1)..=row + 1).any(|y| fg(x, y)));
+        assert!(painted, "x^2 should paint at (3, 9)");
+
+        // x = -5 -> y = 25 (far above y_max): nothing may paint in the
+        // top rows at that column.
+        let col_far = inner.x + app.viewport.world_to_cell_x(inner, -5.0);
+        let painted_far = (col_far.saturating_sub(1)..=col_far + 1)
+            .any(|x| (inner.y..=inner.y + 2).any(|y| fg(x, y)));
+        assert!(!painted_far, "x^2 must be clipped above y_max at x = -5");
     }
 }
