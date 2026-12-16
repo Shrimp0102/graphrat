@@ -122,6 +122,21 @@ impl Viewport {
         self.y_max = cy + half_h;
     }
 
+    /// Zoom around an arbitrary anchor: scale both spans by `factor` while
+    /// keeping the world point `(anchor_x, anchor_y)` at the same fractional
+    /// screen position (Desmos-style scroll-to-cursor zoom). `factor > 1`
+    /// zooms out, `factor < 1` zooms in.
+    pub fn zoom_at(&mut self, factor: f64, anchor_x: f64, anchor_y: f64) {
+        let fx = (anchor_x - self.x_min) / self.x_span();
+        let fy = (anchor_y - self.y_min) / self.y_span();
+        let new_x_span = self.x_span() * factor;
+        let new_y_span = self.y_span() * factor;
+        self.x_min = anchor_x - fx * new_x_span;
+        self.x_max = self.x_min + new_x_span;
+        self.y_min = anchor_y - fy * new_y_span;
+        self.y_max = self.y_min + new_y_span;
+    }
+
     /// Restore the default view.
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -261,6 +276,14 @@ fn free_x_bound(e: &parser::Expr, bound: &[&str]) -> bool {
         }
         // d/dx of anything is a function of x in general — stay conservative.
         Expr::Deriv { var, body } => var == "x" || free_x_bound(body, bound),
+        Expr::Piecewise { branches, default } => {
+            branches.iter().any(|(cond, val)| {
+                cond.checks
+                    .iter()
+                    .any(|(l, _, r)| free_x_bound(l, bound) || free_x_bound(r, bound))
+                    || free_x_bound(val, bound)
+            }) || default.as_ref().is_some_and(|d| free_x_bound(d, bound))
+        }
     }
 }
 
@@ -1042,16 +1065,17 @@ impl App {
     /// keep their previous kind and parameters.
     fn refresh_curves(&mut self) {
         let (defs_v, defs_f) = self.compiled_defs();
-        // Take the list out so re-parsing can borrow `self` freely; definition
-        // substitution only ever removes free names, so no new slider defaults
-        // are needed here.
         let mut curves = std::mem::take(&mut self.curves);
         for curve in curves.iter_mut() {
             if let Ok(kind) = parser::parse_curve(&curve.input)
                 .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
             {
+                // Slider names come from the post-defs, pre-param form (same
+                // order as add_expression); with_defaults then bakes the
+                // current slider values into the kind so curves mixing user
+                // definitions and sliders keep both.
                 curve.params = parser::param_names(&kind);
-                curve.kind = kind;
+                curve.kind = self.with_defaults(&kind);
             }
         }
         self.curves = curves;
@@ -1193,7 +1217,12 @@ impl App {
 
     /// Replace the expression of the curve at `idx` (keeps color and slot).
     pub fn replace_expression(&mut self, idx: usize, input: &str) -> Result<(), String> {
-        let kind = parser::parse_curve(input).map_err(|e| e.to_string())?;
+        // Same pipeline as add_expression: resolve user definitions first,
+        // then bake slider values (param names from the pre-substitution form).
+        let (defs_v, defs_f) = self.compiled_defs();
+        let kind = parser::parse_curve(input)
+            .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
+            .map_err(|e| e.to_string())?;
         if idx >= self.curves.len() {
             return Err("no such curve".to_string());
         }
@@ -1872,11 +1901,11 @@ impl App {
     pub fn handle_mouse(&mut self, m: MouseEvent) -> Action {
         match m.kind {
             MouseEventKind::ScrollUp => {
-                self.viewport.zoom(1.0 / ZOOM_STEP);
+                self.scroll_zoom(1.0 / ZOOM_STEP, m.column, m.row);
                 Action::Continue
             }
             MouseEventKind::ScrollDown => {
-                self.viewport.zoom(ZOOM_STEP);
+                self.scroll_zoom(ZOOM_STEP, m.column, m.row);
                 Action::Continue
             }
             MouseEventKind::Moved => {
@@ -2133,7 +2162,10 @@ impl App {
             return;
         }
         let cy = (self.viewport.y_min + self.viewport.y_max) / 2.0;
-        let half = self.viewport.x_span() * f64::from(inner.height) / f64::from(inner.width) / 2.0;
+        // Terminal cells are ~2x taller than wide, so the y span must be
+        // twice the naive ratio for one world unit to look square.
+        let half =
+            self.viewport.x_span() * (f64::from(inner.height) * 2.0) / f64::from(inner.width) / 2.0;
         self.viewport.y_min = cy - half;
         self.viewport.y_max = cy + half;
     }
@@ -2203,6 +2235,23 @@ impl App {
     fn plot_inner(&self) -> Option<Rect> {
         let inner = self.layout().plot_inner;
         (inner.width >= 2 && inner.height >= 2).then_some(inner)
+    }
+
+    /// Scroll-wheel zoom: anchored at the cursor when it is over the plot
+    /// area (Desmos-style), centered otherwise.
+    fn scroll_zoom(&mut self, factor: f64, col: u16, row: u16) {
+        match self.plot_inner() {
+            Some(inner)
+                if col >= inner.x
+                    && col < inner.x + inner.width
+                    && row >= inner.y
+                    && row < inner.y + inner.height =>
+            {
+                let (wx, wy) = self.viewport.cell_to_world(inner, col, row);
+                self.viewport.zoom_at(factor, wx, wy);
+            }
+            _ => self.viewport.zoom(factor),
+        }
     }
 
     /// The UI layout for the last rendered area, applying the user's
@@ -2377,14 +2426,19 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     // table, so it never pollutes the curve list or value table. Parse
     // failures simply show no ghost (the input bar owns error display).
     let ghost = if app.input_mode && !app.input_buffer.trim().is_empty() {
+        let (defs_v, defs_f) = app.compiled_defs();
         parser::parse_curve(app.input_buffer.trim())
+            .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
             .ok()
-            .map(|kind| Curve {
-                input: app.input_buffer.trim().to_string(),
-                kind,
-                color: Color::DarkGray,
-                visible: true,
-                params: Vec::new(),
+            .map(|kind| {
+                let kind = parser::subst_params_kind(&kind, &app.params);
+                Curve {
+                    input: app.input_buffer.trim().to_string(),
+                    kind,
+                    color: Color::DarkGray,
+                    visible: true,
+                    params: Vec::new(),
+                }
             })
     } else {
         None
@@ -2557,9 +2611,12 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
         if sel_off + heights[sel] <= list_h {
             0
         } else {
+            // Backward walk: extend the window upward from the selected row
+            // while it still fits. A row taller than `list_h` simply stays
+            // put (its top aligns with the window top) instead of panicking.
             let mut s = sel;
-            while s > 0 && heights[s..=sel].iter().sum::<usize>() > list_h {
-                s += 1;
+            while s > 0 && heights[s - 1..=sel].iter().sum::<usize>() <= list_h {
+                s -= 1;
             }
             s
         }
@@ -2910,6 +2967,19 @@ fn model_degree(model: &parser::Expr) -> usize {
         Expr::Sum { .. } | Expr::Integral { .. } | Expr::Prod { .. } => 0,
         Expr::Fact(a) | Expr::Percent(a) => model_degree(a),
         Expr::ListLit(elems) => elems.iter().map(model_degree).max().unwrap_or(0),
+        Expr::Piecewise { branches, default } => {
+            let mut deg = 0usize;
+            for (cond, val) in branches {
+                for (l, _, r) in &cond.checks {
+                    deg = deg.max(model_degree(l)).max(model_degree(r));
+                }
+                deg = deg.max(model_degree(val));
+            }
+            if let Some(d) = default {
+                deg = deg.max(model_degree(d));
+            }
+            deg
+        }
     }
 }
 
@@ -3175,8 +3245,20 @@ fn collect_model_vars(e: &parser::Expr, out: &mut Vec<String>) {
         }
         Expr::Deriv { body, .. } => collect_model_vars(body, out),
         Expr::ListLit(elems) => {
-            for a in elems {
-                collect_model_vars(a, out);
+            for e in elems {
+                collect_model_vars(e, out);
+            }
+        }
+        Expr::Piecewise { branches, default } => {
+            for (cond, val) in branches {
+                for (l, _, r) in &cond.checks {
+                    collect_model_vars(l, out);
+                    collect_model_vars(r, out);
+                }
+                collect_model_vars(val, out);
+            }
+            if let Some(d) = default {
+                collect_model_vars(d, out);
             }
         }
     }
@@ -3193,6 +3275,14 @@ fn mentions_x(e: &parser::Expr) -> bool {
         | parser::Expr::Div(a, b)
         | parser::Expr::Pow(a, b) => mentions_x(a) || mentions_x(b),
         parser::Expr::Call(_, args) => args.iter().any(mentions_x),
+        parser::Expr::Piecewise { branches, default } => {
+            branches.iter().any(|(cond, val)| {
+                cond.checks
+                    .iter()
+                    .any(|(l, _, r)| mentions_x(l) || mentions_x(r))
+                    || mentions_x(val)
+            }) || default.as_ref().is_some_and(|d| mentions_x(d))
+        }
         _ => false,
     }
 }
@@ -3221,6 +3311,18 @@ fn collect_pows<'a>(
         parser::Expr::Call(_, args) => {
             for a in args {
                 collect_pows(a, out);
+            }
+        }
+        parser::Expr::Piecewise { branches, default } => {
+            for (cond, val) in branches {
+                for (l, _, r) in &cond.checks {
+                    collect_pows(l, out);
+                    collect_pows(r, out);
+                }
+                collect_pows(val, out);
+            }
+            if let Some(d) = default {
+                collect_pows(d, out);
             }
         }
         _ => {}
@@ -4454,15 +4556,23 @@ fn label_row(vp: &Viewport, inner: Rect, y: f64) -> Option<u16> {
     Some(inner.y + vp.world_to_cell_y(inner, y))
 }
 
-/// Grid step with power-of-two doubling; shared by the grid and the tick
-/// labels so they always agree. The threshold keeps roughly ≤ 12 grid lines
-/// per axis so curves stay readable at any zoom level.
+/// Grid step on the 1-2-5 sequence (`1 * 10^k`, `2 * 10^k`, `5 * 10^k`,
+/// including sub-unit steps like 0.5, 0.2, 0.1, 0.05 when zoomed in);
+/// shared by the grid and the tick labels so they always agree. Targets
+/// roughly 5-12 grid lines across `span` (Desmos-style).
 fn grid_step(span: f64) -> f64 {
-    let mut s = 1.0;
-    while span / s > 12.0 {
-        s *= 2.0;
+    if !span.is_finite() || span <= 0.0 {
+        return 1.0;
     }
-    s
+    // Magnitude of the smallest step that could still reach <= 12 lines.
+    let pow = 10f64.powf((span / 12.0).log10().floor());
+    for m in [1.0, 2.0, 5.0] {
+        let s = m * pow;
+        if span / s <= 12.0 {
+            return s;
+        }
+    }
+    10.0 * pow
 }
 
 /// Draw numeric tick labels along the axes. Labels are skipped when ticks
@@ -4488,7 +4598,7 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
         while gx <= vp.x_max {
             if gx.abs() > step_x / 2.0 {
                 if let Some(col) = label_col(vp, inner, gx) {
-                    let text = format!("{}", gx.round() as i64);
+                    let text = fmt_num(gx);
                     // Skip labels that would overflow the plot edge.
                     if col + (text.len() as u16) <= inner.x + inner.width {
                         labels.push((col, label_at, text));
@@ -4513,7 +4623,7 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
         while gy <= vp.y_max {
             if gy.abs() > step_y / 2.0 {
                 if let Some(row) = label_row(vp, inner, gy) {
-                    let text = format!("{}", gy.round() as i64);
+                    let text = fmt_num(gy);
                     let col = if on_left {
                         axis_col.saturating_sub(text.len() as u16 + 1)
                     } else {
@@ -4996,7 +5106,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  parametric:  (cos(t), sin(t))"),
         item("  surface z = f(x, y):  z=x^2+y^2 → isometric wireframe"),
         item("  implicit:  x^2+y^2=1  ·  y>x^2 shades"),
-        item("  restrict:  x^2 {x>=0}  ·  piecewise { -1<=x<=1 }"),
+        item("  restrict:  x^2 {x>=0}  ·  piecewise {x<0:-x, x}"),
         item("  funcs sin cos tan exp ln sqrt abs ..."),
         item("  consts pi e · implicit mul: 2x, 3(x+1)"),
         item("  pi/theta display as π/θ · paste π θ works"),
@@ -5305,8 +5415,9 @@ pub fn export_csv(app: &App, path: &std::path::Path) -> Result<usize, String> {
 /// plot aspect (so the export matches what the user sees), falling back to a
 /// 3:2 canvas before the first frame has set `last_area`.
 fn export_canvas(app: &App) -> (u32, u32) {
-    let area = app.last_area;
-    let inner = compute_layout(area).plot_inner;
+    // Use the app's own layout (same as the TUI) so the export aspect follows
+    // the live plot region, including any sidebar-width override.
+    let inner = app.layout().plot_inner;
     if inner.width >= 8 && inner.height >= 8 {
         let h = (1200 * u32::from(inner.height) / u32::from(inner.width)).clamp(400, 2000);
         (1200, h)
@@ -5996,29 +6107,29 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
             py += 2;
         }
     }
-    // Curve runs: clamp endpoints to just outside the canvas; the run-split
-    // rules (non-finite, asymptote jumps) prevent false connections.
+    // Curve runs: split into finite runs first (non-finite samples and
+    // asymptote-sized jumps, same rule as export_svg) so a pole like `1/x`
+    // never draws a vertical connector across the canvas; clamp endpoints to
+    // just outside the canvas.
     for (color, pts) in &scene.runs {
         let rgb = color_hex(*color);
-        let mut prev: Option<(f64, f64)> = None;
-        for &(x, y) in pts {
-            if !x.is_finite() || !y.is_finite() {
-                prev = None;
-                continue;
+        for run in split_runs(pts, vp.y_span()) {
+            let mut prev: Option<(f64, f64)> = None;
+            for &(x, y) in &run {
+                let (px, py) = (sx(x), sy(y));
+                if let Some((qx, qy)) = prev {
+                    png_line(
+                        &mut img,
+                        qx.clamp(-2.0, w as f64 + 1.0),
+                        qy.clamp(-2.0, h as f64 + 1.0),
+                        px.clamp(-2.0, w as f64 + 1.0),
+                        py.clamp(-2.0, h as f64 + 1.0),
+                        rgb,
+                        2,
+                    );
+                }
+                prev = Some((px, py));
             }
-            let (px, py) = (sx(x), sy(y));
-            if let Some((qx, qy)) = prev {
-                png_line(
-                    &mut img,
-                    qx.clamp(-2.0, w as f64 + 1.0),
-                    qy.clamp(-2.0, h as f64 + 1.0),
-                    px.clamp(-2.0, w as f64 + 1.0),
-                    py.clamp(-2.0, h as f64 + 1.0),
-                    rgb,
-                    2,
-                );
-            }
-            prev = Some((px, py));
         }
     }
     // Boundaries (implicit / inequality edges).
@@ -6204,6 +6315,71 @@ mod tests {
         assert!((vp.x_max - 12.0).abs() < 1e-9);
         assert_eq!(vp.x_span(), 20.0); // span preserved
         assert_eq!((vp.y_min, vp.y_max), (-10.0, 10.0)); // y untouched
+    }
+
+    #[test]
+    fn grid_step_uses_one_two_five_sequence() {
+        // Small spans get sub-unit 1-2-5 steps.
+        assert!((grid_step(0.5) - 0.05).abs() < 1e-12, "span 0.5 → 0.05");
+        assert!((grid_step(0.08) - 0.01).abs() < 1e-12, "span 0.08 → 0.01");
+        // Large spans stay on the sequence.
+        assert!((grid_step(100.0) - 10.0).abs() < 1e-12, "span 100 → 10");
+        assert!((grid_step(20.0) - 2.0).abs() < 1e-12, "span 20 → 2");
+        // Across a range of spans: line count stays in the ~5-12 target and
+        // every step is 1, 2, or 5 times a power of ten.
+        for span in [0.001f64, 0.5, 1.0, 7.3, 20.0, 100.0, 1234.5, 1e6] {
+            let s = grid_step(span);
+            let lines = span / s;
+            assert!(
+                lines >= 4.0 && lines <= 12.0 + 1e-9,
+                "span {span}: step {s} gives {lines} lines"
+            );
+            let mantissa = s / 10f64.powf(s.log10().floor());
+            assert!(
+                (mantissa - 1.0).abs() < 1e-9
+                    || (mantissa - 2.0).abs() < 1e-9
+                    || (mantissa - 5.0).abs() < 1e-9,
+                "span {span}: step {s} is not on the 1-2-5 sequence"
+            );
+        }
+        // Degenerate spans fall back to 1.0.
+        assert_eq!(grid_step(0.0), 1.0);
+        assert_eq!(grid_step(-5.0), 1.0);
+        assert_eq!(grid_step(f64::NAN), 1.0);
+        assert_eq!(grid_step(f64::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn zoom_at_keeps_anchor_screen_position() {
+        let mut vp = Viewport {
+            x_min: -5.0,
+            x_max: 15.0,
+            y_min: -3.0,
+            y_max: 9.0,
+        };
+        // Asymmetric anchor: 65% across x, 1/6 up y.
+        let (ax, ay) = (8.0, -1.0);
+        let fx = (ax - vp.x_min) / vp.x_span();
+        let fy = (ay - vp.y_min) / vp.y_span();
+        let (x0, y0) = (vp.x_span(), vp.y_span());
+        let mut expected = (x0, y0);
+        for factor in [0.5f64, 0.1, 2.0, 1.7] {
+            vp.zoom_at(factor, ax, ay);
+            let nfx = (ax - vp.x_min) / vp.x_span();
+            let nfy = (ay - vp.y_min) / vp.y_span();
+            assert!((nfx - fx).abs() < 1e-9, "x frac drifted: {nfx} vs {fx}");
+            assert!((nfy - fy).abs() < 1e-9, "y frac drifted: {nfy} vs {fy}");
+            expected.0 *= factor;
+            expected.1 *= factor;
+            assert!(
+                (vp.x_span() - expected.0).abs() < 1e-9,
+                "x span scaled by factor"
+            );
+            assert!(
+                (vp.y_span() - expected.1).abs() < 1e-9,
+                "y span scaled by factor"
+            );
+        }
     }
 
     #[test]
@@ -8103,9 +8279,10 @@ unknown = 42
     fn m5_equal_aspect_matches_cell_ratio() {
         let mut app = App::empty();
         app.add_expression("sin(x)").expect("add");
-        // x span 20 across 40 cols -> y span 20*20/40 = 10 across 20 rows.
+        // x span 20 across 40 cols -> y span 20*(20*2)/40 = 20 across 20 rows
+        // (terminal cells are ~2x taller than wide).
         app.enforce_aspect(Rect::new(0, 0, 40, 20));
-        assert!((app.viewport.y_span() - 10.0).abs() < 1e-9);
+        assert!((app.viewport.y_span() - 20.0).abs() < 1e-9);
         assert!(
             ((app.viewport.y_min + app.viewport.y_max) / 2.0).abs() < 1e-9,
             "y center preserved"
@@ -8652,5 +8829,91 @@ unknown = 42
             }
             other => panic!("expected explicit curve, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn refresh_curves_keeps_slider_values() {
+        let mut app = App::empty();
+        app.params.insert("a".to_string(), 2.0);
+        app.add_expression("y = a*x").unwrap();
+        // Adding a definition triggers refresh_curves; a curve using both a
+        // slider and a user definition must keep both: a = 2, c = 3 → 2x + 3.
+        app.add_expression("c = 3").unwrap();
+        app.replace_expression(0, "y = a*x + c").unwrap();
+        assert_eq!(app.curves[0].params, vec!["a".to_string()]);
+        match &app.curves[0].kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 3.0) - 9.0).abs() < 1e-9, "2*3 + 3 = 9");
+            }
+            other => panic!("expected explicit curve, got {other:?}"),
+        }
+        // A further definition change re-resolves without losing the slider
+        // value: c = 4 → 2*3 + 4 = 10.
+        app.add_expression("c = 4").unwrap();
+        match &app.curves[0].kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 3.0) - 10.0).abs() < 1e-9, "2*3 + 4 = 10");
+            }
+            other => panic!("expected explicit curve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replace_expression_resolves_definitions() {
+        let mut app = App::empty();
+        app.add_expression("a = 3").unwrap();
+        app.add_expression("g(x) = x^2").unwrap();
+        app.add_expression("y = x").unwrap();
+        // Same pipeline as add_expression: definitions resolve at replace time.
+        app.replace_expression(0, "y = a*g(2)").unwrap();
+        match &app.curves[0].kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 0.0) - 12.0).abs() < 1e-9, "3 * 2^2 = 12");
+            }
+            other => panic!("expected explicit curve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn export_png_splits_asymptote_runs() {
+        let dir = std::env::temp_dir().join(format!("graphrat-png-asm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("inv.png");
+        let mut app = App::empty();
+        app.add_expression("y = 1/x").expect("add");
+        // Shift the view by 0.001 so no sample lands exactly on x = 0: the
+        // pole falls between samples, and only run-splitting (matching
+        // export_svg) keeps the two branches from connecting vertically.
+        app.viewport.x_max = 10.001;
+        app.last_area = Rect::new(0, 0, 120, 36);
+        let (w, h) = export_png(&app, &path).expect("png export");
+        let img = image::open(&path).expect("decode png").to_rgb8();
+        let curve_rgb = Rgb(color_hex(app.curves[0].color).into());
+        // Sanity: the curve is rasterized somewhere.
+        let mut drawn = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if *img.get_pixel(x, y) == curve_rgb {
+                    drawn += 1;
+                }
+            }
+        }
+        assert!(drawn > 100, "curve rasterized ({drawn} px)");
+        // Bands above/below the center, away from the analysis-marker diamond
+        // at the pole (markers span ~±5 px): the real 1/x is off-screen near
+        // the center column (|y| > 10 for |x| < 0.1), so any curve-colored
+        // pixel here would be the forbidden vertical connector across the pole.
+        let cx = ((0.0 - app.viewport.x_min) / app.viewport.x_span() * (w as f64 - 1.0)).round() as i64;
+        let cy = (app.viewport.y_max / app.viewport.y_span() * (h as f64 - 1.0)).round() as i64;
+        let mut connector = 0;
+        for dy in (-20..=-11).chain(11..=20) {
+            for dx in -3..=3i64 {
+                if *img.get_pixel((cx + dx) as u32, (cy + dy) as u32) == curve_rgb {
+                    connector += 1;
+                }
+            }
+        }
+        assert_eq!(connector, 0, "no vertical connector across the 1/x pole");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

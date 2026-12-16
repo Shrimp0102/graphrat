@@ -111,7 +111,8 @@ fn prec(e: &Expr) -> u8 {
         | Expr::Integral { .. }
         | Expr::Prod { .. }
         | Expr::Deriv { .. }
-        | Expr::ListLit(..) => 4,
+        | Expr::ListLit(..)
+        | Expr::Piecewise { .. } => 4,
     }
 }
 
@@ -326,6 +327,37 @@ fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
             }
         }
         Expr::Call(name, args) => call_block(name, args),
+        Expr::Piecewise { branches, default } => {
+            // Inline: {cond: val, ...}. Chained comparisons (consecutive
+            // checks sharing a middle value) re-join: `-1 <= x <= 1` renders
+            // as `−1 ≤ x ≤ 1`; genuinely separate checks join with " and ".
+            let mut parts: Vec<String> = branches
+                .iter()
+                .map(|(cond, val)| {
+                    let mut s = String::new();
+                    for (i, (l, op, r)) in cond.checks.iter().enumerate() {
+                        let chained = i > 0 && *l == cond.checks[i - 1].2;
+                        if i > 0 {
+                            if chained {
+                                s.push(' ');
+                            } else {
+                                s.push_str(" and ");
+                            }
+                        }
+                        if chained {
+                            s.push_str(&format!("{} {}", cmp_sym(*op), inline(r)));
+                        } else {
+                            s.push_str(&format!("{} {} {}", inline(l), cmp_sym(*op), inline(r)));
+                        }
+                    }
+                    format!("{s}: {}", inline(val))
+                })
+                .collect();
+            if let Some(d) = default {
+                parts.push(inline(d));
+            }
+            Blk::text(&format!("{{{}}}", parts.join(", ")))
+        }
         Expr::Fact(a) => {
             let mut b = child_ops(a, 3, stack_ops);
             if let Some(last) = b.lines.last_mut() {
@@ -876,6 +908,17 @@ mod tests {
         assert_eq!(lines_of("2x"), vec!["2x"]);
         assert_eq!(lines_of("2*x"), vec!["2x"]);
         assert_eq!(lines_of("x*alpha"), vec!["x·α"]);
+    }
+
+    #[test]
+    fn piecewise_inline() {
+        // Braces render inline with comparison symbols; chained conditions
+        // re-join into `-1 ≤ x ≤ 1`.
+        assert_eq!(lines_of("{x < 0: -x, x}"), vec!["{x < 0: −x, x}"]);
+        assert_eq!(
+            lines_of("{-1 <= x <= 1: x^2, 1}"),
+            vec!["{−1 ≤ x ≤ 1: x², 1}"]
+        );
     }
 }
 

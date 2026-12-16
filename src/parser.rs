@@ -75,6 +75,16 @@ pub enum Expr {
     Percent(Box<Expr>),
     /// Literal list for list functions: `mean([1, 2, 3])`.
     ListLit(Vec<Expr>),
+    /// Desmos-style piecewise expression: `{cond1: expr1, cond2: expr2,
+    /// default}` (e.g. `{x < 0: -x, x}`). The first branch whose condition
+    /// holds wins; a trailing entry without `:` is the fallback/default;
+    /// with no matching branch and no default, evaluation is NaN. A
+    /// trailing `{...}` WITHOUT a `:` stays a `Constraint` restriction —
+    /// only braces containing a top-level `:` parse as piecewise.
+    Piecewise {
+        branches: Vec<(Constraint, Expr)>,
+        default: Option<Box<Expr>>,
+    },
 }
 
 /// What a top-level expression describes (M3). The curve model keys
@@ -704,6 +714,28 @@ impl Parser {
         self.tokens.get(self.pos).map_or(self.input_len, |t| t.pos)
     }
 
+    /// Index of the `}` matching the `{` just consumed (current `pos` is
+    /// one past the `{`), tracking nested parens and braces. `None` when
+    /// unclosed.
+    fn matching_rbrace(&self) -> Option<usize> {
+        let mut depth = 0i32;
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match self.tokens[i].kind {
+                TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBrace => {
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_prefix()?;
         while let Some(current) = self.peek().cloned() {
@@ -947,6 +979,78 @@ impl Parser {
                     }
                 }
                 Ok(Expr::ListLit(elems))
+            }
+            TokenKind::LBrace => {
+                // Desmos-style piecewise: {cond1: expr1, cond2: expr2,
+                // default}. Items are split at top-level commas; an item
+                // with a top-level `:` is a branch (condition parsed via
+                // `parse_constraint`, value via the normal expression
+                // grammar); a trailing item without `:` is the default.
+                self.pos += 1; // '{'
+                let Some(close) = self.matching_rbrace() else {
+                    return Err(ParseError {
+                        message: "unclosed '{' in piecewise expression".into(),
+                        position: tok.pos,
+                    });
+                };
+                let mut branches: Vec<(Constraint, Expr)> = Vec::new();
+                let mut default: Option<Box<Expr>> = None;
+                let mut start = self.pos;
+                let mut depth = 0i32;
+                let mut items: Vec<(usize, usize)> = Vec::new();
+                for (j, t) in self.tokens[self.pos..close].iter().enumerate() {
+                    match t.kind {
+                        TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                        TokenKind::RParen | TokenKind::RBrace => depth -= 1,
+                        TokenKind::Comma if depth == 0 => {
+                            items.push((start, self.pos + j));
+                            start = self.pos + j + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                items.push((start, close));
+                for (s, e) in items {
+                    if s >= e {
+                        continue; // tolerate a trailing comma
+                    }
+                    let mut id = 0i32;
+                    let mut colon = None;
+                    for (j, t) in self.tokens[s..e].iter().enumerate() {
+                        match t.kind {
+                            TokenKind::LParen | TokenKind::LBrace => id += 1,
+                            TokenKind::RParen | TokenKind::RBrace => id -= 1,
+                            TokenKind::Colon if id == 0 => {
+                                colon = Some(s + j);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match colon {
+                        Some(c) => {
+                            let cond =
+                                parse_constraint(&self.tokens[s..c], self.input_len)?;
+                            self.pos = c + 1;
+                            let val = self.parse_expr(0)?;
+                            branches.push((cond, val));
+                        }
+                        None => {
+                            self.pos = s;
+                            let val = self.parse_expr(0)?;
+                            default = Some(Box::new(val));
+                        }
+                    }
+                }
+                if branches.is_empty() && default.is_none() {
+                    return Err(ParseError {
+                        message: "piecewise expression is empty — e.g. {x < 0: -x, x}"
+                            .into(),
+                        position: tok.pos,
+                    });
+                }
+                self.pos = close + 1; // consume '}'
+                Ok(Expr::Piecewise { branches, default })
             }
             _ => Err(ParseError {
                 message: format!("unexpected token at position {}", tok.pos),
@@ -1250,15 +1354,37 @@ fn extract_restriction(
             position: tokens[open].pos,
         });
     };
+    let inner = tokens[open + 1..close].to_vec();
+    // A `{...}` whose interior holds a top-level `:` is a piecewise
+    // expression, not a restriction — leave the tokens alone so the
+    // expression parser can handle it (e.g. `{x < 0: -x, x}`), anywhere
+    // an expression is expected.
+    if braces_contain_colon(&inner) {
+        return Ok((tokens, None));
+    }
     if close + 1 != tokens.len() {
         return Err(ParseError {
             message: "restriction '{...}' must come last".into(),
             position: tokens[close + 1].pos,
         });
     }
-    let inner = tokens[open + 1..close].to_vec();
     let constraint = parse_constraint(&inner, input_len)?;
     Ok((tokens[..open].to_vec(), Some(constraint)))
+}
+
+/// Whether `{...}`-interior tokens contain a `:` at brace/paren depth 0 —
+/// i.e. a top-level colon belonging to this brace pair, not a nested one.
+fn braces_contain_colon(toks: &[Token]) -> bool {
+    let mut depth = 0i32;
+    for t in toks {
+        match t.kind {
+            TokenKind::LParen | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBrace => depth -= 1,
+            TokenKind::Colon if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Parse the inside of a `{...}` restriction: one comparison, or a chained
@@ -1301,13 +1427,14 @@ fn parse_constraint(toks: &[Token], input_len: usize) -> Result<Constraint, Pars
     Ok(Constraint { checks })
 }
 
-/// Index of the first token satisfying `pred` outside any parentheses.
+/// Index of the first token satisfying `pred` outside any parentheses or
+/// braces (both group sub-expressions: restrictions and piecewise arms).
 fn top_level_pos(toks: &[Token], pred: impl Fn(&TokenKind) -> bool) -> Option<usize> {
     let mut depth = 0i32;
     for (i, t) in toks.iter().enumerate() {
         match t.kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => depth -= 1,
+            TokenKind::LParen | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBrace => depth -= 1,
             _ => {
                 if depth == 0 && pred(&t.kind) {
                     return Some(i);
@@ -1592,8 +1719,8 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
     let mut eq_positions = Vec::new();
     for (i, t) in toks.iter().enumerate() {
         match t.kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => depth -= 1,
+            TokenKind::LParen | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBrace => depth -= 1,
             TokenKind::Eq if depth == 0 => eq_positions.push(i),
             _ => {}
         }
@@ -1702,6 +1829,18 @@ fn collect_vars(expr: &Expr, out: &mut Vec<String>) {
                 collect_vars(e, out);
             }
         }
+        Expr::Piecewise { branches, default } => {
+            for (cond, val) in branches {
+                for (l, _, r) in &cond.checks {
+                    collect_vars(l, out);
+                    collect_vars(r, out);
+                }
+                collect_vars(val, out);
+            }
+            if let Some(d) = default {
+                collect_vars(d, out);
+            }
+        }
     }
 }
 
@@ -1773,6 +1912,18 @@ fn collect_param_vars(expr: &Expr, bound: &[&str], out: &mut Vec<String>) {
                 collect_param_vars(e, bound, out);
             }
         }
+        Expr::Piecewise { branches, default } => {
+            for (cond, val) in branches {
+                for (l, _, r) in &cond.checks {
+                    collect_param_vars(l, bound, out);
+                    collect_param_vars(r, bound, out);
+                }
+                collect_param_vars(val, bound, out);
+            }
+            if let Some(d) = default {
+                collect_param_vars(d, bound, out);
+            }
+        }
     }
 }
 
@@ -1822,6 +1973,23 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
         }
         Expr::Percent(a) => eval_bind(a, binds) / 100.0,
         Expr::ListLit(_) => f64::NAN, // validated away at parse time
+        Expr::Piecewise { branches, default } => {
+            // First branch whose condition holds wins; the trailing
+            // default applies otherwise; no match and no default is NaN.
+            for (cond, val) in branches {
+                if cond
+                    .checks
+                    .iter()
+                    .all(|(l, op, r)| op.test(eval_bind(l, binds), eval_bind(r, binds)))
+                {
+                    return eval_bind(val, binds);
+                }
+            }
+            match default {
+                Some(d) => eval_bind(d, binds),
+                None => f64::NAN,
+            }
+        }
         Expr::Prod {
             var,
             from,
@@ -2182,6 +2350,16 @@ fn expr_has_list_lit(expr: &Expr) -> bool {
             expr_has_list_lit(from) || expr_has_list_lit(to) || expr_has_list_lit(body)
         }
         Expr::Deriv { body, .. } => expr_has_list_lit(body),
+        Expr::Piecewise { branches, default } => {
+            branches.iter().any(|(cond, val)| {
+                cond.checks
+                    .iter()
+                    .any(|(l, _, r)| expr_has_list_lit(l) || expr_has_list_lit(r))
+                    || expr_has_list_lit(val)
+            }) || default
+                .as_ref()
+                .is_some_and(|d| expr_has_list_lit(d))
+        }
     }
 }
 
@@ -2493,6 +2671,28 @@ fn subst_inner(
         Expr::ListLit(elems) => {
             Expr::ListLit(elems.iter().map(|e| subst_inner(e, params, skip)).collect())
         }
+        Expr::Piecewise { branches, default } => Expr::Piecewise {
+            branches: branches
+                .iter()
+                .map(|(cond, val)| {
+                    (
+                        Constraint {
+                            checks: cond
+                                .checks
+                                .iter()
+                                .map(|(l, op, r)| {
+                                    (subst_inner(l, params, skip), *op, subst_inner(r, params, skip))
+                                })
+                                .collect(),
+                        },
+                        subst_inner(val, params, skip),
+                    )
+                })
+                .collect(),
+            default: default
+                .as_ref()
+                .map(|d| Box::new(subst_inner(d, params, skip))),
+        },
     }
 }
 
@@ -2506,7 +2706,18 @@ pub fn subst_params_kind(kind: &Parsed, params: &std::collections::HashMap<Strin
             Parsed::Inequality(subst_params(a, params), *op, subst_params(b, params))
         }
         Parsed::Constrained(inner, c) => {
-            Parsed::Constrained(Box::new(subst_params_kind(inner, params)), c.clone())
+            // Restrictions carry their own comparisons — substitute there too.
+            let checks = c
+                .checks
+                .iter()
+                .map(|(lhs, op, rhs)| {
+                    (subst_params(lhs, params), *op, subst_params(rhs, params))
+                })
+                .collect();
+            Parsed::Constrained(
+                Box::new(subst_params_kind(inner, params)),
+                Constraint { checks },
+            )
         }
         other => other.clone(),
     }
@@ -2542,7 +2753,7 @@ pub fn subst_defs(
 }
 
 /// [`subst_defs`] over a whole curve form. Forms without expressions
-/// (implicit, list, regression) pass through unchanged.
+/// (list, regression) pass through unchanged.
 pub fn subst_defs_kind(
     kind: &Parsed,
     vars: &std::collections::BTreeMap<String, Expr>,
@@ -2566,13 +2777,27 @@ pub fn subst_defs_kind(
             sd(x, vars, funcs, &empty, 0)?,
             sd(y, vars, funcs, &empty, 0)?,
         ),
+        Parsed::Implicit(e) => Parsed::Implicit(sd(e, vars, funcs, &empty, 0)?),
         Parsed::Inequality(l, op, r) => Parsed::Inequality(
             sd(l, vars, funcs, &empty, 0)?,
             *op,
             sd(r, vars, funcs, &empty, 0)?,
         ),
         Parsed::Constrained(inner, c) => {
-            Parsed::Constrained(Box::new(subst_defs_kind(inner, vars, funcs)?), c.clone())
+            // Restriction comparisons carry their own expressions — resolve
+            // definitions inside the checks too.
+            let checks = c
+                .checks
+                .iter()
+                .map(|(lhs, op, rhs)| {
+                    Ok((
+                        sd(lhs, vars, funcs, &empty, 0)?,
+                        *op,
+                        sd(rhs, vars, funcs, &empty, 0)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ParseError>>()?;
+            Parsed::Constrained(Box::new(subst_defs_kind(inner, vars, funcs)?), Constraint { checks })
         }
         other => other.clone(),
     })
@@ -2717,6 +2942,28 @@ fn sd(
                 .map(|i| sd(i, vars, funcs, binds, depth))
                 .collect::<Result<_, _>>()?,
         ),
+        Expr::Piecewise { branches, default } => {
+            let mut out_branches = Vec::with_capacity(branches.len());
+            for (cond, val) in branches {
+                let mut checks = Vec::with_capacity(cond.checks.len());
+                for (l, op, r) in &cond.checks {
+                    checks.push((
+                        sd(l, vars, funcs, binds, depth)?,
+                        *op,
+                        sd(r, vars, funcs, binds, depth)?,
+                    ));
+                }
+                out_branches.push((Constraint { checks }, sd(val, vars, funcs, binds, depth)?));
+            }
+            let out_default = match default {
+                Some(d) => Some(Box::new(sd(d, vars, funcs, binds, depth)?)),
+                None => None,
+            };
+            Expr::Piecewise {
+                branches: out_branches,
+                default: out_default,
+            }
+        }
     })
 }
 
@@ -2818,6 +3065,22 @@ fn sp(e: &Expr, param: &str, arg: &Expr, binds: &[String]) -> Expr {
         Expr::ListLit(items) => {
             Expr::ListLit(items.iter().map(|i| sp(i, param, arg, binds)).collect())
         }
+        Expr::Piecewise { branches, default } => Expr::Piecewise {
+            branches: branches
+                .iter()
+                .map(|(cond, val)| {
+                    let checks = cond
+                        .checks
+                        .iter()
+                        .map(|(l, op, r)| {
+                            (sp(l, param, arg, binds), *op, sp(r, param, arg, binds))
+                        })
+                        .collect();
+                    (Constraint { checks }, sp(val, param, arg, binds))
+                })
+                .collect(),
+            default: default.as_ref().map(|d| Box::new(sp(d, param, arg, binds))),
+        },
     }
 }
 
@@ -3239,6 +3502,52 @@ mod tests {
         // A restriction naming a variable the curve does not use parses;
         // the name evaluates to NaN, which fails the comparison.
         assert!(parse_curve("x^2 {theta>0}").is_ok());
+    }
+
+    #[test]
+    fn piecewise_abs() {
+        // {x < 0: -x, x} evaluates to |x|.
+        check("{x < 0: -x, x}", -3.0, 3.0);
+        check("{x < 0: -x, x}", 2.0, 2.0);
+        check("{x < 0: -x, x}", 0.0, 0.0); // default branch `x`
+    }
+
+    #[test]
+    fn piecewise_chained_condition() {
+        // {-1 <= x <= 1: x^2, 1} — chained comparison inside a branch.
+        check("{-1 <= x <= 1: x^2, 1}", 0.0, 0.0);
+        check("{-1 <= x <= 1: x^2, 1}", 0.5, 0.25);
+        check("{-1 <= x <= 1: x^2, 1}", -1.0, 1.0); // boundary: <= holds
+        check("{-1 <= x <= 1: x^2, 1}", 1.0, 1.0);
+        check("{-1 <= x <= 1: x^2, 1}", 2.0, 1.0); // default
+        check("{-1 <= x <= 1: x^2, 1}", -2.0, 1.0); // default
+    }
+
+    #[test]
+    fn piecewise_without_default_is_nan() {
+        // No matching branch and no default -> NaN.
+        assert!(eval_at("{x < 0: -x}", 5.0).is_nan());
+        check("{x < 0: -x}", -2.0, 2.0);
+    }
+
+    #[test]
+    fn piecewise_is_not_a_restriction() {
+        // A `{...}` containing a top-level `:` is an expression, valid
+        // anywhere an expression is expected — not stripped as a restriction.
+        let e = parse_ok("{x < 0: -x, x}");
+        assert!(matches!(e, Expr::Piecewise { .. }));
+        // Composed with operators.
+        check("{x < 0: -x, x} + 1", -3.0, 4.0);
+        // Trailing `{...}` without a colon stays a restriction.
+        assert!(matches!(curve("x^2 {x >= 0}"), Parsed::Constrained(..)));
+        assert!(matches!(
+            curve("x^2 {-1 <= x <= 1}"),
+            Parsed::Constrained(..)
+        ));
+        // Piecewise as a whole curve.
+        assert!(matches!(curve("{x < 0: -x, x}"), Parsed::Explicit(_)));
+        // Unclosed brace is an error.
+        assert!(parse("{x < 0: -x, x").is_err());
     }
 
     #[test]
@@ -3933,5 +4242,53 @@ mod tests {
         );
         let e = parse_expression("g(1)").unwrap();
         assert!(subst_defs(&e, &BTreeMap::new(), &funcs).is_err());
+    }
+
+    #[test]
+    fn subst_defs_kind_resolves_implicit_and_constrained() {
+        use std::collections::BTreeMap;
+        let mut vars = BTreeMap::new();
+        vars.insert("a".to_string(), parse_expression("3").unwrap());
+        let none = BTreeMap::new();
+        // Implicit: x^2 + y^2 = a^2 with a = 3 is the circle of radius 3.
+        let kind = subst_defs_kind(&curve("x^2+y^2=a^2"), &vars, &none).unwrap();
+        let Parsed::Implicit(e) = &kind else {
+            panic!("expected implicit form")
+        };
+        assert!(eval2(e, 0.0, 3.0).abs() < 1e-9, "(0,3) lies on the circle");
+        assert!(
+            (eval2(e, 0.0, 4.0) - 7.0).abs() < 1e-9,
+            "16 - 9 = 7 off the circle"
+        );
+        // Constrained: the restriction's comparisons resolve too.
+        let kind = subst_defs_kind(&curve("x^2 {x >= a}"), &vars, &none).unwrap();
+        let Parsed::Constrained(inner, c) = &kind else {
+            panic!("expected constrained form")
+        };
+        assert!(matches!(**inner, Parsed::Explicit(_)));
+        assert_eq!(c.checks.len(), 1);
+        let (lhs, op, rhs) = &c.checks[0];
+        assert_eq!(*op, CmpOp::Ge);
+        assert!(
+            matches!(rhs, Expr::Num(n) if (*n - 3.0).abs() < 1e-9),
+            "a resolved to 3 in the check"
+        );
+        // The check's lhs is `x` (from `x >= a`), evaluated at x = 2.
+        assert!((eval2(lhs, 2.0, 0.0) - 2.0).abs() < 1e-9);
+        // a = 3 → the restriction holds for x = 4 but not x = 2.
+        assert!(c.holds(4.0, 0.0) && !c.holds(2.0, 0.0));
+    }
+
+    #[test]
+    fn subst_params_kind_resolves_constrained_checks() {
+        let kind = curve("x^2 {x >= a}");
+        let mut params = std::collections::HashMap::new();
+        params.insert("a".to_string(), 2.0);
+        let kind = subst_params_kind(&kind, &params);
+        let Parsed::Constrained(_, c) = &kind else {
+            panic!("expected constrained form")
+        };
+        assert!(c.holds(3.0, 0.0), "3 >= 2");
+        assert!(!c.holds(1.0, 0.0), "1 < 2");
     }
 }
