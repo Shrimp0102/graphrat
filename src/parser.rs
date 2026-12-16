@@ -85,6 +85,9 @@ pub enum Parsed {
     Explicit(Expr),
     /// Constant point (a, b), rendered as a labeled marker.
     Point(Expr, Expr),
+    /// M6 point list `[(1, 2), (3, 4)]`: static scatter points — CSV-style
+    /// data import. Every entry is a constant (x, y) pair.
+    PointList(Vec<(Expr, Expr)>),
     /// Polar curve r = f(theta), sampled over theta in [-4pi, 4pi].
     Polar(Expr),
     /// Parametric curve (x(t), y(t)), sampled over t in [-4pi, 4pi].
@@ -1183,7 +1186,7 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
         });
     }
     let parsed = parse_form(&expr_tokens, input.len())?;
-    if restriction.is_some() && matches!(parsed, Parsed::List(_)) {
+    if restriction.is_some() && matches!(parsed, Parsed::List(_) | Parsed::PointList(_)) {
         return Err(ParseError {
             message: "lists don't take restrictions".into(),
             position: 0,
@@ -1372,13 +1375,68 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
         let mut current: Vec<Token> = Vec::new();
         for t in inner {
             match t.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => depth -= 1,
+                // Parens stay in the part (M6 point lists need them); depth
+                // still gates splitting so `(1, 2)` is one entry.
+                TokenKind::LParen | TokenKind::RParen => {
+                    depth += if matches!(t.kind, TokenKind::LParen) {
+                        1
+                    } else {
+                        -1
+                    };
+                    current.push(t.clone());
+                }
                 TokenKind::Comma if depth == 0 => parts.push(std::mem::take(&mut current)),
                 _ => current.push(t.clone()),
             }
         }
         parts.push(current);
+        // M6 point list: every entry is an (a, b) pair of constants —
+        // `[(1, 2), (3, 4)]` plots static scatter points (CSV-style data
+        // import). Flat pairs only; mixed or malformed lists error out.
+        let all_pairs = parts.iter().all(|p| {
+            matches!(p.first().map(|t| &t.kind), Some(TokenKind::LParen))
+                && matches!(p.last().map(|t| &t.kind), Some(TokenKind::RParen))
+        });
+        if all_pairs {
+            let mut pts = Vec::with_capacity(parts.len());
+            for part in parts {
+                // Exactly one top-level comma: (x, y).
+                let mut depth = 0i32;
+                let mut comma = None;
+                for (i, t) in part.iter().enumerate() {
+                    match t.kind {
+                        TokenKind::LParen => depth += 1,
+                        TokenKind::RParen => depth -= 1,
+                        TokenKind::Comma if depth == 1 && comma.is_none() => comma = Some(i),
+                        _ => {}
+                    }
+                }
+                let Some(c) = comma else {
+                    return Err(ParseError {
+                        message: "point entries need exactly one comma: (x, y)".into(),
+                        position: toks[0].pos,
+                    });
+                };
+                let left = parse_with(part[1..c].to_vec(), &[], input_len)?;
+                let right = parse_with(part[c + 1..part.len() - 1].to_vec(), &[], input_len)?;
+                let mut vars = Vec::new();
+                collect_vars(&left, &mut vars);
+                collect_vars(&right, &mut vars);
+                let bad: Vec<&str> = vars
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|v| !matches!(*v, "pi" | "e"))
+                    .collect();
+                if !bad.is_empty() {
+                    return Err(ParseError {
+                        message: format!("point list entries must be numbers (found {bad:?})"),
+                        position: toks[0].pos,
+                    });
+                }
+                pts.push((left, right));
+            }
+            return Ok(Parsed::PointList(pts));
+        }
         let mut values = Vec::with_capacity(parts.len());
         for part in parts {
             if part.is_empty() {
@@ -2480,6 +2538,11 @@ pub fn subst_defs_kind(
             sd(x, vars, funcs, &empty, 0)?,
             sd(y, vars, funcs, &empty, 0)?,
         ),
+        Parsed::PointList(pts) => Parsed::PointList(
+            pts.iter()
+                .map(|(x, y)| Ok((sd(x, vars, funcs, &empty, 0)?, sd(y, vars, funcs, &empty, 0)?)))
+                .collect::<Result<Vec<_>, ParseError>>()?,
+        ),
         Parsed::Polar(e) => Parsed::Polar(sd(e, vars, funcs, &empty, 0)?),
         Parsed::Parametric(x, y) => Parsed::Parametric(
             sd(x, vars, funcs, &empty, 0)?,
@@ -3197,6 +3260,31 @@ mod tests {
         assert!(!CmpOp::Ne.test(f64::NAN, 1.0));
         assert!(CmpOp::Ne.test(2.0, 1.0));
         assert!(!CmpOp::Ne.test(1.0, 1.0 + 1e-15));
+    }
+
+    #[test]
+    fn m6_point_lists() {
+        // [(1, 2), (3, 4)] → static scatter points.
+        let Parsed::PointList(pts) = curve("[(1, 2), (3, 4)]") else {
+            panic!("expected PointList")
+        };
+        assert_eq!(pts.len(), 2);
+        // Expressions are allowed inside pairs.
+        let Parsed::PointList(pts) = curve("[(1+1, 2*3), (-1, 0.5)]") else {
+            panic!("expected PointList")
+        };
+        assert_eq!(pts.len(), 2);
+        // Constants pi/e are allowed; single-pair lists work too.
+        assert!(matches!(curve("[(pi, 0), (0, e)]"), Parsed::PointList(_)));
+        assert!(matches!(curve("[(2, 3)]"), Parsed::PointList(_)));
+        // Mixed or malformed forms are errors (curve level).
+        let bad = |s: &str| assert!(parse_curve(s).is_err(), "expected error for '{s}'");
+        bad("[1, (2, 3)]");
+        bad("[(1, 2), 5]");
+        bad("[(1)]");
+        bad("[(1, 2, 3)]");
+        bad("[(x, 2)]");
+        bad("[(1, 2)] {x > 0}");
     }
 
     // ---- M4: data lists, regression, slider parameters -----------------

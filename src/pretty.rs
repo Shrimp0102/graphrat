@@ -566,6 +566,13 @@ fn curve_lines_ops(parsed: &Parsed, fallback: &str, stack_ops: bool) -> Vec<Stri
         Parsed::Explicit(e) => expr_block_ops(e, stack_ops).lines,
         Parsed::Polar(e) => hstack(&Blk::text("r ="), &expr_block_ops(e, stack_ops), " ").lines,
         Parsed::Point(x, y) => vec![format!("({}, {})", inline(x), inline(y))],
+        Parsed::PointList(pts) => vec![format!(
+            "[{}]",
+            pts.iter()
+                .map(|(x, y)| format!("({}, {})", inline(x), inline(y)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )],
         Parsed::Parametric(x, y) => {
             let inner =
                 hstack(&expr_block_ops(x, stack_ops), &expr_block_ops(y, stack_ops), ", ");
@@ -603,6 +610,13 @@ pub fn inline_curve(parsed: &Parsed, fallback: &str) -> String {
         Parsed::Explicit(e) => inline(e),
         Parsed::Polar(e) => format!("r = {}", inline(e)),
         Parsed::Point(x, y) => format!("({}, {})", inline(x), inline(y)),
+        Parsed::PointList(pts) => format!(
+            "[{}]",
+            pts.iter()
+                .map(|(x, y)| format!("({}, {})", inline(x), inline(y)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Parsed::Parametric(x, y) => format!("({}, {})", inline(x), inline(y)),
         Parsed::Inequality(l, op, r) => {
             format!("{} {} {}", inline(l), cmp_sym(*op), inline(r))

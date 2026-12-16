@@ -155,7 +155,7 @@ impl Curve {
             parser::Parsed::Parametric(xe, ye) => {
                 Some((parser::eval_var(xe, "t", v), parser::eval_var(ye, "t", v)))
             }
-            parser::Parsed::Point(..) => None,
+            parser::Parsed::Point(..) | parser::Parsed::PointList(..) => None,
             parser::Parsed::Implicit(_)
             | parser::Parsed::Inequality(..)
             | parser::Parsed::List(_)
@@ -173,6 +173,7 @@ impl Curve {
                         (parser::eval_var(xe, "t", v), parser::eval_var(ye, "t", v))
                     }
                     parser::Parsed::Point(..)
+                    | parser::Parsed::PointList(..)
                     | parser::Parsed::Implicit(_)
                     | parser::Parsed::Inequality(..)
                     | parser::Parsed::List(_)
@@ -2175,6 +2176,23 @@ impl App {
                         best = Some((i, d, (ax, ay)));
                     }
                 }
+                parser::Parsed::PointList(pts) => {
+                    // Static scatter: trace the nearest plotted point.
+                    for (px, py) in pts {
+                        let (ax, ay) = (parser::eval(px, 0.0), parser::eval(py, 0.0));
+                        if !(ax.is_finite() && ay.is_finite()) {
+                            continue;
+                        }
+                        let pc = self.viewport.world_to_cell_x(inner, ax);
+                        let pr = self.viewport.world_to_cell_y(inner, ay);
+                        let dx = f64::from(pc) - f64::from(col - inner.x);
+                        let dy = f64::from(pr) - f64::from(row - inner.y);
+                        let d = (dx * dx + dy * dy).sqrt();
+                        if best.is_none_or(|(_, bd, _)| d < bd) {
+                            best = Some((i, d, (ax, ay)));
+                        }
+                    }
+                }
                 parser::Parsed::Polar(..) | parser::Parsed::Parametric(..) => {}
                 parser::Parsed::Implicit(..)
                 | parser::Parsed::Inequality(..)
@@ -3643,6 +3661,25 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                     draw_dot_label(buf, inner, vp, &marker, marker_glyphs(app.markers_ascii)[2]);
                 }
             }
+            parser::Parsed::PointList(pts) => {
+                // M6 point list: static scatter dots (unlabeled — imported
+                // data, not annotated coordinates), capped like data lists.
+                for (px, py) in pts.iter().take(10_000) {
+                    let (x, y) = (parser::eval(px, 0.0), parser::eval(py, 0.0));
+                    if !(x.is_finite() && y.is_finite()) || !vp.on_screen(x, y) {
+                        continue;
+                    }
+                    draw_marker(
+                        buf,
+                        inner,
+                        vp,
+                        x,
+                        y,
+                        marker_glyphs(app.markers_ascii)[2],
+                        Style::default().fg(curve.color).bg(app.theme.canvas()),
+                    );
+                }
+            }
             parser::Parsed::Implicit(expr) => {
                 let f = |x: f64, y: f64| parser::eval2(expr, x, y);
                 let segments = marching_squares(&f, vp, inner);
@@ -3759,6 +3796,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                         }
                     })),
                     parser::Parsed::Point(..)
+                    | parser::Parsed::PointList(..)
                     | parser::Parsed::Implicit(..)
                     | parser::Parsed::Inequality(..)
                     | parser::Parsed::List(..)
@@ -4982,6 +5020,14 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
             parser::Parsed::Point(..) => {
                 if let Some((x, y)) = curve.as_point() {
                     scene.markers.push((x, y, 2, curve.color));
+                }
+            }
+            parser::Parsed::PointList(pts) => {
+                for (px, py) in pts.iter().take(10_000) {
+                    let (x, y) = (parser::eval(px, 0.0), parser::eval(py, 0.0));
+                    if x.is_finite() && y.is_finite() {
+                        scene.markers.push((x, y, 2, curve.color));
+                    }
                 }
             }
             parser::Parsed::Explicit(expr) => {

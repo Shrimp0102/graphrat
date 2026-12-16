@@ -8,7 +8,8 @@ An extremely lightweight Desmos-style graphing calculator for the terminal.
 > list stats, big operators), multi-curve plotting, viewport controls, mouse
 > tracing, points/polar/parametric curves, implicit equations, inequality
 > shading, `{...}` domain restrictions, data lists with least-squares
-> regression, slider parameters, automatic root/intersection markers,
+> regression, point lists `[(1, 2), (3, 4)]`, slider parameters, automatic
+> root/intersection markers,
 > **user-defined variables and functions** (`a = 3`, `g(x) = x^2`),
 > **Desmos-style visual math** (paper-stacked fractions, ∑/∏/∫ with bounds,
 > stacked exponents, Tab slot templates for sums/products/integrals, constants
@@ -43,7 +44,9 @@ just rust and a terminal.
 - **Domain restrictions** — any curve takes a trailing `{...}` condition:
   `x^2 {x >= 0}`, piecewise `-1 <= x <= 1`, holes `(x^2-4)/(x-2) {x != 2}`
   (open-circle markers at removable discontinuities).
-- **Analysis** — data lists `[1, 2, 7, 10]` plot as ● points; `y~<model>`
+- **Analysis** — data lists `[1, 2, 7, 10]` plot as ● points; point lists
+  `[(1, 2), (3, 4)]` plot static scatter dots (CSV-style data import);
+  `y~<model>`
   fits the last list by least squares — polynomial (`y~mx+b`, `y~ax^2+bx+c`),
   logarithmic (`y~a+b*ln(x)`), exponential (`y~a*b^x`), power (`y~a*x^b`),
   and logistic (`y~c/(1+e^(-x+b))`) shapes; single-letter sliders (`y=ax^2`)
@@ -127,6 +130,7 @@ just rust and a terminal.
 | inequality | `y > x^2`, `y <= sin(x)` | region shaded `░`, boundary dashed for strict `<`/`>` |
 | restriction | `x^2 {x >= 0}`, `(x^2-4)/(x-2) {x != 2}` | trailing `{...}` on any form; piecewise ranges and holes too |
 | data list | `[1, 2, 7, 10]` | ● points at x = 1..n; numeric entries only |
+| point list | `[(1, 2), (3, 4)]` | static scatter dots — paste CSV-style pairs |
 | regression | `y~mx+b`, `y~a*b^x`, `y~a*x^b`, `y~a+b*ln(x)` | least-squares fit of the last visible list; polynomial/log/logistic solved, exp/power by Nelder-Mead |
 | slider | `y=ax^2`, `a*x+b` | any single letter but `x`/`y`; `[` `]` adjust, `,` `.` switch |
 | definition | `a = 3`, `g(x) = x^2` | single-letter name (or Greek); reusable everywhere, re-resolves live |
