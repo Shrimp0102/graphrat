@@ -2706,13 +2706,566 @@ fn model_degree(model: &parser::Expr) -> usize {
 
 /// M4: least-squares fit of a model shape to `(x, y)` data.
 ///
-/// The model's role is its *shape*: the highest power of `x` in it sets the
-/// polynomial degree (`y~mx+b` -> linear, `y~ax^2+bx+c` -> quadratic); the
-/// coefficient letters are irrelevant and replaced by the fitted values.
-/// Returns the fitted polynomial as an [`Expr`] (`c_deg*x^deg + ... + c_0`),
+/// The model's role is its *shape*:
+/// - No coefficient letters: the highest power of `x` sets a polynomial
+///   degree (`y~x^2` -> quadratic) and the normal equations solve exactly.
+/// - Letters over {1, x, x^k, ln x, log x} (`y~a+b*x`, `y~a+b*ln(x)`):
+///   the model is linear in its coefficients, so one column per term is
+///   solved exactly by least squares.
+/// - Any other shape (`y~a*b^x` exponential, `y~a*x^b` power, logistic,
+///   `y~c/(1+e^(-x+b))`): derivative-free Nelder-Mead minimizes the SSE
+///   over the coefficient letters, with shape-aware log-linearization
+///   starts where the math allows.
+/// Returns the fitted model as an [`Expr`] (coefficients substituted in),
 /// or `None` when the data can't determine a fit (too few points, all at
-/// the same x, or a singular system).
+/// the same x, or a singular/failed system).
 pub fn fit_regression(model: &parser::Expr, data: &[(f64, f64)]) -> Option<parser::Expr> {
+    if data.len() < 2 {
+        return None;
+    }
+    let letters = model_letters(model);
+    if !letters.is_empty() {
+        if let Some(terms) = decompose_model(model) {
+            let has_log = terms.iter().any(|t| matches!(t.2, Basis::Ln | Basis::Log10));
+            if has_log {
+                // Exact basis solve; a failure here means singular data
+                // (e.g. all points at the same x), which nothing can fix.
+                return fit_linear_basis(model, &terms, data);
+            }
+            // Lettered pure-polynomial models keep the normal-equations
+            // path (the fitted curve matches a free full polynomial).
+            return fit_regression_poly(model, data);
+        }
+        return fit_regression_nonlinear(model, &letters, data);
+    }
+    fit_regression_poly(model, data)
+}
+
+/// A least-squares basis function: a factor a coefficient letter may multiply.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Basis {
+    Const,
+    XPow(usize),
+    Ln,
+    Log10,
+}
+
+fn basis_value(basis: Basis, x: f64) -> f64 {
+    match basis {
+        Basis::Const => 1.0,
+        Basis::XPow(k) => x.powi(k as i32),
+        Basis::Ln => {
+            if x > 0.0 {
+                x.ln()
+            } else {
+                f64::NAN
+            }
+        }
+        Basis::Log10 => {
+            if x > 0.0 {
+                x.log10()
+            } else {
+                f64::NAN
+            }
+        }
+    }
+}
+
+/// Split a lettered model into (letter, sign, basis) terms. `None` when the
+/// shape doesn't decompose into letter × {1, x^k, ln x, log x} factors —
+/// those go to the nonlinear fitter instead.
+fn decompose_model(model: &parser::Expr) -> Option<Vec<(String, f64, Basis)>> {
+    use parser::Expr;
+
+    // Additive terms with signs: `a - b*ln(x)` → [(+1, a), (-1, b*ln(x))].
+    fn additive<'a>(e: &'a Expr, out: &mut Vec<(f64, &'a Expr)>) {
+        match e {
+            Expr::Add(a, b) => {
+                additive(a, out);
+                additive(b, out);
+            }
+            Expr::Sub(a, b) => {
+                additive(a, out);
+                out.push((-1.0, b));
+            }
+            _ => out.push((1.0, e)),
+        }
+    }
+
+    // One term: exactly one coefficient letter times a recognized basis.
+    fn term(e: &Expr) -> Option<(String, Basis)> {
+        fn factors<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            match e {
+                Expr::Mul(a, b) => {
+                    factors(a, out);
+                    factors(b, out);
+                }
+                _ => out.push(e),
+            }
+        }
+        let mut fs = Vec::new();
+        factors(e, &mut fs);
+        let mut letter: Option<String> = None;
+        let mut basis = Basis::Const;
+        let mut seen_basis = false;
+        for f in fs {
+            match f {
+                Expr::Num(_) => {} // numeric factor: folded into the coefficient
+                Expr::Var(v) if is_model_letter(v) => {
+                    if letter.is_some() {
+                        return None;
+                    }
+                    letter = Some(v.clone());
+                }
+                Expr::Var(v) if v == "x" => {
+                    if seen_basis {
+                        return None;
+                    }
+                    basis = Basis::XPow(1);
+                    seen_basis = true;
+                }
+                Expr::Var(_) => return None, // y/theta/phi as a factor: reject
+                Expr::Pow(b, p) => {
+                    if seen_basis {
+                        return None;
+                    }
+                    // x^k with a numeric exponent only; letter bases/exponents
+                    // (exponential, power) are not a linear basis.
+                    let is_x = matches!(&**b, Expr::Var(ref v) if v == "x");
+                    let ok_exp = matches!(&**p, Expr::Num(n) if n.is_finite() && *n >= 0.0 && *n < 64.0);
+                    if is_x && ok_exp {
+                        if let Expr::Num(n) = &**p {
+                            basis = Basis::XPow(*n as usize);
+                        }
+                        seen_basis = true;
+                    } else {
+                        return None;
+                    }
+                }
+                Expr::Call(name, args)
+                    if matches!(name.as_str(), "ln" | "log")
+                        && args.len() == 1
+                        && matches!(args[0], Expr::Var(ref v) if v == "x") =>
+                {
+                    if seen_basis {
+                        return None;
+                    }
+                    basis = if name == "ln" { Basis::Ln } else { Basis::Log10 };
+                    seen_basis = true;
+                }
+                _ => return None,
+            }
+        }
+        let letter = letter?;
+        Some((letter, basis))
+    }
+
+    let mut additive_terms = Vec::new();
+    additive(model, &mut additive_terms);
+    if additive_terms.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(additive_terms.len());
+    let mut seen_letters: Vec<String> = Vec::new();
+    for (sign, t) in additive_terms {
+        let (letter, basis) = term(t)?;
+        if seen_letters.contains(&letter) {
+            return None; // a letter used twice isn't a linear basis
+        }
+        seen_letters.push(letter.clone());
+        out.push((letter, sign, basis));
+    }
+    Some(out)
+}
+
+/// Exact least-squares solve for a model linear in its coefficients: one
+/// column per (letter, basis) term, normal equations + Gaussian
+/// elimination. The fitted model is the input shape with the letters
+/// replaced by their fitted values.
+fn fit_linear_basis(
+    model: &parser::Expr,
+    terms: &[(String, f64, Basis)],
+    data: &[(f64, f64)],
+) -> Option<parser::Expr> {
+    let n = terms.len();
+    if data.len() < n {
+        return None;
+    }
+    let mut ata = vec![vec![0.0; n]; n];
+    let mut aty = vec![0.0; n];
+    for &(x, y) in data {
+        if !y.is_finite() {
+            return None;
+        }
+        let mut cols = vec![0.0; n];
+        for (j, (_, sign, basis)) in terms.iter().enumerate() {
+            let v = sign * basis_value(*basis, x);
+            if !v.is_finite() {
+                return None; // ln/log of a non-positive x
+            }
+            cols[j] = v;
+        }
+        for (j, wj) in cols.iter().enumerate() {
+            aty[j] += wj * y;
+            for (k, wk) in cols.iter().enumerate() {
+                ata[j][k] += wj * wk;
+            }
+        }
+    }
+    let coeffs = solve_linear(ata, aty)?;
+    let mut map = HashMap::new();
+    for (t, c) in terms.iter().zip(coeffs.iter()) {
+        map.insert(t.0.clone(), *c);
+    }
+    Some(parser::subst_params(model, &map))
+}
+
+/// Is this name a regression coefficient letter? Single lowercase ASCII
+/// letters other than the fit variable `x` and curve target `y`, plus
+/// Greek-letter names. Constants (pi, e, tau) and polar names (theta, phi)
+/// are values, not parameters.
+fn is_model_letter(name: &str) -> bool {
+    if matches!(name, "x" | "y" | "pi" | "e" | "tau" | "theta" | "phi") {
+        return false;
+    }
+    (name.len() == 1 && name.as_bytes()[0].is_ascii_lowercase())
+        || parser::GREEK_VARS.contains(&name)
+}
+
+/// Coefficient letters in a model: sorted and deduplicated.
+fn model_letters(model: &parser::Expr) -> Vec<String> {
+    let mut names = Vec::new();
+    collect_model_vars(model, &mut names);
+    names.retain(|n| is_model_letter(n));
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn collect_model_vars(e: &parser::Expr, out: &mut Vec<String>) {
+    use parser::Expr;
+    match e {
+        Expr::Num(_) => {}
+        Expr::Var(v) => out.push(v.clone()),
+        Expr::Neg(a) | Expr::Fact(a) | Expr::Percent(a) => collect_model_vars(a, out),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => {
+            collect_model_vars(a, out);
+            collect_model_vars(b, out);
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                collect_model_vars(a, out);
+            }
+        }
+        Expr::Sum { from, to, body, .. }
+        | Expr::Integral { from, to, body, .. }
+        | Expr::Prod { from, to, body, .. } => {
+            collect_model_vars(from, out);
+            collect_model_vars(to, out);
+            collect_model_vars(body, out);
+        }
+        Expr::Deriv { body, .. } => collect_model_vars(body, out),
+        Expr::ListLit(elems) => {
+            for a in elems {
+                collect_model_vars(a, out);
+            }
+        }
+    }
+}
+
+/// Does the expression mention the fit variable `x`?
+fn mentions_x(e: &parser::Expr) -> bool {
+    match e {
+        parser::Expr::Var(v) => v == "x",
+        parser::Expr::Neg(a) | parser::Expr::Fact(a) | parser::Expr::Percent(a) => mentions_x(a),
+        parser::Expr::Add(a, b)
+        | parser::Expr::Sub(a, b)
+        | parser::Expr::Mul(a, b)
+        | parser::Expr::Div(a, b)
+        | parser::Expr::Pow(a, b) => mentions_x(a) || mentions_x(b),
+        parser::Expr::Call(_, args) => args.iter().any(mentions_x),
+        _ => false,
+    }
+}
+
+/// Every Pow node (base, exponent) in the expression, in visitation order.
+fn collect_pows<'a>(
+    e: &'a parser::Expr,
+    out: &mut Vec<(&'a parser::Expr, &'a parser::Expr)>,
+) {
+    match e {
+        parser::Expr::Pow(b, p) => {
+            out.push((b, p));
+            collect_pows(b, out);
+            collect_pows(p, out);
+        }
+        parser::Expr::Neg(a) | parser::Expr::Fact(a) | parser::Expr::Percent(a) => {
+            collect_pows(a, out)
+        }
+        parser::Expr::Add(a, b)
+        | parser::Expr::Sub(a, b)
+        | parser::Expr::Mul(a, b)
+        | parser::Expr::Div(a, b) => {
+            collect_pows(a, out);
+            collect_pows(b, out);
+        }
+        parser::Expr::Call(_, args) => {
+            for a in args {
+                collect_pows(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Least-squares line `y = A + B*x` (2x2 normal equations).
+fn fit_line(xs: &[f64], ys: &[f64]) -> Option<[f64; 2]> {
+    let n = xs.len();
+    if n < 2 {
+        return None;
+    }
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
+    for i in 0..n {
+        sx += xs[i];
+        sy += ys[i];
+        sxx += xs[i] * xs[i];
+        sxy += xs[i] * ys[i];
+    }
+    let det = n as f64 * sxx - sx * sx;
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let b = (n as f64 * sxy - sx * sy) / det;
+    let a = (sy - b * sx) / n as f64;
+    Some([a, b])
+}
+
+/// Fit any model shape by Nelder-Mead simplex minimization of the SSE over
+/// the model's coefficient letters, evaluated directly against the data.
+/// Multi-start: shape-aware log-linearization guesses for exponential and
+/// power shapes plus generic ones; the best SSE wins.
+fn fit_regression_nonlinear(
+    model: &parser::Expr,
+    letters: &[String],
+    data: &[(f64, f64)],
+) -> Option<parser::Expr> {
+    if data.len() < letters.len() + 1 {
+        return None;
+    }
+    // A shape needs at least two distinct x values to be identifiable.
+    let mut xs: Vec<f64> = data.iter().map(|d| d.0).collect();
+    xs.sort_by(f64::total_cmp);
+    xs.dedup();
+    if xs.len() < 2 {
+        return None;
+    }
+    // Cap the fitting points so huge lists stay fast (evenly strided).
+    let pts: Vec<(f64, f64)> = if data.len() > 500 {
+        let stride = data.len().div_ceil(500);
+        data.iter().step_by(stride).copied().collect()
+    } else {
+        data.to_vec()
+    };
+    let mut sse = |params: &[f64]| -> f64 {
+        let mut total = 0.0;
+        let mut binds: Vec<(&str, f64)> = Vec::with_capacity(letters.len() + 1);
+        for &(x, y) in pts.iter() {
+            if !y.is_finite() {
+                return f64::INFINITY;
+            }
+            binds.clear();
+            binds.push(("x", x));
+            for (l, v) in letters.iter().zip(params.iter()) {
+                binds.push((l.as_str(), *v));
+            }
+            let pred = parser::eval_bind(model, &binds);
+            if !pred.is_finite() {
+                return f64::INFINITY;
+            }
+            let d = pred - y;
+            total += d * d;
+            if total.is_infinite() {
+                return f64::INFINITY;
+            }
+        }
+        total
+    };
+
+    // Starting points: generic ones first, then shape-aware log-linearized
+    // guesses so exponential/power shapes land in the right basin.
+    let mut starts: Vec<Vec<f64>> = vec![vec![1.0; letters.len()], vec![0.5; letters.len()]];
+    let mut pows: Vec<(&parser::Expr, &parser::Expr)> = Vec::new();
+    collect_pows(model, &mut pows);
+    let pos = |l: &str| letters.iter().position(|x| x == l);
+    for (base, exp) in &pows {
+        let exp_has_x = mentions_x(exp);
+        // Power shape `x^letter`: log-log linearization when all x, y > 0.
+        if matches!(&**base, parser::Expr::Var(ref v) if v == "x") {
+            if let parser::Expr::Var(g) = &**exp {
+                if is_model_letter(g) {
+                    if let Some(gi) = pos(g) {
+                        if let Some(ai) = letters.iter().position(|l| l != g) {
+                            if pts.iter().all(|&(x, y)| x > 0.0 && y > 0.0) {
+                                let lx: Vec<f64> = pts.iter().map(|p| p.0.ln()).collect();
+                                let ly: Vec<f64> = pts.iter().map(|p| p.1.ln()).collect();
+                                if let Some(c) = fit_line(&lx, &ly) {
+                                    let mut s = vec![1.0; letters.len()];
+                                    s[ai] = c[0].exp();
+                                    s[gi] = c[1];
+                                    starts.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Exponential shape `letter^exp(x)`: log-linearization when all
+        // y > 0 and the base is a coefficient letter.
+        if exp_has_x && !matches!(&**base, parser::Expr::Var(ref v) if v == "x") {
+            if let parser::Expr::Var(ref bl) = **base {
+                if is_model_letter(bl) {
+                    if let Some(bi) = pos(bl) {
+                        if let Some(ai) = letters.iter().position(|l| l != bl) {
+                            if pts.iter().all(|&(_, y)| y > 0.0) {
+                                let ly: Vec<f64> = pts.iter().map(|p| p.1.ln()).collect();
+                                let xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+                                if let Some(c) = fit_line(&xs, &ly) {
+                                    let mut s = vec![1.0; letters.len()];
+                                    s[ai] = c[0].exp();
+                                    s[bi] = c[1].exp();
+                                    starts.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (best_sse, best_params) = nelder_mead(&mut sse, &starts);
+    if !best_sse.is_finite() {
+        return None;
+    }
+    // Rebuild the model with the fitted numbers in place of the letters.
+    let mut map = HashMap::new();
+    for (l, v) in letters.iter().zip(best_params.iter()) {
+        map.insert(l.clone(), *v);
+    }
+    Some(parser::subst_params(model, &map))
+}
+
+/// Nelder-Mead simplex minimization (derivative-free; standard reflection /
+/// expansion / contraction / shrink). `f` returns +inf for parameter vectors
+/// it cannot evaluate. Tries each start and keeps the overall best vertex.
+fn nelder_mead(f: &mut impl FnMut(&[f64]) -> f64, starts: &[Vec<f64>]) -> (f64, Vec<f64>) {
+    let mut best: Option<(f64, Vec<f64>)> = None;
+    for start in starts {
+        if start.is_empty() || start.iter().any(|v| !v.is_finite()) {
+            continue;
+        }
+        let n = start.len();
+        // Simplex of n+1 vertices: (SSE, params), worst sorted last.
+        let mut simplex: Vec<(f64, Vec<f64>)> = Vec::with_capacity(n + 1);
+        simplex.push((f(start), start.clone()));
+        for i in 0..n {
+            let mut v = start.clone();
+            // Relative step with an absolute floor so growth rates near 1
+            // still move.
+            v[i] += (0.25 * start[i].abs()).max(0.05);
+            simplex.push((f(&v), v));
+        }
+        for _ in 0..800 {
+            simplex.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let f_best = simplex[0].0;
+            let f_second_worst = simplex[n - 1].0;
+            let f_worst = simplex[n].0;
+            // Convergence: SSE spread collapsed AND the simplex shrank.
+            let scale =
+                1.0 + simplex[0].1.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let mut diam = 0.0f64;
+            for i in 0..=n {
+                for j in i + 1..=n {
+                    let d2: f64 = (0..n)
+                        .map(|k| (simplex[i].1[k] - simplex[j].1[k]).powi(2))
+                        .sum();
+                    diam = diam.max(d2);
+                }
+            }
+            if (f_worst - f_best) <= 1e-9 * (1.0 + f_best.abs())
+                && diam.sqrt() <= 1e-7 * scale
+            {
+                break;
+            }
+            // Centroid of all vertices except the worst.
+            let centroid: Vec<f64> = (0..n)
+                .map(|k| simplex[..n].iter().map(|v| v.1[k]).sum::<f64>() / n as f64)
+                .collect();
+            let reflect: Vec<f64> = (0..n)
+                .map(|k| centroid[k] + (centroid[k] - simplex[n].1[k]))
+                .collect();
+            let fr = f(&reflect);
+            let mut replacement: Option<(f64, Vec<f64>)> = None;
+            let mut shrink = false;
+            if fr < f_best {
+                // Expansion.
+                let exp: Vec<f64> = (0..n)
+                    .map(|k| centroid[k] + 2.0 * (reflect[k] - centroid[k]))
+                    .collect();
+                let fe = f(&exp);
+                replacement = Some(if fe <= fr { (fe, exp) } else { (fr, reflect) });
+            } else if fr < f_second_worst {
+                replacement = Some((fr, reflect));
+            } else if fr < f_worst {
+                // Outside contraction.
+                let contr: Vec<f64> = (0..n)
+                    .map(|k| centroid[k] + 0.5 * (reflect[k] - centroid[k]))
+                    .collect();
+                let fc = f(&contr);
+                if fc < f_worst {
+                    replacement = Some((fc, contr));
+                } else {
+                    shrink = true;
+                }
+            } else {
+                // Inside contraction.
+                let contr: Vec<f64> = (0..n)
+                    .map(|k| centroid[k] + 0.5 * (simplex[n].1[k] - centroid[k]))
+                    .collect();
+                let fc = f(&contr);
+                if fc < f_worst {
+                    replacement = Some((fc, contr));
+                } else {
+                    shrink = true;
+                }
+            }
+            if shrink {
+                let (best_sse, best_v) = (simplex[0].0, simplex[0].1.clone());
+                let rows = std::mem::take(&mut simplex);
+                simplex.clear();
+                simplex.push((best_sse, best_v.clone()));
+                for (_, v) in rows.into_iter().skip(1) {
+                    let v2: Vec<f64> = (0..n)
+                        .map(|k| best_v[k] + 0.5 * (v[k] - best_v[k]))
+                        .collect();
+                    simplex.push((f(&v2), v2));
+                }
+            } else if let Some(v) = replacement {
+                simplex.pop();
+                simplex.push(v);
+            }
+        }
+        simplex.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if best.as_ref().map_or(true, |(b_sse, _)| simplex[0].0 < *b_sse) {
+            best = Some((simplex[0].0, simplex[0].1.clone()));
+        }
+    }
+    best.unwrap_or((f64::INFINITY, Vec::new()))
+}
+
+/// The M4 polynomial path: normal equations over the model's x-degree.
+fn fit_regression_poly(model: &parser::Expr, data: &[(f64, f64)]) -> Option<parser::Expr> {
     use parser::Expr;
     if data.len() < 2 {
         return None;
@@ -4017,7 +4570,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  constants (sums, definite integrals) show = value"),
         Line::from(""),
         section(" Analysis"),
-        item("  [1, 2, 7]   data list · y~mx+b fits the last list"),
+        item("  [1, 2, 7]   data list · y~<model> fits the list"),
         item("  y=ax^2      single letters are sliders"),
         item("  [ ] adjust ±0.1 · a animate · , . switch parameter"),
         item("  t value table (right panel)"),
@@ -6482,6 +7035,87 @@ unknown = 42
         assert!(fit_regression(&model, &[(1.0, 1.0)]).is_none());
         // All data at the same x: singular system.
         assert!(fit_regression(&model, &[(1.0, 1.0), (1.0, 2.0), (1.0, 3.0)]).is_none());
+    }
+
+    #[test]
+    fn m4_fit_exponential() {
+        // Data on y = 2*3^x; the fit recovers a≈2, b≈3.
+        let data: Vec<(f64, f64)> =
+            (0..=6).map(|i| (i as f64, 2.0 * 3f64.powi(i))).collect();
+        let model = regression_model("y~a*b^x");
+        let fitted = fit_regression(&model, &data).expect("fit");
+        for x in [0.0, 1.5, 3.0] {
+            let expected = 2.0 * 3f64.powf(x);
+            let got = parser::eval(&fitted, x);
+            assert!(
+                (got - expected).abs() < 1e-6 * expected.max(1.0),
+                "x={x}: {got} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn m4_fit_power() {
+        // Data on y = 1.5*x^2.2.
+        let data: Vec<(f64, f64)> = (1..=8)
+            .map(|i| {
+                let x = i as f64;
+                (x, 1.5 * x.powf(2.2))
+            })
+            .collect();
+        let model = regression_model("y~a*x^b");
+        let fitted = fit_regression(&model, &data).expect("fit");
+        for x in [1.0f64, 2.5, 5.0] {
+            let expected = 1.5 * x.powf(2.2);
+            let got = parser::eval(&fitted, x);
+            assert!(
+                (got - expected).abs() < 1e-6 * expected.max(1.0),
+                "x={x}: {got} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn m4_fit_logarithm_exact() {
+        // Data on y = 3 + 2*ln(x): linear-in-coefficients basis solves it.
+        let data: Vec<(f64, f64)> = (1..=6)
+            .map(|i| {
+                let x = i as f64;
+                (x, 3.0 + 2.0 * x.ln())
+            })
+            .collect();
+        let model = regression_model("y~a+b*ln(x)");
+        let fitted = fit_regression(&model, &data).expect("fit");
+        for x in [1.0f64, 2.0, 7.0] {
+            let expected = 3.0 + 2.0 * x.ln();
+            let got = parser::eval(&fitted, x);
+            assert!((got - expected).abs() < 1e-9, "x={x}: {got} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn m4_fit_logistic() {
+        // Standard logistic y = 1/(1+e^-x); Nelder-Mead finds c≈1, b≈0.
+        let data: Vec<(f64, f64)> = (-5..=5)
+            .map(|i| {
+                let x = i as f64;
+                (x, 1.0 / (1.0 + (-x).exp()))
+            })
+            .collect();
+        let model = regression_model("y~c/(1+e^(-x+b))");
+        let fitted = fit_regression(&model, &data).expect("fit");
+        for x in [-3.0f64, 0.0, 2.0] {
+            let expected = 1.0 / (1.0 + (-x).exp());
+            let got = parser::eval(&fitted, x);
+            assert!((got - expected).abs() < 0.05, "x={x}: {got} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn m4_fit_degenerate_nonlinear() {
+        // Exponential with only 2 points: one short of letters+1.
+        let model = regression_model("y~a*b^x");
+        assert!(fit_regression(&model, &[(0.0, 1.0), (1.0, 2.0)]).is_none());
     }
 
     #[test]

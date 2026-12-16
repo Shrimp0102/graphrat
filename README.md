@@ -42,10 +42,12 @@ just rust and a terminal.
 - **Domain restrictions** — any curve takes a trailing `{...}` condition:
   `x^2 {x >= 0}`, piecewise `-1 <= x <= 1`, holes `(x^2-4)/(x-2) {x != 2}`
   (open-circle markers at removable discontinuities).
-- **Analysis** — data lists `[1, 2, 7, 10]` plot as ● points; `y~mx+b` fits
-  the last list by least squares (linear, quadratic, and constant models);
-  single-letter sliders (`y=ax^2`) adjust live with `[` `]` and `,` `.`;
-  roots ◇, intersections ◆, and local extrema ▴/▾ are marked automatically.
+- **Analysis** — data lists `[1, 2, 7, 10]` plot as ● points; `y~<model>`
+  fits the last list by least squares — polynomial (`y~mx+b`, `y~ax^2+bx+c`),
+  logarithmic (`y~a+b*ln(x)`), exponential (`y~a*b^x`), power (`y~a*x^b`),
+  and logistic (`y~c/(1+e^(-x+b))`) shapes; single-letter sliders (`y=ax^2`)
+  adjust live with `[` `]` and `,` `.`; roots ◇, intersections ◆, and local
+  extrema ▴/▾ are marked automatically.
 - **Calculus** — summation (`sum(k=1..100, k)`), definite integrals
   (`int(sin(x), x, 0, pi)`, composite Simpson with Richardson refinement),
   and derivatives (`d/dx (x^3-3x)` or postfix `(x^3-3x)'`, central
@@ -124,7 +126,7 @@ just rust and a terminal.
 | inequality | `y > x^2`, `y <= sin(x)` | region shaded `░`, boundary dashed for strict `<`/`>` |
 | restriction | `x^2 {x >= 0}`, `(x^2-4)/(x-2) {x != 2}` | trailing `{...}` on any form; piecewise ranges and holes too |
 | data list | `[1, 2, 7, 10]` | ● points at x = 1..n; numeric entries only |
-| regression | `y~mx+b`, `y~ax^2+bx+c` | least-squares fit of the last visible list |
+| regression | `y~mx+b`, `y~a*b^x`, `y~a*x^b`, `y~a+b*ln(x)` | least-squares fit of the last visible list; polynomial/log/logistic solved, exp/power by Nelder-Mead |
 | slider | `y=ax^2`, `a*x+b` | any single letter but `x`/`y`; `[` `]` adjust, `,` `.` switch |
 | definition | `a = 3`, `g(x) = x^2` | single-letter name (or Greek); reusable everywhere, re-resolves live |
 
@@ -155,7 +157,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### default — sin(x), x², 1/x in the Desmos palette
 
 ```text
- graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.13.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│────────────────────────⠈⣇───────10─⢸──────────⣸⠁────────────────────────│
 │ ● x²                  ┃││      │      │      │   ⠸⡄  │      ⢸      │  ⢠⠇   │      │      │      ││
@@ -183,7 +185,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### trace — mouse click near the sin(x) peak snaps to the curve, shows (x, y)
 
 ```text
- graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.13.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│────────────────────────⠈⣇───────10─⢸──────────⣸⠁────────────────────────│
 │ ● x²                  ┃││      │      │      │   ⠸⡄  │      ⢸      │  ⢠⠇   │      │      │      ││
@@ -211,7 +213,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### help — key + mouse help overlay
 
 ```text
- graphrat v0.12.0  ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
+ graphrat v0.13.0  ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
 ╭ Expressions · 3 ─│────╮╭──────────────────────────────────────────────────────│──────────────────╮
 │ ● sin(x)         │ Navigation───────────────────⠈⣇───────10─⢸──────────⣸⠁─────│──────────────────│
 │ ● x²             │  Arrows pan · +/- zoom · g reset view    ⢸      │  ⢠⠇   │  │   │      │      ││
@@ -239,7 +241,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### wide — fills a larger terminal: header bar, sidebar, status bar
 
 ```text
- graphrat v0.12.0                                                                                     rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.13.0                                                                                     rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 4 ────────────────╮╭───────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)                        ┃│───────────────────────────────────⢧────────────10──⡇──────────────⡼⡏──────────────────────────────────│
 │ ● x²                            ┃││         │         │         │    ⠸⡄    │         │⡇        │    ⢠⢰⠁   │         │         │         ││
@@ -279,7 +281,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m2 — parametric circle, polar cardioid, point (2, 3)
 
 ```text
- graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.13.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● (cos(t), sin(t))    ┃│─────────────────────────────────10──────────────────────────────────────│
 │ ● r = 1 + sin(θ)      ┃││      │      │      │       │      │      │       │      │      │      ││
@@ -307,7 +309,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m3 — implicit circle, shaded inequality (dashed boundary), line with a hole at (2, 4)
 
 ```text
- graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.13.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● x^2+y^2=1           ┃│───────────────────────⠘⡆░░░░░░░░10░░░░░░░░░░░░░░─────────────⣠⠴⠚⠉───────│
 │ ● y > x² − 2          ┃││      │      │      │  ⠁░░░░░░░░░░░░░░░░░░░░░░░⡆  │      ⣀⡤⠖⠋⠁  │      ││
@@ -335,7 +337,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m4 — data list ●, least-squares fit y~mx+b, slider parabola 0.5x²-2 with root markers ◇
 
 ```text
- graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.13.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● [1, 2, 7, 10]       ┃│──────────────────⠘⡄─────────────10───────────────⡴⠃─⢠⠇──────────────────│
 │ ● y~mx+b              ┃││      │      │    ⢹⡀│       │      │      │     ⡼⠁│⢀⡏    │      │      ││
@@ -363,7 +365,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m6 — sin(x), its derivative d/dx sin(x) = cos(x), and its accumulation int(sin(x), x, 0, x) = 1-cos(x)
 
 ```text
- graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.13.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│─────────────────────────────────10──────────────────────────────────────│
 │ ● d                   ┃││      │      │      │       │      │      │       │      │      │      ││
@@ -391,7 +393,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### paper — stacked fractions; constants show = value, not plotted
 
 ```text
- graphrat v0.12.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.13.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 4 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│─────────────────────────────────10────────────⠙⣄────────⣀⡤⠴⠚⠉⠁──────────│
 │ ● x² + 1              ┃││      │      │      │       │      │      │    ⠈⠙⠒▾⠴⠒⠒⠋⠉⠁│      │      ││
