@@ -10,7 +10,17 @@ pub mod pretty;
 
 use std::collections::{BTreeMap, HashMap};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+/// Construct a key-press event (crossterm has no `From<(KeyCode, mods)>`).
+fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+    KeyEvent {
+        code,
+        modifiers: mods,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    }
+}
 use image::{Rgb, RgbImage};
 use ratatui::{
     buffer::{Buffer, Cell},
@@ -493,6 +503,15 @@ pub struct App {
     /// Running slider animation (`a` toggles): ping-pongs the active
     /// parameter across [-10, 10]; `None` = stopped.
     pub animation: Option<Animation>,
+    /// M6: macro recording — captured (modifiers, code) pairs replayed by
+    /// `Shift+R`. Cleared when recording starts, kept afterwards so the
+    /// macro replays repeatedly.
+    pub macro_keys: Vec<(KeyModifiers, KeyCode)>,
+    /// M6: true while `r` is capturing keypresses.
+    pub macro_recording: bool,
+    /// M6: true while a recorded macro is being replayed — suppresses
+    /// capture so a replay can't re-record itself.
+    replaying_macro: bool,
     /// M5: active curve palette index (0 Mocha accents, 1 colorblind-safe).
     pub palette_idx: usize,
     /// M5: render with equal x/y scaling (the `=` toggle).
@@ -672,6 +691,9 @@ impl App {
             params: HashMap::new(),
             param_idx: 0,
             animation: None,
+            macro_keys: Vec::new(),
+            macro_recording: false,
+            replaying_macro: false,
             palette_idx: 0,
             equal_aspect: false,
             status_note: None,
@@ -1278,11 +1300,63 @@ impl App {
         true
     }
 
+    /// M6: replay the recorded macro through the same key handler. The
+    /// sequence is restored afterwards so it replays repeatedly. A recorded
+    /// Quit key ends the replay with Quit, exactly as if pressed live.
+    fn replay_macro(&mut self) -> Action {
+        if self.macro_keys.is_empty() {
+            self.status_note = Some("no macro recorded yet".to_string());
+            return Action::Continue;
+        }
+        let keys = std::mem::take(&mut self.macro_keys);
+        self.replaying_macro = true;
+        let mut action = Action::Continue;
+        for (mods, code) in &keys {
+            action = self.handle_key(press(*code, *mods));
+            if matches!(action, Action::Quit) {
+                break;
+            }
+        }
+        self.replaying_macro = false;
+        self.macro_keys = keys;
+        if matches!(action, Action::Quit) {
+            return Action::Quit;
+        }
+        self.status_note = Some(format!("replayed {} keys", self.macro_keys.len()));
+        Action::Continue
+    }
+
     /// Pure key handling: mutate state, report whether to quit.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         // Ctrl+C always quits, even mid-input.
         if (key.modifiers, key.code) == (KeyModifiers::CONTROL, KeyCode::Char('c')) {
             return Action::Quit;
+        }
+        // M6: macro record (`r`) / replay (`Shift+R`). Normal-mode only, so
+        // typing those letters inside an expression still works; input-mode
+        // keys are recorded too. The toggles are never recorded, and replay
+        // suppresses capture (no nesting).
+        if !self.replaying_macro && !self.input_mode {
+            if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Char('r') {
+                self.macro_recording = !self.macro_recording;
+                if self.macro_recording {
+                    self.macro_keys.clear();
+                    self.status_note =
+                        Some("recording macro — r stops, Shift+R replays".to_string());
+                } else {
+                    self.status_note = Some(format!(
+                        "macro: {} keys — Shift+R replays",
+                        self.macro_keys.len()
+                    ));
+                }
+                return Action::Continue;
+            }
+            if key.code == KeyCode::Char('R') {
+                return self.replay_macro();
+            }
+        }
+        if !self.replaying_macro && self.macro_recording {
+            self.macro_keys.push((key.modifiers, key.code));
         }
         // M5: status notes are transient — any keypress replaces them.
         self.status_note = None;
@@ -4501,10 +4575,10 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 45 rows: fits the M5 session/export keys, the M6 Calculus section,
-    // the Definitions section, and the stretch undo/export keys without
-    // clipping.
-    let height = area.height.min(45);
+    // 51 rows: fits the M5 session/export keys, the M6 Calculus section,
+    // the Definitions section, the stretch undo/export keys, and the M6
+    // macro line without clipping (content is 51 rows).
+    let height = area.height.min(51);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -4582,6 +4656,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  p export view → graphrat.png · P → graphrat.svg"),
         item("  u / Ctrl+Z undo · U / Ctrl+Y redo"),
         item("  c palette · = equal aspect · m rad/deg"),
+        item("  r record macro · Shift+R replay"),
         Line::from(""),
         Line::from(Span::styled(
             " Press h or Esc to close",
@@ -7420,6 +7495,56 @@ unknown = 42
         let mut app = App::empty();
         load_session(&mut app, &path).expect("load");
         assert_eq!(app.selected, 0, "out-of-range selection clamped");
+    }
+
+    // ---- M6: macro record / replay ----
+
+    /// Normal-mode key event helper for macro tests.
+    fn nk(code: KeyCode) -> KeyEvent {
+        press(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn m6_macro_record_and_replay() {
+        let mut app = App::default();
+        // Record: start, cycle the palette once, stop.
+        app.handle_key(nk(KeyCode::Char('r')));
+        assert!(app.macro_recording);
+        app.handle_key(nk(KeyCode::Char('c')));
+        app.handle_key(nk(KeyCode::Char('r')));
+        assert!(!app.macro_recording);
+        assert_eq!(app.macro_keys.len(), 1, "toggle keys are not recorded");
+        assert_eq!(app.palette_idx, 1);
+        // Replay runs the recorded 'c' again — the palette cycles back.
+        app.handle_key(press(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert_eq!(app.palette_idx, 0);
+        assert_eq!(app.macro_keys.len(), 1, "macro survives replay");
+    }
+
+    #[test]
+    fn m6_macro_empty_replay_and_input_capture() {
+        let mut app = App::default();
+        // Replay with nothing recorded is a no-op note.
+        app.handle_key(press(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert_eq!(app.status_note.as_deref(), Some("no macro recorded yet"));
+        // Recording captures typed input too: add one curve, then replay.
+        let baseline = app.curves.len();
+        app.handle_key(nk(KeyCode::Char('r')));
+        app.handle_key(nk(KeyCode::Char('i')));
+        for ch in "x^2".chars() {
+            app.handle_key(nk(KeyCode::Char(ch)));
+        }
+        app.handle_key(nk(KeyCode::Enter));
+        // Enter stays in input mode for rapid entry — Esc exits so the
+        // record toggle ('r', normal-mode only) can stop the capture.
+        app.handle_key(nk(KeyCode::Esc));
+        app.handle_key(nk(KeyCode::Char('r')));
+        assert_eq!(app.curves.len(), baseline + 1);
+        let recorded = app.macro_keys.len();
+        assert!(recorded >= 6, "i, x, ^, 2, Enter, Esc captured, got {recorded}");
+        app.handle_key(press(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert_eq!(app.curves.len(), baseline + 2, "replay re-adds the curve");
+        assert_eq!(app.macro_keys.len(), recorded);
     }
 
     #[test]
