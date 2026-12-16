@@ -322,8 +322,21 @@ fn scenario_paper() -> (String, String) {
     )
 }
 
+/// The "surface" scenario: isometric 3D wireframe. `z = x² − y²` is
+/// sampled over the visible x/y domain and projected with z lifting —
+/// one surface per plot, since each mesh fits the plot rect on its own.
+fn scenario_surface() -> (String, String) {
+    let mut app = App::empty();
+    app.add_expression("z = x^2 - y^2").expect("saddle");
+    (
+        "surface — isometric 3D wireframe: saddle z = x² − y² over the visible x/y domain"
+            .to_string(),
+        render_ascii(&mut app),
+    )
+}
+
 fn main() {
-    let scenarios: [Scenario; 13] = [
+    let scenarios: [Scenario; 14] = [
         ("default", scenario_default),
         ("zoom", scenario_zoom),
         ("trace", scenario_trace),
@@ -337,6 +350,7 @@ fn main() {
         ("m4", scenario_m4),
         ("m6", scenario_m6),
         ("paper", scenario_paper),
+        ("surface", scenario_surface),
     ];
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -355,7 +369,16 @@ fn main() {
             for (name, f) in scenarios {
                 if matches!(
                     name,
-                    "default" | "trace" | "wide" | "help" | "m2" | "m3" | "m4" | "m6" | "paper"
+                    "default"
+                        | "trace"
+                        | "wide"
+                        | "help"
+                        | "m2"
+                        | "m3"
+                        | "m4"
+                        | "m6"
+                        | "paper"
+                        | "surface"
                 ) {
                     let (title, art) = f();
                     println!("### {title}\n\n```text\n{art}```");
