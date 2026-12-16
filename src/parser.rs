@@ -295,7 +295,7 @@ const LIST_FNS: &[&str] = &[
 
 /// Greek-letter variable names (slider-eligible, Desmos-style). `pi` and
 /// `tau` are constants; `theta`/`phi` stay the polar variable.
-const GREEK_VARS: &[&str] = &[
+pub(crate) const GREEK_VARS: [&str; 19] = [
     "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "iota", "kappa", "lambda", "mu",
     "nu", "xi", "rho", "sigma", "upsilon", "chi", "psi", "omega",
 ];
@@ -1485,7 +1485,7 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
                 position: toks[p].pos,
             });
         }
-        let model = parse_with(split_model_idents(&toks[p + 1..]), &[], input_len)?;
+        let model = parse_with(toks[p + 1..].to_vec(), &[], input_len)?;
         return Ok(Parsed::Regression(model));
     }
 
@@ -1575,6 +1575,7 @@ fn parse_with(
             position: 0,
         });
     }
+    let tokens = split_product_runs(tokens);
     let tokens = with_implicit_multiplication(tokens);
     let mut parser = Parser::new(tokens, input_len, allowed);
     let expr = parser.parse_expr(0)?;
@@ -2247,18 +2248,33 @@ pub fn param_names(kind: &Parsed) -> Vec<String> {
     out
 }
 
-/// M4 regression models: split runs of unknown lowercase letters into
-/// single-letter identifiers so implicit multiplication applies — `mx`
-/// becomes `m`, `x` (m*x), `ax^2` becomes `a`, `x`, `^`, `2`. Known names
-/// (functions, `pi`, `e`, `theta`) stay intact.
-fn split_model_idents(toks: &[Token]) -> Vec<Token> {
+/// Desmos-style juxtaposition: split unknown multi-letter lowercase runs
+/// into single-letter identifiers so implicit multiplication applies —
+/// `gx` becomes `g*x`, `mx` becomes `m*x`.
+///
+/// Known names are never split: every built-in function (single-arg and
+/// n-ary), the big operators, constants, and Greek-letter slider names.
+/// The `d/dx` derivative denominator (the token right after `d /`) also
+/// stays joined so the derivative grammar keeps seeing `dx`.
+fn split_product_runs(toks: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::with_capacity(toks.len());
-    for tok in toks {
+    for (i, tok) in toks.iter().enumerate() {
         if let TokenKind::Ident(name) = &tok.kind {
-            let known = FUNCTIONS.iter().any(|(n, _)| *n == name.as_str())
-                || matches!(name.as_str(), "pi" | "e" | "theta");
-            if !known && name.len() > 1 && name.chars().all(|c| c.is_ascii_lowercase()) {
-                for c in name.chars() {
+            let after_d_slash = i >= 2
+                && matches!(toks[i - 1].kind, TokenKind::Slash)
+                && matches!(&toks[i - 2].kind, TokenKind::Ident(d) if d == "d");
+            if !after_d_slash
+                && name.len() > 1
+                && name.chars().all(|c| c.is_ascii_lowercase())
+                && !is_known_ident(name)
+            {
+                for (k, c) in name.chars().enumerate() {
+                    if k > 0 {
+                        out.push(Token {
+                            kind: TokenKind::Star,
+                            pos: tok.pos,
+                        });
+                    }
                     out.push(Token {
                         kind: TokenKind::Ident(c.to_string()),
                         pos: tok.pos,
@@ -2270,6 +2286,14 @@ fn split_model_idents(toks: &[Token]) -> Vec<Token> {
         out.push(tok.clone());
     }
     out
+}
+
+/// Names the product-run split must leave alone.
+fn is_known_ident(name: &str) -> bool {
+    FUNCTIONS.iter().any(|(n, _)| *n == name)
+        || NARY.iter().any(|(n, _, _)| *n == name)
+        || matches!(name, "sum" | "int" | "prod" | "pi" | "e" | "tau" | "theta" | "phi")
+        || GREEK_VARS.contains(&name)
 }
 
 /// M4: replace slider parameters with their current values (`Var` -> `Num`).
@@ -2512,6 +2536,27 @@ fn sd(
                 if let Some(arg) = args2.first() {
                     let inlined = sp(body, param, arg, binds);
                     return sd(&inlined, vars, funcs, binds, d);
+                }
+            }
+            // Not a user function: a call on a variable name reads as
+            // multiplication — `g(x)` with `g = 9.8` is g*x, and
+            // single-letter/Greek names (`a(x+1)` on slider `a`) are
+            // products too. Multi-letter unknown names stay Call nodes:
+            // a function defined later still resolves on refresh, and
+            // undefined ones evaluate to NaN.
+            if args2.len() == 1 {
+                let is_letter = GREEK_VARS.contains(&name.as_str())
+                    || (name.chars().count() == 1
+                        && name.as_bytes()[0].is_ascii_lowercase()
+                        && name != "y");
+                let base = vars
+                    .get(name.as_str())
+                    .cloned()
+                    .or_else(|| is_letter.then(|| Expr::Var(name.clone())));
+                if let Some(base) = base {
+                    let arg = args2.into_iter().next().expect("length checked");
+                    let mul = Expr::Mul(Box::new(base), Box::new(arg));
+                    return sd(&mul, vars, funcs, binds, d);
                 }
             }
             Expr::Call(name.clone(), args2)
@@ -2854,7 +2899,7 @@ mod tests {
             "x^",       // missing exponent
             "sin",      // bare function name -> unknown identifier
             "sin()",    // missing argument
-            "foo",      // unknown identifier
+            "Foo",      // unknown identifier (lowercase runs split into products)
             "y",        // bare y is not a variable (use y = f(x))
             "(x+1",     // missing closing paren
             "x+)",      // stray closing paren
@@ -3583,6 +3628,40 @@ mod tests {
         check("pi(x)", 2.0, 2.0 * std::f64::consts::PI);
         check("2(x+1)", 1.0, 4.0);
         check("(x+1)(x-1)", 3.0, 8.0);
+    }
+
+    #[test]
+    fn product_runs_split_into_letters() {
+        // Unknown lowercase runs become products of single-letter variables
+        // (Desmos-style juxtaposition): `gx` is g*x, not one identifier.
+        assert_eq!(
+            parse_ok("gx"),
+            Expr::Mul(
+                Box::new(Expr::Var("g".into())),
+                Box::new(Expr::Var("x".into()))
+            )
+        );
+        // Numeric coefficients chain through the implicit-mul pass.
+        assert_eq!(
+            parse_ok("2gx"),
+            Expr::Mul(
+                Box::new(Expr::Mul(
+                    Box::new(Expr::Num(2.0)),
+                    Box::new(Expr::Var("g".into()))
+                )),
+                Box::new(Expr::Var("x".into()))
+            )
+        );
+        // `g(x+1)` stays a Call at parse level; the editor's definition
+        // pass rewrites it to g*(x+1) when `g` is a variable (lib.rs test).
+        assert!(matches!(parse_ok("g(x+1)"), Expr::Call(ref n, _) if n == "g"));
+        // Known names are never split: functions, constants, Greek letters.
+        assert!(matches!(parse_ok("sin(x)"), Expr::Call(ref n, _) if n == "sin"));
+        assert!(matches!(parse_ok("alpha*x"), Expr::Mul(..)));
+        assert!(matches!(parse_ok("pi*x"), Expr::Mul(..)));
+        // Derivative denominators stay joined: d/dx still parses as a
+        // derivative, not d/(d*x).
+        assert!(matches!(parse_ok("d/dx x^2"), Expr::Deriv { .. }));
     }
 
     #[test]

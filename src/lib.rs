@@ -7324,4 +7324,56 @@ unknown = 42
         assert!(load_session(&mut app2, &path2).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn defined_variables_multiply_with_x() {
+        let mut app = App::empty();
+        app.add_expression("g=9.8").expect("definition");
+        // `y=gx` is g*x (Desmos-style juxtaposition), and so is `g(x)`
+        // when `g` is a number rather than a function.
+        for input in ["y=gx", "y=g(x)", "y=g*x"] {
+            app.add_expression(input).expect(input);
+            let last = app.curves.last().unwrap();
+            match &last.kind {
+                parser::Parsed::Explicit(e) => {
+                    let v = parser::eval(e, 1.0);
+                    assert!((v - 9.8).abs() < 1e-12, "{input} gave {v}");
+                }
+                other => panic!("{input} did not parse explicit: {other:?}"),
+            }
+        }
+        // Function notation still wins when the name is a function.
+        app.add_expression("f(x)=x^2").expect("function definition");
+        app.add_expression("y=f(3)").expect("f(3)");
+        let last = app.curves.last().unwrap();
+        match &last.kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 0.0) - 9.0).abs() < 1e-12);
+            }
+            other => panic!("expected explicit curve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_letter_calls_are_slider_products() {
+        let mut app = App::empty();
+        // `a` is not defined yet: a(x+1) is the slider product a*(x+1)
+        // (a defaults to 1.0), not an undefined-function Call.
+        app.add_expression("y=a(x+1)").expect("slider product");
+        match &app.curves[0].kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 2.0) - 3.0).abs() < 1e-12);
+            }
+            other => panic!("expected explicit curve, got {other:?}"),
+        }
+        // A later function definition wins over the product reading:
+        // a(x)=x^2 makes the first curve (x+1)^2, which is 9 at x=2.
+        app.add_expression("a(x)=x^2").expect("function definition");
+        match &app.curves[0].kind {
+            parser::Parsed::Explicit(e) => {
+                assert!((parser::eval(e, 2.0) - 9.0).abs() < 1e-12);
+            }
+            other => panic!("expected explicit curve, got {other:?}"),
+        }
+    }
 }
