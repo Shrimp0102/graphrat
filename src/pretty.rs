@@ -1,13 +1,13 @@
 //! Desmos-style display rendering of parsed expressions.
 //!
-//! Turns an [`Expr`] tree into display lines: stacked fractions, big-operator
+//! Turns an [`Expr`] tree into display lines: inline fractions, big-operator
 //! symbols with bounds (∑ ∏ ∫), superscript exponents, Greek letters, and
 //! Unicode operators (· − ≤ ≥ ≠). Purely for display — parsing and evaluation
 //! always use the raw input text.
 //!
 //! The renderer builds small rectangular text blocks (`Blk`) and combines
-//! them with horizontal stacking and centering, so a fraction nested inside
-//! a sum nested inside a product all align correctly.
+//! them with horizontal stacking, so multi-part expressions — products,
+//! derivatives, stacked sums — align correctly.
 
 use crate::parser::{CmpOp, Expr, Parsed};
 
@@ -78,20 +78,6 @@ fn hstack(a: &Blk, b: &Blk, gap: &str) -> Blk {
         };
         lines.push(format!("{la}{gap}{lb}"));
     }
-    Blk { lines }
-}
-
-/// Center every line of `b` within width `w`.
-fn center_lines(b: &Blk, w: usize) -> Vec<String> {
-    b.lines.iter().map(|l| center_str(l, w)).collect()
-}
-
-/// Stacked fraction: numerator over a horizontal bar over denominator.
-fn fraction(num: &Blk, den: &Blk) -> Blk {
-    let w = num.width().max(den.width()).max(1);
-    let mut lines = center_lines(num, w);
-    lines.push("─".repeat(w));
-    lines.extend(center_lines(den, w));
     Blk { lines }
 }
 
@@ -313,12 +299,9 @@ fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
             }
         }
         Expr::Div(a, b) => {
-            // The bar itself provides the grouping — Desmos does not add
-            // redundant parentheses inside stacked fractions.
-            fraction(
-                &expr_block_ops(a, stack_ops),
-                &expr_block_ops(b, stack_ops),
-            )
+            // Division stays on one line — `(x + 1)/(x − 1)` — with
+            // parentheses where precedence demands them (inline_div).
+            Blk::text(&inline_div(a, b))
         }
         Expr::Pow(a, b) => {
             let base = child_ops(a, 3, stack_ops);
@@ -404,10 +387,10 @@ fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
             }
         }
         Expr::Deriv { var, body } => {
-            // Leibniz fraction d/dx followed by the body. It is a fraction,
-            // so it stacks in both modes.
-            let frac = fraction(&Blk::text("d"), &Blk::text(&format!("d{var}")));
-            hstack(&frac, &expr_block_ops(body, stack_ops), " ")
+            // Leibniz d/dx stays on one line like every other division,
+            // with the body trailing it.
+            let head = Blk::text(&format!("d/d{var}"));
+            hstack(&head, &expr_block_ops(body, stack_ops), " ")
         }
         Expr::ListLit(items) => {
             let parts: Vec<String> = items.iter().map(inline).collect();
@@ -481,20 +464,23 @@ fn call_block(name: &str, args: &[Expr]) -> Blk {
     }
 }
 
+/// Single-line division with precedence-driven grouping: additive numerators
+/// and non-atomic denominators get parentheses — "(x + 1)/(x − 1)",
+/// "2/(x + 3)" — so the division can't be misread. Division never stacks;
+/// this one form is used everywhere, block and inline paths alike.
+fn inline_div(a: &Expr, b: &Expr) -> String {
+    let num = inline(a);
+    let den = inline(b);
+    let num = if prec(a) < 2 { format!("({num})") } else { num };
+    let den = if prec(b) < 3 { format!("({den})") } else { den };
+    format!("{num}/{den}")
+}
+
 /// Single-line inline rendering, used where stacked blocks cannot appear
 /// (list items, constraint checks, point coordinates, big-operator bounds).
 fn inline(e: &Expr) -> String {
     match e {
-        Expr::Div(a, b) => {
-            // Inline fraction: group additive numerators and non-atomic
-            // denominators so the division can't be misread —
-            // "(x + 1)/(x − 1)", "2/(x/3)" — without double wrapping.
-            let num = inline(a);
-            let den = inline(b);
-            let num = if prec(a) < 2 { format!("({num})") } else { num };
-            let den = if prec(b) < 3 { format!("({den})") } else { den };
-            format!("{num}/{den}")
-        }
+        Expr::Div(a, b) => inline_div(a, b),
         Expr::Neg(a) => {
             let s = inline(a);
             if prec(a) < 2 {
@@ -568,10 +554,9 @@ pub fn curve_lines(parsed: &Parsed, fallback: &str) -> Vec<String> {
     curve_lines_ops(parsed, fallback, true)
 }
 
-/// Compact display lines: fractions stack (the paper look) but the big
-/// operators (∑, ∏, ∫) collapse to single-line forms — `∫₀¹ x² dx`,
-/// `∑(k=1..4, k²)` — so the sidebar stays short even when expressions get
-/// tall. Used by the expressions list.
+/// Compact display lines: fractions stay inline and the big operators
+/// (∑, ∏, ∫) collapse to single-line forms — `∫₀¹ x² dx`, `∑(k=1..4, k²)` —
+/// so every curve fits one sidebar row. Used by the expressions list.
 pub fn compact_curve(parsed: &Parsed, fallback: &str) -> Vec<String> {
     curve_lines_ops(parsed, fallback, false)
 }
@@ -650,11 +635,15 @@ mod tests {
     }
 
     #[test]
-    fn stacked_fraction() {
-        // The bar groups — no redundant parentheses (Desmos style).
-        assert_eq!(lines_of("(x+1)/(x-1)"), vec!["x + 1", "─────", "x − 1"]);
-        assert_eq!(lines_of("1/2"), vec!["1", "─", "2"]);
-        assert_eq!(lines_of("1/(x+1)"), vec!["  1  ", "─────", "x + 1"]);
+    fn division_is_one_line() {
+        // Division renders inline on one line, grouped with parentheses —
+        // never stacked over a bar.
+        assert_eq!(lines_of("(x+1)/(x-1)"), vec!["(x + 1)/(x − 1)"]);
+        assert_eq!(lines_of("1/2"), vec!["1/2"]);
+        assert_eq!(lines_of("1/(x+1)"), vec!["1/(x + 1)"]);
+        for src in ["(x+1)/(x-1)", "1/2", "1/(x+1)", "(x^2+1)/(x-2)"] {
+            assert_eq!(lines_of(src).len(), 1, "{src} must be one line");
+        }
     }
 
     #[test]
@@ -687,10 +676,10 @@ mod tests {
 
     #[test]
     fn fraction_in_product() {
-        // (1/2)x — fraction stacked, middot between.
+        // (1/2)x — inline fraction beside x, still one line.
         let l = lines_of("(1/2)x");
-        assert_eq!(l.len(), 3);
-        assert!(l[1].contains("─"));
+        assert_eq!(l.len(), 1);
+        assert!(l[0].contains("1/2"));
     }
 
     #[test]
@@ -739,13 +728,13 @@ mod tests {
     }
 
     #[test]
-    fn derivative_fraction() {
+    fn derivative_is_one_line() {
+        // Leibniz d/dx stays inline like every other division.
         let l = lines_of("d/dx(x^2)");
-        assert_eq!(l.len(), 3);
-        assert_eq!(l[0].trim(), "d");
-        assert!(l[1].starts_with('─'));
-        assert_eq!(l[2].trim(), "dx");
-        assert!(l.iter().any(|x| x.contains("x²")));
+        assert_eq!(l.len(), 1);
+        assert!(l[0].starts_with("d/dx"), "got {:?}", l[0]);
+        assert!(l[0].contains("dx"));
+        assert!(l[0].contains("x²"));
     }
 
     fn compact_of(src: &str) -> Vec<String> {
@@ -754,13 +743,9 @@ mod tests {
     }
 
     #[test]
-    fn compact_stacks_fractions() {
-        // The paper look survives compact mode: (x+1)/(x-1) stacks.
-        let l = compact_of("(x+1)/(x-1)");
-        assert_eq!(l.len(), 3);
-        assert!(l[1].contains("─"));
-        assert!(l[0].contains("x + 1"));
-        assert!(l[2].contains("x − 1"));
+    fn compact_fraction_is_one_line() {
+        // Fractions are inline in every mode.
+        assert_eq!(compact_of("(x+1)/(x-1)"), vec!["(x + 1)/(x − 1)"]);
     }
 
     #[test]
@@ -780,11 +765,11 @@ mod tests {
     }
 
     #[test]
-    fn compact_derivative_still_stacks() {
-        // d/dx is a fraction — it stacks even in compact mode.
+    fn compact_derivative_is_one_line() {
+        // d/dx is inline in compact mode too.
         let l = compact_of("d/dx(x^2)");
-        assert_eq!(l.len(), 3);
-        assert_eq!(l[0].trim(), "d");
+        assert_eq!(l.len(), 1);
+        assert!(l[0].starts_with("d/dx"), "got {l:?}");
     }
 
     #[test]
@@ -861,12 +846,13 @@ mod tests {
 
     #[test]
     fn nested_fraction_in_sum() {
-        // sum(k=1..3, 1/k^2) — fraction inside the body, bounds around ∑.
+        // sum(k=1..3, 1/k^2) — bounds still stack around ∑, but the
+        // fraction in the body renders inline (no bar).
         let l = lines_of("sum(k=1..3, 1/k^2)");
         assert_eq!(l.len(), 3);
         assert!(l.iter().any(|x| x.contains("∑")));
-        assert!(l.iter().any(|x| x.contains("─")));
-        assert!(l.iter().any(|x| x.contains("k²")));
+        assert!(l.iter().any(|x| x.contains("1/k²")), "got {l:?}");
+        assert!(!l.iter().any(|x| x.contains('─')), "no fraction bar");
     }
 
     #[test]
@@ -876,3 +862,4 @@ mod tests {
         assert_eq!(lines_of("x*alpha"), vec!["x·α"]);
     }
 }
+

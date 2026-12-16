@@ -1890,8 +1890,8 @@ impl App {
     /// What a click inside the sidebar landed on, mirroring the windowed
     /// list windowing in [`render_sidebar`] (both share
     /// [`sidebar_window`]). `None` outside the panel. Definitions and the
-    /// placeholder are not interactive; curve rows span one or more
-    /// terminal rows (stacked fractions), and the swatch column (first cell
+    /// placeholder are not interactive; curve rows occupy a single terminal
+    /// row (expressions render inline), and the swatch column (first cell
     /// past the indent, on the curve's first row) toggles visibility.
     fn sidebar_hit(&self, col: u16, row: u16) -> Option<SidebarHit> {
         let area = self.layout().sidebar;
@@ -2272,8 +2272,8 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// One sidebar row: a definition (`defsw` != '\0', `curve == usize::MAX`)
-/// or a curve. Curves can span several terminal rows when stacked fractions
-/// appear; `lines` holds exactly the rows they occupy.
+/// or a curve. Expressions render inline, so a curve occupies one terminal
+/// row; `lines` holds exactly the rows it occupies.
 struct SidebarRow {
     curve: usize,
     lines: Vec<String>,
@@ -2359,8 +2359,9 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
 }
 
 /// Expressions panel (Desmos-style): rounded box with a titled border. Each
-/// expression is shown the way it would look on paper — fractions stacked
-/// over a bar, superscripts, ∑ ∏ ∫ symbols — colored with the curve's own
+/// expression is shown the way it would look on paper — fractions inline
+/// with parenthesized grouping, superscripts, ∑ ∏ ∫ symbols — colored with
+/// the curve's own
 /// color, with a swatch that toggles visibility on click, full-row highlight
 /// on the selected entry, line-space windowing for long stacks, constant
 /// curves shown as "= value", and an always-visible add affordance.
@@ -5999,7 +6000,7 @@ unknown = 42
     }
 
     #[test]
-    fn sidebar_shows_constants_and_stacked_fractions() {
+    fn sidebar_shows_constants_and_inline_fractions() {
         let mut app = App::default();
         app.delete_last();
         app.add_expression("(x+1)/(x-1)").expect("frac");
@@ -6014,11 +6015,21 @@ unknown = 42
         let rows: Vec<String> = (l.sidebar.y + 1..l.sidebar.y + l.sidebar.height)
             .map(row)
             .collect();
-        // The fraction stacks: numerator, bar, denominator on separate rows.
+        // The fraction is one line: (x + 1)/(x − 1) — no stacked rows, no bar.
         let joined = rows.join("\n");
-        assert!(joined.contains("x + 1"), "numerator row: {joined}");
-        assert!(joined.contains('─'), "fraction bar row: {joined}");
-        assert!(joined.contains("x − 1"), "denominator row: {joined}");
+        let frac_rows: Vec<&String> = rows
+            .iter()
+            .filter(|r| r.contains("(x + 1)/(x − 1)"))
+            .collect();
+        assert_eq!(
+            frac_rows.len(),
+            1,
+            "fraction on exactly one row: {joined}"
+        );
+        assert!(
+            !frac_rows[0].contains('─'),
+            "no fraction bar: {joined}"
+        );
         // The definite integral shows its answer inline: "= 0.333".
         assert!(
             joined.contains("∫₀¹ x² dx = 0.333"),
