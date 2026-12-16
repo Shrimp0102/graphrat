@@ -2,8 +2,9 @@
 
 An extremely lightweight Desmos-style graphing calculator for the terminal.
 
-> **Status: M0–M4 complete, plus the Desmos-parity stretch.** Expression
+> **Status: M0–M6 complete, plus the Desmos-parity stretch.** Expression
 > parser (29 trig/hyperbolic/inverse functions, `mod`/`gcd`/`lcm`/`nCr`/`nPr`,
+> `atan2`/`hypot`,
 > list stats, big operators), multi-curve plotting, viewport controls, mouse
 > tracing, points/polar/parametric curves, implicit equations, inequality
 > shading, `{...}` domain restrictions, data lists with least-squares
@@ -30,7 +31,7 @@ just rust and a terminal.
   implicit multiplication (`2x`, `3(x+1)`, `(x+1)(x-1)`), right-associative
   `^`, 29 functions (`sin cos tan csc sec cot` + hyperbolic + inverse forms,
   `exp ln log sqrt abs floor ceil sign min max`), number-theory helpers
-  (`mod`, `gcd`, `lcm`, `nCk`, `nPk`, `nthroot`), list statistics
+  (`mod`, `gcd`, `lcm`, `nCk`, `nPk`, `nthroot`, `atan2`, `hypot`), list statistics
   (`mean median stdev sum prod min max` over `[...]` lists), constants
   (`pi e tau`, φ aliases θ), `|x|` absolute-value bars, `sin⁻¹` inverse
   syntax, and Unicode math input (`√`, `∫`, `∑`, `∏`, `≤ ≥ ≠ · × −`, the

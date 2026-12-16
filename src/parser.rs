@@ -265,6 +265,8 @@ const NARY: &[(&str, usize, usize)] = &[
     ("gcd", 2, 0),     // greatest common divisor of 2+ integers
     ("lcm", 2, 0),     // least common multiple of 2+ integers
     ("nthroot", 2, 2), // nthroot(index, value): nthroot(4, 16) == 2
+    ("atan2", 2, 2),   // atan2(y, x): angle of point (x, y), full circle
+    ("hypot", 2, 2),   // hypot(a, b): sqrt(a² + b²), overflow-safe
     ("nCr", 2, 2),
     ("nPr", 2, 2),
     ("min", 1, 0), // variadic numbers, or a single list
@@ -1861,6 +1863,22 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
                 f64::NAN
             } else {
                 a.rem_euclid(b)
+            }
+        }
+        "atan2" => {
+            let (y, x) = (ev(0), ev(1));
+            if !y.is_finite() || !x.is_finite() {
+                f64::NAN
+            } else {
+                y.atan2(x)
+            }
+        }
+        "hypot" => {
+            let (a, b) = (ev(0), ev(1));
+            if !a.is_finite() || !b.is_finite() {
+                f64::NAN
+            } else {
+                a.hypot(b)
             }
         }
         "round" if args.len() == 1 => ev(0).round(),
@@ -3588,6 +3606,21 @@ mod tests {
         check("nPr(6, 2)", 0.0, 30.0);
         check("nCr(6, 4)", 0.0, 15.0);
         assert!(eval_at("nCr(2, 5)", 0.0).is_nan());
+    }
+
+    #[test]
+    fn atan2_and_hypot() {
+        check("atan2(1, 1)", 0.0, std::f64::consts::FRAC_PI_4);
+        check("atan2(0, 1)", 0.0, 0.0);
+        check("atan2(1, 0)", 0.0, std::f64::consts::FRAC_PI_2);
+        check("atan2(1, -1)", 0.0, 3.0 * std::f64::consts::FRAC_PI_4);
+        check("atan2(-1, -1)", 0.0, -3.0 * std::f64::consts::FRAC_PI_4);
+        check("atan2(x, 1)", 1.0, std::f64::consts::FRAC_PI_4);
+        check("hypot(3, 4)", 0.0, 5.0);
+        check("hypot(0, 0)", 0.0, 0.0);
+        check("hypot(-3, 4)", 0.0, 5.0);
+        check_err("atan2(1)");
+        check_err("hypot(1, 2, 3)");
     }
 
     #[test]
