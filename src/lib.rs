@@ -2282,7 +2282,31 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     render_header(app, frame, layout.header);
     render_sidebar(app, frame, layout.sidebar);
     draw_divider_hint(frame, layout.sidebar);
+    // M6 live preview: while typing, ghost the in-progress expression into
+    // the plot only — pushed after the sidebar draws and popped before the
+    // table, so it never pollutes the curve list or value table. Parse
+    // failures simply show no ghost (the input bar owns error display).
+    let ghost = if app.input_mode && !app.input_buffer.trim().is_empty() {
+        parser::parse_curve(app.input_buffer.trim())
+            .ok()
+            .map(|kind| Curve {
+                input: app.input_buffer.trim().to_string(),
+                kind,
+                color: Color::DarkGray,
+                visible: true,
+                params: Vec::new(),
+            })
+    } else {
+        None
+    };
+    let pushed = ghost.is_some();
+    if let Some(g) = ghost {
+        app.curves.push(g);
+    }
     render_plot(frame, layout.plot, app);
+    if pushed {
+        app.curves.pop();
+    }
     if app.table_visible {
         render_table(app, frame, layout.plot_inner);
     }
@@ -5715,6 +5739,32 @@ mod tests {
             ratatui::Terminal::new(TestBackend::new(width, height)).expect("test backend");
         terminal.draw(|frame| render(app, frame)).expect("draw");
         terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn m6_live_preview_ghost() {
+        let mut app = App::default();
+        let baseline = app.curves.len();
+        // Type a valid expression in input mode: the ghost paints into the
+        // plot, but the curve list stays clean and the ghost pops after.
+        app.handle_key(key(KeyCode::Char('i')));
+        for ch in "x^2".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.curves.len(), baseline);
+        let buf = render_to_buffer(&mut app, 100, 30);
+        assert_eq!(app.curves.len(), baseline, "ghost popped after render");
+        // The ghost's DarkGray pixels prove the preview actually painted.
+        let gray = buf
+            .content()
+            .iter()
+            .filter(|c| c.fg == Color::DarkGray && c.symbol() != " ")
+            .count();
+        assert!(gray > 0, "preview ghost painted DarkGray cells");
+        // Malformed input: no ghost, no panic, list still clean.
+        app.input_buffer = "x^2 +".to_string();
+        let _ = render_to_buffer(&mut app, 100, 30);
+        assert_eq!(app.curves.len(), baseline);
     }
 
     #[test]

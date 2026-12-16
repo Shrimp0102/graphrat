@@ -8,8 +8,8 @@ An extremely lightweight Desmos-style graphing calculator for the terminal.
 > list stats, big operators), multi-curve plotting, viewport controls, mouse
 > tracing, points/polar/parametric curves, implicit equations, inequality
 > shading, `{...}` domain restrictions, data lists with least-squares
-> regression, point lists `[(1, 2), (3, 4)]`, slider parameters, automatic
-> root/intersection markers,
+> regression, point lists `[(1, 2), (3, 4)]`, live preview while typing,
+> slider parameters, automatic root/intersection markers,
 > **user-defined variables and functions** (`a = 3`, `g(x) = x^2`),
 > **Desmos-style visual math** (paper-stacked fractions, ∑/∏/∫ with bounds,
 > stacked exponents, Tab slot templates for sums/products/integrals, constants
@@ -41,6 +41,8 @@ just rust and a terminal.
   parametric `(x(t), y(t))`, implicit `x^2+y^2=1` (marching squares), and
   inequalities `y > x^2` (shaded region + dashed boundary); points render as
   labeled markers and snap to the mouse trace. See [Curve types](#curve-types).
+- **Live preview** — while typing an expression, a dark-gray ghost of the
+  curve is painted into the plot; it vanishes on commit or invalid input.
 - **Domain restrictions** — any curve takes a trailing `{...}` condition:
   `x^2 {x >= 0}`, piecewise `-1 <= x <= 1`, holes `(x^2-4)/(x-2) {x != 2}`
   (open-circle markers at removable discontinuities).
@@ -434,6 +436,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | `d` | delete last curve |
 | `Tab` / `Shift-Tab` | cycle selected curve |
 | `Enter` | commit input |
+| (while typing) | dark-gray ghost preview of the expression paints into the plot |
 | `Tab` (while typing) | expand `sum`/`prod`/`int` into a slot template; walk slots |
 | `←` / `→` (while typing) | move caret in the input |
 | `↑` / `↓` (while typing) | recall input history |
