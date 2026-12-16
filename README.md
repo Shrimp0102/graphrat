@@ -43,6 +43,10 @@ just rust and a terminal.
   labeled markers and snap to the mouse trace. See [Curve types](#curve-types).
 - **Live preview** — while typing an expression, a dark-gray ghost of the
   curve is painted into the plot; it vanishes on commit or invalid input.
+- **Function library** — `l` opens a searchable palette of example
+  expressions (basics → trig → polar/parametric/implicit → data → calculus →
+  sliders → definitions); type to filter, ↑/↓ select, Enter loads the
+  highlighted example into the input bar.
 - **Domain restrictions** — any curve takes a trailing `{...}` condition:
   `x^2 {x >= 0}`, piecewise `-1 <= x <= 1`, holes `(x^2-4)/(x-2) {x != 2}`
   (open-circle markers at removable discontinuities).
@@ -463,6 +467,8 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | `=` | toggle equal aspect (1:1 world units on screen) |
 | `g` | reset view |
 | `h` | toggle help |
+| `l` | function library overlay |
+| `r` / `Shift+R` | record macro / replay macro |
 | `Esc` | clear trace → close help → quit |
 | `q` / `Ctrl+C` | quit |
 

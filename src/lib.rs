@@ -464,6 +464,10 @@ pub enum SidebarHit {
 pub struct App {
     pub viewport: Viewport,
     pub help_visible: bool,
+    /// M6 function library (`l`): searchable example-expression palette.
+    pub library_visible: bool,
+    pub library_query: String,
+    pub library_sel: usize,
     /// Surface theme: backgrounds and transparency (see [`Theme`], [`config`]).
     pub theme: Theme,
     pub curves: Vec<Curve>,
@@ -674,6 +678,9 @@ impl App {
         Self {
             viewport: Viewport::default(),
             help_visible: false,
+            library_visible: false,
+            library_query: String::new(),
+            library_sel: 0,
             curves: Vec::new(),
             selected: 0,
             editing: None,
@@ -1335,9 +1342,10 @@ impl App {
         }
         // M6: macro record (`r`) / replay (`Shift+R`). Normal-mode only, so
         // typing those letters inside an expression still works; input-mode
-        // keys are recorded too. The toggles are never recorded, and replay
+        // keys are recorded too. The library overlay owns `r` while open
+        // (it filters on it). The toggles are never recorded, and replay
         // suppresses capture (no nesting).
-        if !self.replaying_macro && !self.input_mode {
+        if !self.replaying_macro && !self.input_mode && !self.library_visible {
             if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Char('r') {
                 self.macro_recording = !self.macro_recording;
                 if self.macro_recording {
@@ -1363,6 +1371,10 @@ impl App {
         self.status_note = None;
         if self.input_mode {
             return self.handle_input_key(key);
+        }
+        // M6: the library overlay owns all keys while open (type-to-filter).
+        if self.library_visible {
+            return self.handle_library_key(key);
         }
         match (key.modifiers, key.code) {
             (KeyModifiers::NONE, KeyCode::Char('q')) => Action::Quit,
@@ -1457,6 +1469,12 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('h')) => {
                 self.help_visible = !self.help_visible;
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('l')) => {
+                self.library_visible = !self.library_visible;
+                self.library_query.clear();
+                self.library_sel = 0;
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('g')) => {
@@ -2025,6 +2043,71 @@ impl App {
         self.last_error = None;
     }
 
+    /// M6: library entries matching the query (category or expression
+    /// substring, case-insensitive); an empty query shows everything.
+    fn library_matches(&self) -> Vec<(&'static str, &'static str)> {
+        let q = self.library_query.to_lowercase();
+        LIBRARY
+            .iter()
+            .copied()
+            .filter(|(cat, expr)| {
+                cat.to_lowercase().contains(&q) || expr.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// M6 library overlay keys: type to filter, arrows move the selection,
+    /// Enter loads the highlighted example into the input bar (editable —
+    /// the user still commits with Enter), Esc closes.
+    fn handle_library_key(&mut self, key: KeyEvent) -> Action {
+        match (key.modifiers, key.code) {
+            (KeyModifiers::NONE, KeyCode::Esc) => {
+                self.library_visible = false;
+                self.library_query.clear();
+                self.library_sel = 0;
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char(c))
+                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.library_query.push(c);
+                self.library_sel = 0;
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Backspace) => {
+                self.library_query.pop();
+                self.library_sel = 0;
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Up) => {
+                let n = self.library_matches().len();
+                if n > 0 {
+                    self.library_sel = (self.library_sel + n - 1) % n;
+                }
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Down) => {
+                let n = self.library_matches().len();
+                if n > 0 {
+                    self.library_sel = (self.library_sel + 1) % n;
+                }
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Enter) => {
+                if let Some((_, expr)) = self.library_matches().get(self.library_sel) {
+                    self.begin_add();
+                    self.input_buffer = (*expr).to_string();
+                    self.input_caret = self.input_buffer.chars().count();
+                    self.library_visible = false;
+                    self.library_query.clear();
+                    self.library_sel = 0;
+                }
+                Action::Continue
+            }
+            _ => Action::Continue,
+        }
+    }
+
     /// Open a curve for editing: the `e` key and a second click on its
     /// sidebar row both land here (Desmos-style direct editing).
     fn edit_curve(&mut self, idx: usize) {
@@ -2313,6 +2396,9 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     render_status(app, frame, layout.status);
     if app.help_visible {
         render_help(app, frame);
+    }
+    if app.library_visible {
+        render_library(app, frame);
     }
 }
 
@@ -4629,6 +4715,114 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+/// M6 function library: example expressions grouped by category. The `l`
+/// overlay filters this list and loads the highlighted entry into the input
+/// bar. Every entry is valid graphrat syntax (see README Curve types).
+const LIBRARY: &[(&str, &str)] = &[
+    ("basics", "x^2"),
+    ("basics", "1/x"),
+    ("basics", "sqrt(x)"),
+    ("basics", "abs(x)"),
+    ("basics", "e^x"),
+    ("basics", "ln(x)"),
+    ("trig", "sin(x)"),
+    ("trig", "tan(x)"),
+    ("trig", "cos(2x)"),
+    ("trig", "sin(x)/x"),
+    ("polar", "r = cos(2theta)"),
+    ("polar", "r = 1 + sin(theta)"),
+    ("polar", "r = theta"),
+    ("parametric", "(cos(t), sin(t))"),
+    ("parametric", "(sin(2t), sin(3t))"),
+    ("implicit", "x^2+y^2=1"),
+    ("implicit", "y = x^3-x"),
+    ("implicit", "x*y=1"),
+    ("inequality", "y > x^2"),
+    ("inequality", "y <= sin(x)"),
+    ("restriction", "x^2 {x >= 0}"),
+    ("restriction", "(x^2-4)/(x-2) {x != 2}"),
+    ("data", "[1, 2, 3, 5, 8, 13]"),
+    ("data", "[(1, 2), (3, 5), (7, 11)]"),
+    ("data", "y~mx+b"),
+    ("calculus", "d/dx sin(x)"),
+    ("calculus", "int(sin(x), x, 0, pi)"),
+    ("calculus", "sum(k=1..10, k^2)"),
+    ("sliders", "y=ax^2"),
+    ("sliders", "a*sin(b*x)"),
+    ("definitions", "f(x) = x^2"),
+    ("definitions", "alpha = pi/2"),
+];
+
+/// M6 function library overlay (`l`): a searchable palette of example
+/// expressions. Type to filter (category or expression substring), ↑/↓ to
+/// select, Enter loads the highlighted example into the input bar, Esc
+/// closes. Mirrors render_help's centered-card pattern.
+fn render_library(app: &App, frame: &mut Frame) {
+    let area = frame.area();
+    if !app.theme.transparent {
+        frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
+    }
+    let matches = app.library_matches();
+    // Card height tracks the match count (capped by the terminal); the
+    // entry window scrolls so the selection always stays visible.
+    let width = area.width.min(64);
+    let height = area.height.min((matches.len() + 7) as u16).max(8);
+    let card = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 3,
+        width,
+        height,
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_COLOR))
+        .style(Style::default().bg(app.theme.card()))
+        .title(Line::from(" function library ").centered())
+        .title_style(Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD));
+    let mut lines: Vec<Line> = vec![Line::from("")];
+    lines.push(Line::from(vec![
+        Span::styled(
+            " filter: ",
+            Style::default().fg(ACCENT_COLOR).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if app.library_query.is_empty() {
+                "(type to search)".to_string()
+            } else {
+                app.library_query.clone()
+            },
+            Style::default().fg(TEXT_COLOR),
+        ),
+    ]));
+    lines.push(Line::from(""));
+    if matches.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  no matches — Esc to close",
+            Style::default().fg(TEXT_COLOR),
+        )));
+    } else {
+        // Rows available for entries (query + spacing + footer + borders).
+        let rows = (height as usize).saturating_sub(7);
+        let start = app.library_sel.saturating_sub(rows.saturating_sub(1));
+        let end = (start + rows).min(matches.len());
+        for (i, (cat, expr)) in matches[start..end].iter().enumerate() {
+            let selected = start + i == app.library_sel;
+            let style = if selected {
+                Style::default().fg(TEXT_COLOR).add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default().fg(TEXT_COLOR)
+            };
+            lines.push(Line::from(Span::styled(format!("  {cat:<12} {expr}"), style)));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Enter loads into input bar · type to filter · Esc closes",
+        Style::default().fg(BORDER_COLOR),
+    )));
+    frame.render_widget(Paragraph::new(lines).block(block), card);
+}
+
 fn render_help(app: &App, frame: &mut Frame) {
     let area = frame.area();
     // Backdrop dims everything behind the modal so it pops (skipped in
@@ -4675,7 +4869,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  Arrows pan · +/- zoom · g reset view"),
         item("  Tab select · i add · e edit selected"),
         item("  while typing: ←→ caret · ↑↓ history · Tab templates"),
-        item("  v hide/show · d delete · h help"),
+        item("  v hide/show · d delete · h help · l library"),
         item("  q / Esc quit"),
         Line::from(""),
         section(" Mouse"),
@@ -5765,6 +5959,34 @@ mod tests {
         app.input_buffer = "x^2 +".to_string();
         let _ = render_to_buffer(&mut app, 100, 30);
         assert_eq!(app.curves.len(), baseline);
+    }
+
+    #[test]
+    fn m6_function_library() {
+        let mut app = App::default();
+        // `l` opens the library overlay.
+        app.handle_key(key(KeyCode::Char('l')));
+        assert!(app.library_visible);
+        // Type a filter; the three polar examples remain.
+        for ch in "polar".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.library_query, "polar");
+        assert_eq!(app.library_matches().len(), 3);
+        // Enter loads the highlighted example into the input bar.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.library_visible);
+        assert!(app.input_mode);
+        assert_eq!(app.input_buffer, "r = cos(2theta)");
+        // Leave input mode; an empty query shows the whole library.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.input_mode);
+        app.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(app.library_matches().len(), LIBRARY.len());
+        // Rendering with the library open must not panic.
+        let _ = render_to_buffer(&mut app, 100, 45);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.library_visible);
     }
 
     #[test]
