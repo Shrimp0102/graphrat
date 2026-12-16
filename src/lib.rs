@@ -159,7 +159,8 @@ impl Curve {
             parser::Parsed::Implicit(_)
             | parser::Parsed::Inequality(..)
             | parser::Parsed::List(_)
-            | parser::Parsed::Regression(_) => None,
+            | parser::Parsed::Regression(_)
+            | parser::Parsed::Surface(_) => None,
             parser::Parsed::Constrained(inner, restriction) => {
                 // Sample the inner form, then drop points the restriction
                 // excludes.
@@ -178,6 +179,7 @@ impl Curve {
                     | parser::Parsed::Inequality(..)
                     | parser::Parsed::List(_)
                     | parser::Parsed::Regression(_)
+                    | parser::Parsed::Surface(_)
                     | parser::Parsed::Constrained(..) => return None,
                 };
                 (point.0.is_finite() && point.1.is_finite() && restriction.holds(point.0, point.1))
@@ -584,8 +586,12 @@ enum Definition {
     },
 }
 
-/// Names the parser owns — they can never be redefined by the user.
-const RESERVED_NAMES: &[&str] = &["x", "y", "r", "t", "theta", "phi", "pi", "e", "tau"];
+// Names the parser owns — they can never be redefined by the user.
+// `z` joins the set for the M6 surface form `z = f(x, y)`: definitions and
+// sliders may not claim it, same deal as `y`.
+const RESERVED_NAMES: &[&str] = &[
+    "x", "y", "z", "r", "t", "theta", "phi", "pi", "e", "tau",
+];
 
 /// Detect a user definition: `name = rhs` or `name(param) = rhs`.
 ///
@@ -2280,7 +2286,8 @@ impl App {
                 parser::Parsed::Implicit(..)
                 | parser::Parsed::Inequality(..)
                 | parser::Parsed::List(..)
-                | parser::Parsed::Regression(..) => {}
+                | parser::Parsed::Regression(..)
+                | parser::Parsed::Surface(..) => {}
                 parser::Parsed::Constrained(inner_kind, restriction) => {
                     // Trace the inner explicit part, skipping points the
                     // restriction excludes.
@@ -3733,6 +3740,50 @@ fn rasterize_series(
     }
 }
 
+/// M6 isometric surface mesh: sample `z = f(x, y)` on an `(nx+1) x (ny+1)`
+/// grid spanning the viewport's x/y domain and project isometrically —
+/// `u = (x - y) cos30°`, `v = (x + y)/2 - z` (v grows downward, z lifts).
+/// Undefined samples stay NaN and split the grid lines. Returns the mesh
+/// lines (constant-y rows first, then constant-x columns) plus the bounding
+/// box of the finite projections.
+fn surface_mesh(
+    expr: &parser::Expr,
+    vp: &Viewport,
+    nx: usize,
+    ny: usize,
+) -> (Vec<Vec<(f64, f64)>>, (f64, f64, f64, f64)) {
+    const COS30: f64 = 0.8660254037844387; // cos(30°) = sqrt(3)/2
+    let mut proj = vec![(f64::NAN, f64::NAN); (nx + 1) * (ny + 1)];
+    let mut umin = f64::INFINITY;
+    let mut vmin = f64::INFINITY;
+    let mut umax = f64::NEG_INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+    for j in 0..=ny {
+        let y = vp.y_min + vp.y_span() * (j as f64) / (ny as f64);
+        for i in 0..=nx {
+            let x = vp.x_min + vp.x_span() * (i as f64) / (nx as f64);
+            let z = parser::eval2(expr, x, y);
+            if z.is_finite() {
+                let u = (x - y) * COS30;
+                let v = (x + y) * 0.5 - z;
+                proj[j * (nx + 1) + i] = (u, v);
+                umin = umin.min(u);
+                umax = umax.max(u);
+                vmin = vmin.min(v);
+                vmax = vmax.max(v);
+            }
+        }
+    }
+    let mut grid: Vec<Vec<(f64, f64)>> = Vec::with_capacity(nx + ny + 2);
+    for j in 0..=ny {
+        grid.push((0..=nx).map(|i| proj[j * (nx + 1) + i]).collect());
+    }
+    for i in 0..=nx {
+        grid.push((0..=ny).map(|j| proj[j * (nx + 1) + i]).collect());
+    }
+    (grid, (umin, vmin, umax, vmax))
+}
+
 /// Plot every visible curve into `buf` within the plot area `inner`:
 /// explicit curves sample along x, polar/parametric curves sample over
 /// theta, t in [-4pi, 4pi], implicit curves use marching squares,
@@ -3876,6 +3927,64 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                     .collect();
                 rasterize_series(buf, inner, vp, curve.color, points.into_iter());
             }
+            parser::Parsed::Surface(expr) => {
+                // M6 isometric 3D: sample z = f(x, y) over the viewport's
+                // x/y domain, project isometrically, and draw the wireframe
+                // mesh. The projection is scaled uniformly (with the 2:1
+                // cell aspect compensated) and centered, so pan/zoom
+                // re-domain the surface while the iso angles stay true.
+                let w = usize::from(inner.width);
+                let h = usize::from(inner.height);
+                if w < 4 || h < 4 {
+                    continue;
+                }
+                let nx = (w / 3).clamp(12, 48);
+                let ny = (h / 5).clamp(8, 32);
+                let (lines, (umin, vmin, umax, vmax)) = surface_mesh(expr, vp, nx, ny);
+                let du = umax - umin;
+                let dv = vmax - vmin;
+                if !(du.is_finite() && dv.is_finite()) || du <= 0.0 || dv <= 0.0 {
+                    continue; // all-NaN or degenerate surface
+                }
+                // Fit the projected bbox onto the plot rect — the same
+                // per-axis fill the 2D renderer uses, so surfaces with
+                // extreme z ranges still read clearly.
+                let su = (w as f64 - 1.0) / du;
+                let sv = (h as f64 - 1.0) / dv;
+                let style = Style::default().fg(curve.color).bg(app.theme.canvas());
+                for line in &lines {
+                    for pair in line.windows(2) {
+                        let [(u0, v0), (u1, v1)] = pair else { continue };
+                        if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite())
+                        {
+                            continue; // hole in the surface splits the run
+                        }
+                        let c0 = (u0 - umin) * su;
+                        let r0 = (v0 - vmin) * sv;
+                        let c1 = (u1 - umin) * su;
+                        let r1 = (v1 - vmin) * sv;
+                        let steps = (c1 - c0)
+                            .abs()
+                            .max((r1 - r0).abs())
+                            .ceil()
+                            .max(1.0) as usize;
+                        for step in 0..=steps {
+                            let t = step as f64 / steps as f64;
+                            let col = (c0 + (c1 - c0) * t).round() as i64;
+                            let row = (r0 + (r1 - r0) * t).round() as i64;
+                            if col < 0 || row < 0 || col >= w as i64 || row >= h as i64 {
+                                continue;
+                            }
+                            if let Some(cell) =
+                                buf.cell_mut((inner.x + col as u16, inner.y + row as u16))
+                            {
+                                cell.set_char('·');
+                                paint_cell(cell, style);
+                            }
+                        }
+                    }
+                }
+            }
             kind => {
                 let points: Box<dyn Iterator<Item = (f64, f64)>> = match kind {
                     parser::Parsed::Explicit(expr) => Box::new((0..=x_samples).map(|i| {
@@ -3910,7 +4019,8 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                     | parser::Parsed::Implicit(..)
                     | parser::Parsed::Inequality(..)
                     | parser::Parsed::List(..)
-                    | parser::Parsed::Regression(..) => unreachable!("handled above"),
+                    | parser::Parsed::Regression(..)
+                    | parser::Parsed::Surface(..) => unreachable!("handled above"),
                     parser::Parsed::Constrained(..) => unreachable!("unwrapped by curve_parts"),
                 };
                 rasterize_series(buf, inner, vp, curve.color, points);
@@ -4734,6 +4844,8 @@ const LIBRARY: &[(&str, &str)] = &[
     ("polar", "r = theta"),
     ("parametric", "(cos(t), sin(t))"),
     ("parametric", "(sin(2t), sin(3t))"),
+    ("surface", "z = x^2 + y^2"),
+    ("surface", "z = sin(x) * cos(y)"),
     ("implicit", "x^2+y^2=1"),
     ("implicit", "y = x^3-x"),
     ("implicit", "x*y=1"),
@@ -4831,10 +4943,10 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 51 rows: fits the M5 session/export keys, the M6 Calculus section,
-    // the Definitions section, the stretch undo/export keys, and the M6
-    // macro line without clipping (content is 51 rows).
-    let height = area.height.min(51);
+    // 52 rows: fits the M5 session/export keys, the M6 Calculus section,
+    // the Definitions section, the stretch undo/export keys, the M6 macro
+    // line and the M6 surface form without clipping (content is 52 rows).
+    let height = area.height.min(52);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -4882,6 +4994,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  point (a, b):  (2, 3), (pi, e)"),
         item("  polar r = f(theta):  r=cos(2theta)"),
         item("  parametric:  (cos(t), sin(t))"),
+        item("  surface z = f(x, y):  z=x^2+y^2 → isometric wireframe"),
         item("  implicit:  x^2+y^2=1  ·  y>x^2 shades"),
         item("  restrict:  x^2 {x>=0}  ·  piecewise { -1<=x<=1 }"),
         item("  funcs sin cos tan exp ln sqrt abs ..."),
@@ -5245,6 +5358,36 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                     let (x, y) = (parser::eval(px, 0.0), parser::eval(py, 0.0));
                     if x.is_finite() && y.is_finite() {
                         scene.markers.push((x, y, 2, curve.color));
+                    }
+                }
+            }
+            parser::Parsed::Surface(expr) => {
+                // Isometric wireframe: sample + project like the terminal
+                // renderer, then map the projected bbox onto the viewport's
+                // world box so the standard world→SVG mapping lays it out.
+                // (SVG pixels are square — no cell-aspect compensation.)
+                let nx = ((w / 3).max(12)).min(48) as usize;
+                let ny = ((h / 5).max(8)).min(32) as usize;
+                let (lines, (umin, vmin, umax, vmax)) = surface_mesh(expr, vp, nx, ny);
+                let du = umax - umin;
+                let dv = vmax - vmin;
+                if du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0 {
+                    let su = vp.x_span() / du;
+                    let sv = vp.y_span() / dv;
+                    for line in lines {
+                        let pts: Vec<(f64, f64)> = line
+                            .iter()
+                            .map(|&(u, v)| {
+                                if !(u.is_finite() && v.is_finite()) {
+                                    return (f64::NAN, f64::NAN);
+                                }
+                                // v grows downward; world y grows upward.
+                                let wx = vp.x_min + (u - umin) * su;
+                                let wy = vp.y_max - (v - vmin) * sv;
+                                (wx, wy)
+                            })
+                            .collect();
+                        scene.runs.push((curve.color, pts));
                     }
                 }
             }
@@ -5987,6 +6130,61 @@ mod tests {
         let _ = render_to_buffer(&mut app, 100, 45);
         app.handle_key(key(KeyCode::Esc));
         assert!(!app.library_visible);
+    }
+
+    #[test]
+    fn m6_surface_wireframe() {
+        // Mesh geometry: z = x² + y² over [-1, 1]² on a 4x4 grid.
+        let vp = Viewport {
+            x_min: -1.0,
+            x_max: 1.0,
+            y_min: -1.0,
+            y_max: 1.0,
+        };
+        let parser::Parsed::Surface(expr) = parser::parse_curve("z = x^2 + y^2").unwrap() else {
+            panic!("expected Surface")
+        };
+        let (lines, (umin, vmin, umax, vmax)) = surface_mesh(&expr, &vp, 4, 4);
+        assert_eq!(lines.len(), 10, "5 constant-y rows + 5 constant-x columns");
+        let cos30 = 0.8660254037844387;
+        // u = (x - y) cos30° spans [-2cos30°, 2cos30°] over the domain.
+        assert!((umin + 2.0 * cos30).abs() < 1e-9);
+        assert!((umax - 2.0 * cos30).abs() < 1e-9);
+        // v = (x+y)/2 - x² - y²: minimum at the corner (-1,-1) is -3; the
+        // grid maximum is 0 at the origin (the analytic max 1/8 is off-grid).
+        assert!((vmin + 3.0).abs() < 1e-9);
+        assert!(vmax.abs() < 1e-9);
+        // Undefined samples stay NaN: 1/(x²+y²) has a hole at the origin,
+        // which is a grid vertex on this lattice.
+        let parser::Parsed::Surface(holey) = parser::parse_curve("z = 1 / (x^2 + y^2)").unwrap()
+        else {
+            panic!("expected Surface")
+        };
+        let (holed, _) = surface_mesh(&holey, &vp, 4, 4);
+        assert!(
+            holed.iter().flatten().any(|p| p.0.is_nan()),
+            "undefined sample leaves a hole"
+        );
+
+        // End-to-end: commit a surface and render the wireframe.
+        let mut app = App::default();
+        let baseline = app.curves.len(); // default app seeds a demo curve
+        app.handle_key(key(KeyCode::Char('i')));
+        for ch in "z = x^2 - y^2".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.curves.len(), baseline + 1);
+        let buf = render_to_buffer(&mut app, 100, 30);
+        let dots = buf
+            .content()
+            .iter()
+            .filter(|c| c.symbol() == "·")
+            .count();
+        assert!(dots > 0, "surface wireframe painted");
+        // SVG export: the wireframe becomes world-space polylines.
+        let scene = build_scene(&app, 800, 600);
+        assert!(!scene.runs.is_empty(), "surface exported as runs");
     }
 
     #[test]
@@ -7727,7 +7925,9 @@ unknown = 42
             help_visible: true,
             ..App::default()
         };
-        let buf = render_to_buffer(&mut app, 80, 40);
+        // 54 rows: the help card content is 52 rows (M6 added the surface
+        // form), so the window must cover it for the bottom sections.
+        let buf = render_to_buffer(&mut app, 80, 54);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Analysis"), "analysis section rendered");
         assert!(text.contains("data list"), "list syntax documented");

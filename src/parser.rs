@@ -83,6 +83,9 @@ pub enum Expr {
 pub enum Parsed {
     /// Explicit curve y = f(x), sampled along the visible x range.
     Explicit(Expr),
+    /// M6 isometric surface z = f(x, y), drawn as a wireframe mesh
+    /// projected over the visible x/y domain.
+    Surface(Expr),
     /// Constant point (a, b), rendered as a labeled marker.
     Point(Expr, Expr),
     /// M6 point list `[(1, 2), (3, 4)]`: static scatter points — CSV-style
@@ -1192,6 +1195,12 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
             position: 0,
         });
     }
+    if restriction.is_some() && matches!(parsed, Parsed::Surface(_)) {
+        return Err(ParseError {
+            message: "surfaces don't take restrictions".into(),
+            position: 0,
+        });
+    }
     Ok(match restriction {
         Some(c) => Parsed::Constrained(Box::new(parsed), c),
         None => parsed,
@@ -1328,6 +1337,13 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
             let rhs = &toks[2..];
             match lhs.as_str() {
                 "y" => return Ok(Parsed::Explicit(parse_with(rhs.to_vec(), &[], input_len)?)),
+                // M6: `z = f(x, y)` — isometric 3D surface. `y` joins the
+                // allowed variables here (elsewhere a bare `y` stays
+                // reserved); unknown names still error in the expression
+                // parser, single letters stay slider parameters.
+                "z" => {
+                    return Ok(Parsed::Surface(parse_with(rhs.to_vec(), &["y"], input_len)?));
+                }
                 "r" => {
                     let expr = parse_with(rhs.to_vec(), &["theta"], input_len)?;
                     let mut vars = Vec::new();
@@ -2301,7 +2317,7 @@ pub fn eval2(expr: &Expr, x: f64, y: f64) -> f64 {
 /// and polar/point/parametric/list forms have no parameters.
 pub fn param_names(kind: &Parsed) -> Vec<String> {
     let exprs: Vec<&Expr> = match kind {
-        Parsed::Explicit(e) | Parsed::Implicit(e) => vec![e],
+        Parsed::Explicit(e) | Parsed::Implicit(e) | Parsed::Surface(e) => vec![e],
         Parsed::Inequality(a, _, b) => vec![a, b],
         Parsed::Constrained(inner, _) => return param_names(inner),
         _ => Vec::new(),
@@ -2484,6 +2500,7 @@ fn subst_inner(
 pub fn subst_params_kind(kind: &Parsed, params: &std::collections::HashMap<String, f64>) -> Parsed {
     match kind {
         Parsed::Explicit(e) => Parsed::Explicit(subst_params(e, params)),
+        Parsed::Surface(e) => Parsed::Surface(subst_params(e, params)),
         Parsed::Implicit(e) => Parsed::Implicit(subst_params(e, params)),
         Parsed::Inequality(a, op, b) => {
             Parsed::Inequality(subst_params(a, params), *op, subst_params(b, params))
@@ -2534,6 +2551,7 @@ pub fn subst_defs_kind(
     let empty: Vec<String> = Vec::new();
     Ok(match kind {
         Parsed::Explicit(e) => Parsed::Explicit(sd(e, vars, funcs, &empty, 0)?),
+        Parsed::Surface(e) => Parsed::Surface(sd(e, vars, funcs, &empty, 0)?),
         Parsed::Point(x, y) => Parsed::Point(
             sd(x, vars, funcs, &empty, 0)?,
             sd(y, vars, funcs, &empty, 0)?,
@@ -3285,6 +3303,27 @@ mod tests {
         bad("[(1, 2, 3)]");
         bad("[(x, 2)]");
         bad("[(1, 2)] {x > 0}");
+    }
+
+    #[test]
+    fn m6_surface_forms() {
+        // `z = f(x, y)` parses as an isometric 3D surface.
+        let Parsed::Surface(e) = curve("z = x^2 + y^2") else {
+            panic!("expected Surface")
+        };
+        // Constant surfaces (horizontal planes) are fine.
+        assert!(matches!(curve("z=5"), Parsed::Surface(_)));
+        // `y` is a surface variable here (elsewhere it stays reserved).
+        assert!((eval2(&e, 1.0, 2.0) - 5.0).abs() < 1e-12);
+        // Slider parameters are collected for the sidebar.
+        assert_eq!(
+            param_names(&curve("z = a*x^2 + b*y")),
+            vec!["a", "b"]
+        );
+        // Surfaces don't take restrictions.
+        assert!(parse_curve("z = x^2 {x >= 0}").is_err());
+        // A bare `y = ...` stays an explicit curve, not a surface.
+        assert!(matches!(curve("y = x^2"), Parsed::Explicit(_)));
     }
 
     // ---- M4: data lists, regression, slider parameters -----------------

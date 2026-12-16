@@ -564,6 +564,7 @@ pub fn compact_curve(parsed: &Parsed, fallback: &str) -> Vec<String> {
 fn curve_lines_ops(parsed: &Parsed, fallback: &str, stack_ops: bool) -> Vec<String> {
     match parsed {
         Parsed::Explicit(e) => expr_block_ops(e, stack_ops).lines,
+        Parsed::Surface(e) => hstack(&Blk::text("z ="), &expr_block_ops(e, stack_ops), " ").lines,
         Parsed::Polar(e) => hstack(&Blk::text("r ="), &expr_block_ops(e, stack_ops), " ").lines,
         Parsed::Point(x, y) => vec![format!("({}, {})", inline(x), inline(y))],
         Parsed::PointList(pts) => vec![format!(
@@ -608,6 +609,7 @@ fn curve_lines_ops(parsed: &Parsed, fallback: &str, stack_ops: bool) -> Vec<Stri
 pub fn inline_curve(parsed: &Parsed, fallback: &str) -> String {
     match parsed {
         Parsed::Explicit(e) => inline(e),
+        Parsed::Surface(e) => format!("z = {}", inline(e)),
         Parsed::Polar(e) => format!("r = {}", inline(e)),
         Parsed::Point(x, y) => format!("({}, {})", inline(x), inline(y)),
         Parsed::PointList(pts) => format!(
