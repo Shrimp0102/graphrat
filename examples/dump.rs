@@ -322,16 +322,18 @@ fn scenario_paper() -> (String, String) {
     )
 }
 
-/// The "surface" scenario: isometric 3D wireframe. `z = x² − y²` is
-/// sampled over the visible x/y domain and projected with z lifting —
+/// The "surface" scenario: isometric 3D wireframe. `z = sin(x)·cos(y)`
+/// is sampled over the visible x/y domain and projected with z lifting —
 /// one surface per plot, since each mesh fits the plot rect on its own.
+/// A bounded wave reads far better than a polynomial saddle, whose huge
+/// z range stretches the iso projection into speckle.
 fn scenario_surface() -> (String, String) {
     let mut app = App::empty();
-    app.add_expression("z = x^2 - y^2").expect("saddle");
+    app.add_expression("z = sin(x) * cos(y)").expect("wave");
     (
-        "surface — isometric 3D wireframe: saddle z = x² − y² over the visible x/y domain"
+        "surface — isometric 3D wireframe: wave z = sin(x)·cos(y) over the visible x/y domain"
             .to_string(),
-        render_ascii(&mut app),
+        render_ascii_size(&mut app, 130, 34),
     )
 }
 
