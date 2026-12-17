@@ -3074,10 +3074,18 @@ fn sd(
                 .map(|a| sd(a, vars, funcs, binds, depth))
                 .collect::<Result<_, _>>()?;
             if let Some((param, body)) = funcs.get(name.as_str()) {
-                if let Some(arg) = args2.first() {
-                    let inlined = sp(body, param, arg, binds);
-                    return sd(&inlined, vars, funcs, binds, d);
+                // User functions are defined with exactly one parameter
+                // (`name(param) = rhs`), so a call with any other arity is
+                // an error — never silently drop extra args or accept an
+                // empty call.
+                if args2.len() != 1 {
+                    return Err(ParseError {
+                        message: format!("function '{name}' takes 1 argument"),
+                        position: 0,
+                    });
                 }
+                let inlined = sp(body, param, &args2[0], binds);
+                return sd(&inlined, vars, funcs, binds, d);
             }
             // Not a user function: a call on a variable name reads as
             // multiplication — `g(x)` with `g = 9.8` is g*x, and
@@ -4520,6 +4528,27 @@ mod tests {
         let e = parse_expression("g(3) + g(x)").unwrap();
         let out = subst_defs(&e, &BTreeMap::new(), &funcs).unwrap();
         assert!((eval(&out, 2.0) - 13.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subst_defs_user_function_arity_is_validated() {
+        use std::collections::BTreeMap;
+        // g(x) = x^2 takes exactly one argument: g(3) = 9, while g(1, 2)
+        // and g() are arity errors — never silently dropped.
+        let mut funcs = BTreeMap::new();
+        funcs.insert(
+            "g".to_string(),
+            ("x".to_string(), parse_expression("x^2").unwrap()),
+        );
+        let ok = parse_expression("g(3)").unwrap();
+        let out = subst_defs(&ok, &BTreeMap::new(), &funcs).unwrap();
+        assert!((eval(&out, 0.0) - 9.0).abs() < 1e-9, "g(3) = 9");
+        let two = parse_expression("g(1, 2)").unwrap();
+        let err = subst_defs(&two, &BTreeMap::new(), &funcs).expect_err("arity error for g(1, 2)");
+        assert_eq!(err.message, "function 'g' takes 1 argument");
+        let none = parse_expression("g()").unwrap();
+        let err = subst_defs(&none, &BTreeMap::new(), &funcs).expect_err("arity error for g()");
+        assert_eq!(err.message, "function 'g' takes 1 argument");
     }
 
     #[test]

@@ -174,7 +174,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### default — sin(x), x², 1/x in the Desmos palette
 
 ```text
- graphrat v0.16.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│┼──────┼──────┼──────┼──⠈⣇───┼───10─⢸──────┼───⣸⠁──┼──────┼──────┼──────┼│
 │ ● x²                  ┃││      │      │      │   ⠸⡄  │      ⢸      │  ⢠⠇   │      │      │      ││
@@ -202,7 +202,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### trace — mouse click near the sin(x) peak snaps to the curve, shows (x, y)
 
 ```text
- graphrat v0.16.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│┼──────┼──────┼──────┼──⠈⣇───┼───10─┼──────┼───⣸⠁──┼──────┼──────┼──────┼│
 │ ● x²                  ┃││      │      │      │   ⠸⡄  │      │      │  ⢀⠇   │      │      │      ││
@@ -230,35 +230,35 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### help — key + mouse help overlay
 
 ```text
- graphrat v0.16.0  ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
+ graphrat v0.16.1  ╭────────────────────── graphrat help ───────────────────────╮   y [-10.0, 10.0]
 ╭ Expressions · 3 ─│────╮╭──────────────────────────────────────────────────────│──────────────────╮
 │ ● sin(x)         │ Navigation──┼──────┼──────┼──⠈⣇───┼───10─⢸──────┼───⣸⠁──┼──│───┼──────┼──────┼│
 │ ● x²             │  Arrows pan · +/- zoom · g reset view    ⢸      │  ⢠⠇   │  │   │      │      ││
 │ ● 1/x            │  Tab select · i add · e edit selected──8─⠸⡄─────┼──⡜────┼──│───┼──────┼──────┼│
-│ + Add Expression │  while typing: ←→ caret · ↑↓ history · Tab templates    │  │   │      │      ││
-│                  │  v hide/show · d delete · h help · l library────┼⢠⠇─────┼──│───┼──────┼──────┼│
-│                  │  q / Esc quit      │      │      ⢹⡀      │⡇     ⢀⡏      │  │   │      │      ││
-│                  │    ┃│┼──────┼──────┼──────┼───────⢳⡀───4─┼⢱────⢀⡞───────┼──│───┼──────┼──────┼│
-│                  │ Mouse│      │      │      │       │⠳⡄    │⠸⡄  ⢠⠞│       │  │   │      │      ││
-│                  │  hover traces · click pins/selects · wheel zooms┼───────┼──│───┼──────┼──────┼│
-│                  │  drag pans · sidebar clicks select · re-click edits◆⠤⠤⠤⠤⣄⣀⣀│⣀⣀⣀⣀⣀◆⣀⣀⣀⣀▴⣀⣀⣀⣀◆⣀⣀│
-│                  │  click ● toggles visibility · drag ┃ resizes panels─◇⠙⠲⠤⣄⣀⣀│⣀⡤⠴⠚◇─────┼────◇⠙⠶│
-│                  │    ┃│-10    -8     -6     -4      -2 ⠈⠙0 │      2       4 ▾│   6      8      ││
-│                  │ Expressions─┼──────┼──────┼───────┼───-2⡆┼──────┼───────┼──│───┼──────┼──────┼│
-│                  │  y = f(x):  x^2, sin(x), 1/(x-2)  │     ⢇│      │       │  │   │      │      ││
-│                  │  point (a, b):  (2, 3), (pi, e)───┼───-4⢸┼──────┼───────┼──│───┼──────┼──────┼│
-│                  │  polar r = f(theta):  r=cos(2theta)     ⢸│      │       │  │   │      │      ││
-│                  │  parametric:  (cos(t), sin(t))────┼───-6⢸┼──────┼───────┼──│───┼──────┼──────┼│
-│                  │  surface z = f(x, y):  z=x^2+y^2 → isometric wireframe  │  │   │      │      ││
-│                  │  implicit:  x^2+y^2=1  ·  y>x^2 shades-8─⡇──────┼───────┼──│───┼──────┼──────┼│
-│                  │  restrict:  x^2 {x>=0}  ·  piecewise {x<0:-x, x}┼───────┼──│───┼──────┼──────┼│
-╰──────────────────│  funcs sin cos tan exp ln sqrt abs ...─────────────────────│──────────────────╯
+│ + Add Expression │  Shift+J/K move selected curve up/down   │⡇     │ ⣸⠁    │  │   │      │      ││
+│                  │  while typing: ←→ caret · ↑↓ history · Tab templates────┼──│───┼──────┼──────┼│
+│                  │  v hide/show · d delete · h help · l library    ⢀⡏      │  │   │      │      ││
+│                  │  q / Esc quit──────┼──────┼───────⢳⡀───4─┼⢱────⢀⡞───────┼──│───┼──────┼──────┼│
+│                  │    ┃││      │      │      │       │⠳⡄    │⠸⡄  ⢠⠞│       │  │   │      │      ││
+│                  │ Mouse┼──────┼──────┼──────┼───────┼─⠙⣆─2─┼─⠹⣄⡀⠋─┼───────┼──│───┼──────┼──────┼│
+│                  │  hover traces · click pins/selects · wheel zooms⠲⠤⠤◆⠤⠤⠤⠤⣄⣀⣀│⣀⣀⣀⣀⣀◆⣀⣀⣀⣀▴⣀⣀⣀⣀◆⣀⣀│
+│                  │  drag pans · sidebar clicks select · re-click edits─◇⠙⠲⠤⣄⣀⣀│⣀⡤⠴⠚◇─────┼────◇⠙⠶│
+│                  │  click ● toggles visibility · drag ┃ resizes panels     4 ▾│   6      8      ││
+│                  │    ┃│┼──────┼──────┼──────┼───────┼───-2⡆┼──────┼───────┼──│───┼──────┼──────┼│
+│                  │ Expressions │      │      │       │     ⢇│      │       │  │   │      │      ││
+│                  │  y = f(x):  x^2, sin(x), 1/(x-2)──┼───-4⢸┼──────┼───────┼──│───┼──────┼──────┼│
+│                  │  point (a, b):  (2, 3), (pi, e)   │     ⢸│      │       │  │   │      │      ││
+│                  │  polar r = f(theta):  r=cos(2theta)───-6⢸┼──────┼───────┼──│───┼──────┼──────┼│
+│                  │  parametric:  (cos(t), sin(t))    │     ⠈⡆      │       │  │   │      │      ││
+│                  │  surface z = f(x, y):  z=x^2+y^2 → isometric wireframe──┼──│───┼──────┼──────┼│
+│                  │  implicit:  x^2+y^2=1  ·  y>x^2 shades10─⡇──────┼───────┼──│───┼──────┼──────┼│
+╰──────────────────│  restrict:  x^2 {x>=0}  ·  piecewise {x<0:-x, x}───────────│──────────────────╯
  i add · e edit · v╰───────────────── ↑↓ scroll · h/Esc close ──────────────────╯trace · wheel zoom
 ```
 ### wide — fills a larger terminal: header bar, sidebar, status bar
 
 ```text
- graphrat v0.16.0                                                                                     rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                                                                     rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 4 ────────────────╮╭───────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)                        ┃│┼─────────┼─────────┼─────────┼────⢧─────┼──────10─┼⡇────────┼─────⡼⡏───┼─────────┼─────────┼─────────┼│
 │ ● x²                            ┃││         │         │         │    ⠸⡄    │         │⡇        │    ⢠⢰⠁   │         │         │         ││
@@ -298,7 +298,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m2 — parametric circle, polar cardioid, point (2, 3)
 
 ```text
- graphrat v0.16.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● (cos(t), sin(t))    ┃│┼──────┼──────┼──────┼───────┼───10─┼──────┼───────┼──────┼──────┼──────┼│
 │ ● r = 1 + sin(θ)      ┃││      │      │      │       │      │      │       │      │      │      ││
@@ -326,7 +326,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m3 — implicit circle, shaded inequality (dashed boundary), line with a hole at (2, 4)
 
 ```text
- graphrat v0.16.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● x^2+y^2=1           ┃│┼──────┼──────┼──────┼─⠘⡆░░░░░░░░10░░░░░░░░░░░░░░──┼──────┼───⣠⠴⠚⠉──────┼│
 │ ● y > x² − 2          ┃││      │      │      │  ⠁░░░░░░░░░░░░░░░░░░░░░░░⡆  │      ⣀⡤⠖⠋⠁  │      ││
@@ -354,7 +354,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m4 — data list ●, least-squares fit y~mx+b, slider parabola 0.5x²-2 with root markers ◇
 
 ```text
- graphrat v0.16.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● [1, 2, 7, 10]       ┃│┼──────┼──────┼───⠘⡄─┼───────┼───10─┼──────┼──────⡴⠃─⢠⠇───┼──────┼──────┼│
 │ ● y~mx+b              ┃││      │      │    ⢹⡀│       │      │      │     ⡼⠁│⢀⡏    │      │      ││
@@ -382,7 +382,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### m6 — sin(x), its derivative d/dx sin(x) = cos(x), and its accumulation int(sin(x), x, 0, x) = 1-cos(x)
 
 ```text
- graphrat v0.16.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 3 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│┼──────┼──────┼──────┼───────┼───10─┼──────┼───────┼──────┼──────┼──────┼│
 │ ● d/dx sin(x)         ┃││      │      │      │       │      │      │       │      │      │      ││
@@ -410,7 +410,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### paper — stacked fractions; constants show = value, not plotted
 
 ```text
- graphrat v0.16.0                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                             rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 4 ──────╮╭─────────────────────────────────────────────────────────────────────────╮
 │ ● sin(x)              ┃│┼──────┼──────┼──────┼───────┼───10─┼──────┼───⠙⣄──┼─────⣀⡤⠴⠚⠉⠁──┼──────┼│
 │ ● (x² + 1)/(x − 2)    ┃││      │      │      │       │      │      │    ⠈⠙⠒▾⠴⠒⠒⠋⠉⠁│      │      ││
@@ -438,7 +438,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 ### surface — isometric 3D wireframe: wave z = sin(x)·cos(y) over the visible x/y domain
 
 ```text
- graphrat v0.16.0                                                                           rad x [-10.0, 10.0]   y [-10.0, 10.0]
+ graphrat v0.16.1                                                                           rad x [-10.0, 10.0]   y [-10.0, 10.0]
 ╭ Expressions · 1 ─────────────╮╭────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ ● z = sin(x)·cos(y)          ┃│┼────────┼─────────┼────────┼─────────┼──────10─······───┼─────────┼────────┼─────────┼────────┼│
 │ + Add Expression             ┃││        │         │        │         │   ······· ······ │         │        │         │        ││
@@ -483,6 +483,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | `v` | toggle selected curve visibility |
 | `d` | delete last curve |
 | `Tab` / `Shift-Tab` | cycle selected curve |
+| `Shift+J` / `Shift+K` | move selected curve down / up (draw order, shading stack) |
 | `Enter` | commit input |
 | (while typing) | dark-gray ghost preview of the expression paints into the plot |
 | `Tab` (while typing) | expand `sum`/`prod`/`int` into a slot template; walk slots |

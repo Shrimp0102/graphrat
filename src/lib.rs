@@ -1615,6 +1615,36 @@ impl App {
         }
     }
 
+    /// Move the selected curve one slot down (`forward = true`, Shift+J) or
+    /// up (Shift+K) in the expression list — changing draw order, the
+    /// inequality shading stack, and palette slots. The selection follows
+    /// the curve. Returns `false` without touching anything when there is
+    /// nothing to reorder (fewer than two curves, or already at the edge).
+    pub fn move_selected(&mut self, forward: bool) -> bool {
+        if self.curves.len() < 2 {
+            return false;
+        }
+        let idx = self.selected.min(self.curves.len() - 1);
+        let (target, note) = if forward {
+            if idx + 1 >= self.curves.len() {
+                return false;
+            }
+            (idx + 1, "moved curve down")
+        } else {
+            if idx == 0 {
+                return false;
+            }
+            (idx - 1, "moved curve up")
+        };
+        self.push_undo();
+        self.curves.swap(idx, target);
+        self.selected = target;
+        self.trace = None;
+        self.pinned_points.clear();
+        self.status_note = Some(note.to_string());
+        true
+    }
+
     /// Replace the expression of the curve at `idx` (keeps color and slot).
     pub fn replace_expression(&mut self, idx: usize, input: &str) -> Result<(), String> {
         // Same pipeline as add_expression: resolve user definitions first,
@@ -1945,6 +1975,18 @@ impl App {
                         (cur + len - 1) % len
                     };
                 }
+                Action::Continue
+            }
+            // Curve reorder: Shift+J / Shift+K move the selected curve down
+            // / up in the list (draw order, shading stack, palette slots).
+            // Uppercase keeps the lowercase j/k free for future actions and
+            // away from help-modal scrolling.
+            (_, KeyCode::Char('J')) => {
+                self.move_selected(true);
+                Action::Continue
+            }
+            (_, KeyCode::Char('K')) => {
+                self.move_selected(false);
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('h')) => {
@@ -6471,10 +6513,11 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 52 rows: fits the M5 session/export keys, the M6 Calculus section,
+    // 53 rows: fits the M5 session/export keys, the M6 Calculus section,
     // the Definitions section, the stretch undo/export keys, the M6 macro
-    // line and the M6 surface form without clipping (content is 52 rows).
-    let height = area.height.min(52);
+    // line, the M6 surface form and the curve-reorder keys without
+    // clipping (content is 53 rows).
+    let height = area.height.min(53);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -6508,6 +6551,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         section(" Navigation"),
         item("  Arrows pan · +/- zoom · g reset view"),
         item("  Tab select · i add · e edit selected"),
+        item("  Shift+J/K move selected curve up/down"),
         item("  while typing: ←→ caret · ↑↓ history · Tab templates"),
         item("  v hide/show · d delete · h help · l library"),
         item("  q / Esc quit"),
@@ -10283,8 +10327,9 @@ unknown = 42
             help_visible: true,
             ..App::default()
         };
-        // 54 rows: the help card content is 52 rows (M6 added the surface
-        // form), so the window must cover it for the bottom sections.
+        // 54 rows: the help card content is 53 rows (the curve-reorder
+        // keys were added since M6), so the window must cover it for the
+        // bottom sections.
         let buf = render_to_buffer(&mut app, 80, 54);
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("Analysis"), "analysis section rendered");
@@ -10716,6 +10761,52 @@ unknown = 42
         app.handle_key(ctrl_y);
         assert_eq!(app.curves.len(), 2, "Ctrl+Y also redoes");
         assert_eq!(app.curves[1].input, "cos(x)");
+    }
+
+    #[test]
+    fn shift_jk_reorders_selected_curve() {
+        let mut app = App::empty();
+        app.add_expression("x").expect("add x");
+        app.add_expression("x^2").expect("add x^2");
+        app.add_expression("x^3").expect("add x^3");
+        app.selected = 1; // x^2
+
+        // Shift+K moves x^2 up to slot 0; the selection follows it.
+        app.handle_key(key(KeyCode::Char('K')));
+        assert_eq!(app.curves[0].input, "x^2");
+        assert_eq!(app.curves[1].input, "x");
+        assert_eq!(app.curves[2].input, "x^3");
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.status_note.as_deref(), Some("moved curve up"));
+
+        // Shift+J moves it back down to slot 1.
+        app.handle_key(key(KeyCode::Char('J')));
+        assert_eq!(app.curves[0].input, "x");
+        assert_eq!(app.curves[1].input, "x^2");
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.status_note.as_deref(), Some("moved curve down"));
+
+        // Undo reverts the last reorder (the Shift+J) cleanly.
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.curves[0].input, "x^2", "undo restores the prior order");
+        assert_eq!(app.curves[1].input, "x");
+        assert_eq!(app.selected, 0, "selection follows the restored state");
+
+        // Edges: no movement past index 0 or len - 1, no panic.
+        app.selected = 0;
+        assert!(!app.move_selected(false), "already at the top");
+        assert_eq!(app.selected, 0);
+        app.selected = app.curves.len() - 1;
+        assert!(!app.move_selected(true), "already at the bottom");
+        assert_eq!(app.selected, app.curves.len() - 1);
+
+        // Fewer than two curves: nothing to reorder.
+        let mut solo = App::empty();
+        solo.add_expression("x").expect("add x");
+        assert!(!solo.move_selected(true));
+        assert!(!solo.move_selected(false));
+        let mut none = App::empty();
+        assert!(!none.move_selected(true));
     }
 
     #[test]
@@ -11478,8 +11569,8 @@ unknown = 42
 
     #[test]
     fn help_modal_scrolls_on_short_terminal() {
-        // Part B: on an 80×20 terminal the 44-line help body overflows;
-        // Down scrolls it so the tail ("Session", line 43 of 52) becomes
+        // Part B: on an 80×20 terminal the 53-line help body overflows;
+        // Down scrolls it so the tail ("Session", line 44 of 53) becomes
         // visible.
         let mut app = App::empty();
         app.handle_key(key(KeyCode::Char('h')));
