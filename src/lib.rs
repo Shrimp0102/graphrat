@@ -794,6 +794,15 @@ pub struct App {
     /// `Shift+E`: residual overlay for regression curves — plot
     /// `(x_i, y_i - y_hat(x_i))` for the visible fit.
     pub show_residuals: bool,
+    /// Surface rotation (radians) for `Parsed::Surface` curves:
+    /// `surface_yaw` spins the surface in the xy-plane (Alt+Left/Right),
+    /// `surface_pitch` tilts z toward/away from the viewer (Alt+Up/Down,
+    /// clamped to ±[`SURFACE_PITCH_LIMIT`]). Both default to 0.0 (the
+    /// classic isometric view) and `g` resets them; their raw bits are
+    /// part of [`PlotCacheKey`], so a rotation step rebuilds the cached
+    /// canvas exactly once instead of every frame.
+    pub surface_yaw: f64,
+    pub surface_pitch: f64,
     /// True while `trace` sits on a snapped key point (root, extremum,
     /// intersection); a left click there pins its coordinate callout.
     pub trace_is_key: bool,
@@ -1114,6 +1123,8 @@ impl App {
             sidebar_visible: true,
             markers_ascii: false,
             show_residuals: false,
+            surface_yaw: 0.0,
+            surface_pitch: 0.0,
             trace_is_key: false,
             pinned_points: Vec::new(),
             cursor_cell: None,
@@ -2418,8 +2429,42 @@ impl App {
                 self.library_sel = 0;
                 Action::Continue
             }
+            // 3D surface rotation (Alt+arrows): yaw spins the surface in
+            // the xy-plane, pitch tilts z toward/away from the viewer.
+            // Ignored while the help modal is open (it owns the screen);
+            // input mode and the library overlay already routed their
+            // keys away before the main match.
+            (KeyModifiers::ALT, KeyCode::Left) => {
+                if !self.help_visible {
+                    self.surface_yaw -= SURFACE_ROTATION_STEP;
+                }
+                Action::Continue
+            }
+            (KeyModifiers::ALT, KeyCode::Right) => {
+                if !self.help_visible {
+                    self.surface_yaw += SURFACE_ROTATION_STEP;
+                }
+                Action::Continue
+            }
+            (KeyModifiers::ALT, KeyCode::Up) => {
+                if !self.help_visible {
+                    self.surface_pitch = (self.surface_pitch + SURFACE_ROTATION_STEP)
+                        .clamp(-SURFACE_PITCH_LIMIT, SURFACE_PITCH_LIMIT);
+                }
+                Action::Continue
+            }
+            (KeyModifiers::ALT, KeyCode::Down) => {
+                if !self.help_visible {
+                    self.surface_pitch = (self.surface_pitch - SURFACE_ROTATION_STEP)
+                        .clamp(-SURFACE_PITCH_LIMIT, SURFACE_PITCH_LIMIT);
+                }
+                Action::Continue
+            }
             (KeyModifiers::NONE, KeyCode::Char('g')) => {
                 self.viewport.reset();
+                // Surface rotation returns to the classic iso view too.
+                self.surface_yaw = 0.0;
+                self.surface_pitch = 0.0;
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('f')) => {
@@ -3944,9 +3989,10 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
                 *last = format!("{last} = {}", fmt_num(v));
             }
         }
-        // M4 regression readouts: R² gets its own line first so it is
-        // never truncated on narrow 80-col terminals, then one compact
-        // line per fitted coefficient.
+        // M4 regression readouts: bracketed stat pills — R² gets its own
+        // line first so it is never truncated on narrow 80-col terminals,
+        // then one compact pill per fitted coefficient. The brackets make
+        // the stats stand out from slider bars at a glance.
         if let parser::Parsed::Regression(_) = curve_parts(&curve.kind).0 {
             if let Some((_, fit)) = &curve.fit_cache {
                 let r2_str = if fit.r2.is_finite() {
@@ -3954,9 +4000,9 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
                 } else {
                     "—".to_string()
                 };
-                lines.push(format!("R² = {r2_str}"));
+                lines.push(format!("[R² = {r2_str}]"));
                 for (name, val) in &fit.params {
-                    lines.push(format!("{name} = {}", fmt_num(*val)));
+                    lines.push(format!("[{name} = {}]", fmt_num(*val)));
                 }
             }
         }
@@ -4130,6 +4176,18 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             Line::from(" ▼ ")
                 .right_aligned()
                 .style(Style::default().fg(DIM_TEXT)),
+        );
+    }
+    // Macro recording state stays visible on the border even when the list
+    // is wide or scrolled: REC in error red, left-aligned on the bottom
+    // border (the ▼ scroll marker keeps the right side).
+    if app.macro_recording {
+        block = block.title_bottom(
+            Line::from(" ● REC ").style(
+                Style::default()
+                    .fg(ERROR_COLOR)
+                    .add_modifier(Modifier::BOLD),
+            ),
         );
     }
     frame.render_widget(block, area);
@@ -4342,6 +4400,11 @@ struct PlotCacheKey {
     markers_ascii: bool,
     angle_mode: parser::AngleMode,
     show_residuals: bool,
+    /// Surface rotation angles as raw f64 bits — rotating a `Surface` curve
+    /// re-projects every mesh cell, so the key must capture them. Non-surface
+    /// plots never touch these fields, so their hit rate is unaffected.
+    surface_yaw: u64,
+    surface_pitch: u64,
     /// Fast (coarse) evaluation was active for the cached frame — a
     /// precision flip must not blit coarse layers into idle frames or the
     /// other way around.
@@ -4368,6 +4431,10 @@ struct PlotCache {
 /// Snapshot of everything the static plot canvas layers depend on. See
 /// [`PlotCacheKey`] for what is deliberately left out.
 fn plot_cache_key(app: &App, inner: Rect) -> PlotCacheKey {
+    let has_surface = app
+        .curves
+        .iter()
+        .any(|c| matches!(c.kind, parser::Parsed::Surface(_)));
     PlotCacheKey {
         inner,
         vp_bits: [
@@ -4382,6 +4449,20 @@ fn plot_cache_key(app: &App, inner: Rect) -> PlotCacheKey {
         markers_ascii: app.markers_ascii,
         angle_mode: app.angle_mode,
         show_residuals: app.show_residuals,
+        // Surface rotation bits only affect pixels when a Surface curve is
+        // on the list; gating them keeps non-surface plots' hit rate fully
+        // intact even if Alt+arrows are pressed (the rotation is a no-op
+        // for 2D plots).
+        surface_yaw: if has_surface {
+            app.surface_yaw.to_bits()
+        } else {
+            0
+        },
+        surface_pitch: if has_surface {
+            app.surface_pitch.to_bits()
+        } else {
+            0
+        },
         fast_eval: app.interactive_precision(),
         curves: app
             .curves
@@ -5512,6 +5593,19 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
 fn draw_grid(buf: &mut Buffer, inner: Rect, vp: &Viewport) {
     let grid = Style::default().fg(GRID_COLOR);
     let axis = Style::default().fg(AXIS_COLOR);
+    // Log-axis minor subdivisions (Desmos-style structure): when the
+    // visible exponent span is narrow (≤ 6 decades), each decade gets
+    // faint minor lines at 2·10^k … 9·10^k so log scales read as
+    // structured rather than empty. Wide spans skip them to stay clean.
+    // The minor pass runs before the major pass, so major glyphs
+    // overwrite at crossings and keep the majors crisp.
+    const MINOR_DECADE_SPAN: f64 = 6.0;
+    if vp.log_x() && vp.x_span() <= MINOR_DECADE_SPAN {
+        draw_log_minor_x(buf, inner, vp, grid);
+    }
+    if vp.log_y() && vp.y_span() <= MINOR_DECADE_SPAN {
+        draw_log_minor_y(buf, inner, vp, grid);
+    }
     if vp.log_x() {
         let step = log_grid_step(vp.x_span());
         let mut gx = (vp.x_min / step).ceil() * step;
@@ -5586,6 +5680,48 @@ fn draw_grid(buf: &mut Buffer, inner: Rect, vp: &Viewport) {
                 }
             }
             gy += step_y;
+        }
+    }
+}
+
+/// Faint minor decade subdivisions on a log x axis (Desmos-style
+/// structure): vertical '┆' at exponents `k + log10(m)`, `m` in 2..=9,
+/// restricted to the visible span. Runs before the major pass, so major
+/// glyphs overwrite them at crossings and stay crisp.
+fn draw_log_minor_x(buf: &mut Buffer, inner: Rect, vp: &Viewport, style: Style) {
+    for k in (vp.x_min.floor() as i64)..=(vp.x_max.ceil() as i64) {
+        for m in 2..=9 {
+            let e = k as f64 + (m as f64).log10();
+            if e < vp.x_min || e > vp.x_max {
+                continue;
+            }
+            let col = vp.world_to_cell_x(inner, vp.plot_to_world_x(e));
+            for row in inner.y..inner.y + inner.height {
+                if let Some(cell) = buf.cell_mut((inner.x + col, row)) {
+                    cell.set_char('┆');
+                    paint_cell(cell, style);
+                }
+            }
+        }
+    }
+}
+
+/// Horizontal counterpart of [`draw_log_minor_x`]: '┈' at exponents
+/// `k + log10(m)` on a log y axis.
+fn draw_log_minor_y(buf: &mut Buffer, inner: Rect, vp: &Viewport, style: Style) {
+    for k in (vp.y_min.floor() as i64)..=(vp.y_max.ceil() as i64) {
+        for m in 2..=9 {
+            let e = k as f64 + (m as f64).log10();
+            if e < vp.y_min || e > vp.y_max {
+                continue;
+            }
+            let row = vp.world_to_cell_y(inner, vp.plot_to_world_y(e));
+            for col in inner.x..inner.x + inner.width {
+                if let Some(cell) = buf.cell_mut((col, inner.y + row)) {
+                    cell.set_char('┈');
+                    paint_cell(cell, style);
+                }
+            }
         }
     }
 }
@@ -5687,18 +5823,101 @@ fn rasterize_series(
     }
 }
 
-/// Projected mesh rows plus its bounding box `(umin, vmin, umax, vmax)`.
-type SurfaceMesh = (Vec<Vec<(f64, f64)>>, (f64, f64, f64, f64));
+/// Projected mesh rows (each point `(u, v, t)`: projected coordinates plus
+/// the sample's normalized height) plus its bounding box
+/// `(umin, vmin, umax, vmax)`.
+type SurfaceMesh = (Vec<Vec<(f64, f64, f64)>>, (f64, f64, f64, f64));
+
+/// Radians per Alt+arrow keypress when rotating a 3D surface.
+const SURFACE_ROTATION_STEP: f64 = 0.15;
+/// Pitch clamp (radians): past ±1.2 the surface tilts beyond edge-on and
+/// the iso projection stops reading as a surface.
+const SURFACE_PITCH_LIMIT: f64 = 1.2;
+
+/// Catppuccin Mocha accent stops for the surface height ramp, sampled low
+/// → high: blue → teal → peach → red.
+const SURFACE_RAMP: [(f64, [u8; 3]); 4] = [
+    (0.0, [137, 180, 250]),       // blue  #89b4fa
+    (1.0 / 3.0, [148, 226, 213]), // teal  #94e2d5
+    (2.0 / 3.0, [250, 179, 135]), // peach #fab387
+    (1.0, [243, 139, 168]),       // red   #f38ba8
+];
+
+/// Smooth height gradient for surface shading: piecewise-linear RGB
+/// interpolation across [`SURFACE_RAMP`], `t` clamped to [0, 1].
+fn surface_height_color(t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    for w in SURFACE_RAMP.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+            let mix =
+                |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * f).round() as u8;
+            return Color::Rgb(mix(c0[0], c1[0]), mix(c0[1], c1[1]), mix(c0[2], c1[2]));
+        }
+    }
+    Color::Rgb(243, 139, 168) // unreachable: the last stop covers t == 1.0
+}
+
+/// Surface stroke glyph by normalized height: denser dots read as higher
+/// elevation (∙ low → • mid → ● high). ASCII mode keeps the light middle
+/// dot, which every font has.
+fn surface_glyph(t: f64, ascii: bool) -> char {
+    if ascii {
+        '·'
+    } else if t < 1.0 / 3.0 {
+        '∙'
+    } else if t < 2.0 / 3.0 {
+        '•'
+    } else {
+        '●'
+    }
+}
 
 /// M6 isometric surface mesh: sample `z = f(x, y)` on an `(nx+1) x (ny+1)`
-/// grid spanning the viewport's x/y domain and project isometrically —
-/// `u = (x - y) cos30°`, `v = (x + y)/2 - z` (v grows downward, z lifts).
-/// Undefined samples stay NaN and split the grid lines. Returns the mesh
-/// lines (constant-y rows first, then constant-x columns) plus the bounding
-/// box of the finite projections.
-fn surface_mesh(expr: &parser::Expr, vp: &Viewport, nx: usize, ny: usize) -> SurfaceMesh {
+/// grid spanning the viewport's x/y domain, spin the samples around the
+/// domain center by `yaw` (Alt+Left/Right), tilt them toward the viewer by
+/// `pitch` (Alt+Up/Down), then project isometrically —
+/// `u = (x' - y') cos30°`, `v = (x' + y')/2 - z'` (v grows downward, z
+/// lifts). Each projected point carries its normalized height
+/// `t = (z - z_min) / (z_max - z_min)` in [0, 1] (0.5 when the surface is
+/// flat) for the color/glyph ramp. Undefined samples stay NaN and split
+/// the grid lines. Returns the mesh lines (constant-y rows first, then
+/// constant-x columns) plus the bounding box of the finite projections.
+fn surface_mesh(
+    expr: &parser::Expr,
+    vp: &Viewport,
+    nx: usize,
+    ny: usize,
+    yaw: f64,
+    pitch: f64,
+) -> SurfaceMesh {
     const COS30: f64 = 0.8660254037844387; // cos(30°) = sqrt(3)/2
-    let mut proj = vec![(f64::NAN, f64::NAN); (nx + 1) * (ny + 1)];
+    let n = (nx + 1) * (ny + 1);
+    let cx = (vp.x_min + vp.x_max) / 2.0;
+    let cy = (vp.y_min + vp.y_max) / 2.0;
+    // Sample z first: the height ramp normalizes against the full z range,
+    // which is only known once every sample is evaluated.
+    let mut zs = vec![f64::NAN; n];
+    let mut zmin = f64::INFINITY;
+    let mut zmax = f64::NEG_INFINITY;
+    for j in 0..=ny {
+        let y = vp.y_min + vp.y_span() * (j as f64) / (ny as f64);
+        for i in 0..=nx {
+            let x = vp.x_min + vp.x_span() * (i as f64) / (nx as f64);
+            let z = parser::eval2(expr, x, y);
+            if z.is_finite() {
+                zs[j * (nx + 1) + i] = z;
+                zmin = zmin.min(z);
+                zmax = zmax.max(z);
+            }
+        }
+    }
+    let zspan = zmax - zmin;
+    let (cos_yaw, sin_yaw) = (yaw.cos(), yaw.sin());
+    let (cos_pitch, sin_pitch) = (pitch.cos(), pitch.sin());
+    let mut proj = vec![(f64::NAN, f64::NAN, f64::NAN); n];
     let mut umin = f64::INFINITY;
     let mut vmin = f64::INFINITY;
     let mut umax = f64::NEG_INFINITY;
@@ -5706,20 +5925,30 @@ fn surface_mesh(expr: &parser::Expr, vp: &Viewport, nx: usize, ny: usize) -> Sur
     for j in 0..=ny {
         let y = vp.y_min + vp.y_span() * (j as f64) / (ny as f64);
         for i in 0..=nx {
-            let x = vp.x_min + vp.x_span() * (i as f64) / (nx as f64);
-            let z = parser::eval2(expr, x, y);
-            if z.is_finite() {
-                let u = (x - y) * COS30;
-                let v = (x + y) * 0.5 - z;
-                proj[j * (nx + 1) + i] = (u, v);
-                umin = umin.min(u);
-                umax = umax.max(u);
-                vmin = vmin.min(v);
-                vmax = vmax.max(v);
+            let z = zs[j * (nx + 1) + i];
+            if !z.is_finite() {
+                continue;
             }
+            let x = vp.x_min + vp.x_span() * (i as f64) / (nx as f64);
+            // Yaw: spin the sample around the domain center in the xy-plane.
+            let dx = x - cx;
+            let dy = y - cy;
+            let rx = dx * cos_yaw - dy * sin_yaw;
+            let ry = dx * sin_yaw + dy * cos_yaw;
+            // Pitch: tilt around the screen-horizontal axis, mixing y and z.
+            let ry2 = ry * cos_pitch - z * sin_pitch;
+            let z2 = ry * sin_pitch + z * cos_pitch;
+            let u = (rx - ry2) * COS30;
+            let v = (rx + ry2) * 0.5 - z2;
+            let t = if zspan > 0.0 { (z - zmin) / zspan } else { 0.5 };
+            proj[j * (nx + 1) + i] = (u, v, t);
+            umin = umin.min(u);
+            umax = umax.max(u);
+            vmin = vmin.min(v);
+            vmax = vmax.max(v);
         }
     }
-    let mut grid: Vec<Vec<(f64, f64)>> = Vec::with_capacity(nx + ny + 2);
+    let mut grid: Vec<Vec<(f64, f64, f64)>> = Vec::with_capacity(nx + ny + 2);
     for j in 0..=ny {
         grid.push((0..=nx).map(|i| proj[j * (nx + 1) + i]).collect());
     }
@@ -5906,7 +6135,8 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                 }
                 let nx = (w / 3).clamp(12, 48);
                 let ny = (h / 5).clamp(8, 32);
-                let (lines, (umin, vmin, umax, vmax)) = surface_mesh(expr, vp, nx, ny);
+                let (lines, (umin, vmin, umax, vmax)) =
+                    surface_mesh(expr, vp, nx, ny, app.surface_yaw, app.surface_pitch);
                 let du = umax - umin;
                 let dv = vmax - vmin;
                 if !(du.is_finite() && dv.is_finite()) || du <= 0.0 || dv <= 0.0 {
@@ -5917,13 +6147,23 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                 // extreme z ranges still read clearly.
                 let su = (w as f64 - 1.0) / du;
                 let sv = (h as f64 - 1.0) / dv;
-                let style = Style::default().fg(curve.color).bg(app.theme.canvas());
+                // Height-shaded strokes: each segment's color and glyph
+                // density follow its midpoint's normalized height, so
+                // elevation reads through the Mocha blue → red ramp even
+                // without depth cues.
                 for line in &lines {
                     for pair in line.windows(2) {
-                        let [(u0, v0), (u1, v1)] = pair else { continue };
+                        let [(u0, v0, t0), (u1, v1, t1)] = pair else {
+                            continue;
+                        };
                         if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
                             continue; // hole in the surface splits the run
                         }
+                        let tmid = (t0 + t1) / 2.0;
+                        let style = Style::default()
+                            .fg(surface_height_color(tmid))
+                            .bg(app.theme.canvas());
+                        let glyph = surface_glyph(tmid, app.markers_ascii);
                         let c0 = (u0 - umin) * su;
                         let r0 = (v0 - vmin) * sv;
                         let c1 = (u1 - umin) * su;
@@ -5939,7 +6179,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                             if let Some(cell) =
                                 buf.cell_mut((inner.x + col as u16, inner.y + row as u16))
                             {
-                                cell.set_char('·');
+                                cell.set_char(glyph);
                                 paint_cell(cell, style);
                             }
                         }
@@ -6355,8 +6595,9 @@ fn dashed_points(
 /// Pass 1 of [`plot_curves`]: paint every visible inequality's shaded
 /// region before any curve or boundary is drawn, so fills never block
 /// curves (Desmos layering). Where two or more regions overlap the fill
-/// darkens one step (░ → ▒ → ▓), the way Desmos darkens stacked
-/// inequality shading. `Ne` has no side to fill — boundary only.
+/// darkens one step along its density ramp (non-ASCII: · → ░ → ▒ → ▓;
+/// ASCII mode keeps the 3-step ░ → ▒ → ▓), the way Desmos darkens
+/// stacked inequality shading. `Ne` has no side to fill — boundary only.
 fn shade_inequality_regions(buf: &mut Buffer, inner: Rect, app: &App) {
     let vp = &app.viewport;
     // Fills in list order; the last fill covering a cell sets its color.
@@ -6401,10 +6642,22 @@ fn shade_inequality_regions(buf: &mut Buffer, inner: Rect, app: &App) {
                 color = Some(*c);
             }
             let Some(color) = color else { continue };
-            let glyph = match depth {
-                1 => '░',
-                2 => '▒',
-                _ => '▓',
+            let glyph = if app.markers_ascii {
+                // ASCII-friendly terminals keep the classic 3-step ramp.
+                match depth {
+                    1 => '░',
+                    2 => '▒',
+                    _ => '▓',
+                }
+            } else {
+                // Richer 4-step density ramp: a light dot for the shallowest
+                // overlap, then ░ ▒ ▓ as fills stack.
+                match depth {
+                    1 => '·',
+                    2 => '░',
+                    3 => '▒',
+                    _ => '▓',
+                }
             };
             let style = Style::default().fg(color).add_modifier(Modifier::DIM);
             if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
@@ -7153,11 +7406,11 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 53 rows: fits the M5 session/export keys, the M6 Calculus section,
+    // 54 rows: fits the M5 session/export keys, the M6 Calculus section,
     // the Definitions section, the stretch undo/export keys, the M6 macro
-    // line, the M6 surface form and the curve-reorder keys without
-    // clipping (content is 53 rows).
-    let height = area.height.min(53);
+    // line, the M6 surface form, the curve-reorder keys and the surface
+    // rotation line without clipping (content is 54 rows).
+    let height = area.height.min(54);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -7190,6 +7443,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         Line::from(""),
         section(" Navigation"),
         item("  Arrows pan · +/- zoom · g reset view"),
+        item("  Alt+arrows rotate 3D surface (z = f(x, y))"),
         item("  Tab select · i add · e edit selected"),
         item("  Shift+J/K move selected curve up/down"),
         item("  while typing: ←→ caret · ↑↓ history · Tab templates"),
@@ -7617,7 +7871,8 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                 // (SVG pixels are square — no cell-aspect compensation.)
                 let nx = (w / 3).clamp(12, 48) as usize;
                 let ny = (h / 5).clamp(8, 32) as usize;
-                let (lines, (umin, vmin, umax, vmax)) = surface_mesh(expr, vp, nx, ny);
+                let (lines, (umin, vmin, umax, vmax)) =
+                    surface_mesh(expr, vp, nx, ny, app.surface_yaw, app.surface_pitch);
                 let du = umax - umin;
                 let dv = vmax - vmin;
                 if du.is_finite() && dv.is_finite() && du > 0.0 && dv > 0.0 {
@@ -7626,7 +7881,7 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                     for line in lines {
                         let pts: Vec<(f64, f64)> = line
                             .iter()
-                            .map(|&(u, v)| {
+                            .map(|&(u, v, _)| {
                                 if !(u.is_finite() && v.is_finite()) {
                                     return (f64::NAN, f64::NAN);
                                 }
@@ -8630,7 +8885,7 @@ mod tests {
         let parser::Parsed::Surface(expr) = parser::parse_curve("z = x^2 + y^2").unwrap() else {
             panic!("expected Surface")
         };
-        let (lines, (umin, vmin, umax, vmax)) = surface_mesh(&expr, &vp, 4, 4);
+        let (lines, (umin, vmin, umax, vmax)) = surface_mesh(&expr, &vp, 4, 4, 0.0, 0.0);
         assert_eq!(lines.len(), 10, "5 constant-y rows + 5 constant-x columns");
         let cos30 = 0.8660254037844387;
         // u = (x - y) cos30° spans [-2cos30°, 2cos30°] over the domain.
@@ -8646,7 +8901,7 @@ mod tests {
         else {
             panic!("expected Surface")
         };
-        let (holed, _) = surface_mesh(&holey, &vp, 4, 4);
+        let (holed, _) = surface_mesh(&holey, &vp, 4, 4, 0.0, 0.0);
         assert!(
             holed.iter().flatten().any(|p| p.0.is_nan()),
             "undefined sample leaves a hole"
@@ -8662,11 +8917,125 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.curves.len(), baseline + 1);
         let buf = render_to_buffer(&mut app, 100, 30);
-        let dots = buf.content().iter().filter(|c| c.symbol() == "·").count();
+        // Height-shaded wireframe: denser dots (∙ • ●) mark higher elevations.
+        let dots = buf
+            .content()
+            .iter()
+            .filter(|c| matches!(c.symbol(), "∙" | "•" | "●"))
+            .count();
         assert!(dots > 0, "surface wireframe painted");
         // SVG export: the wireframe becomes world-space polylines.
         let scene = build_scene(&app, 800, 600);
         assert!(!scene.runs.is_empty(), "surface exported as runs");
+    }
+
+    #[test]
+    fn surface_rotation_keys_and_cache_invalidation() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("z = x^2 + y^2").expect("add surface");
+        let _buf = render_to_buffer(&mut app, 60, 20);
+        let cold = app.plot_cache_rebuilds;
+        assert_eq!(cold, 1);
+
+        // Alt+Right / Alt+Left step yaw by ±0.15 rad...
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert!((app.surface_yaw - 0.15).abs() < 1e-12);
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert!(app.surface_yaw.abs() < 1e-12);
+        // ...and pitch clamps at ±1.2 rad.
+        for _ in 0..12 {
+            app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        }
+        assert!(
+            (app.surface_pitch - 1.2).abs() < 1e-9,
+            "pitch clamps at +1.2, got {}",
+            app.surface_pitch
+        );
+        for _ in 0..20 {
+            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        }
+        assert!(
+            (app.surface_pitch + 1.2).abs() < 1e-9,
+            "pitch clamps at -1.2, got {}",
+            app.surface_pitch
+        );
+
+        // A rendered rotation step rebuilds the cached canvas exactly once
+        // (yaw/pitch bits are part of the cache key).
+        app.surface_pitch = 0.0;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        let _buf = render_to_buffer(&mut app, 60, 20);
+        assert_eq!(app.plot_cache_rebuilds, cold + 1, "rotation rebuilds once");
+        // The next identical frame blits instead of rebuilding.
+        let _buf = render_to_buffer(&mut app, 60, 20);
+        assert_eq!(app.plot_cache_rebuilds, cold + 1, "rotated frame caches");
+
+        // `g` resets the viewport and the surface rotation.
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.surface_yaw, 0.0);
+        assert_eq!(app.surface_pitch, 0.0);
+    }
+
+    #[test]
+    fn surface_rotation_is_a_cache_noop_on_two_d_plots() {
+        // Non-surface plots must be untouched by rotation keys: the cache
+        // key gates the yaw/pitch bits on a Surface curve being present.
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("sin(x)").expect("add curve");
+        let _buf = render_to_buffer(&mut app, 60, 20);
+        let cold = app.plot_cache_rebuilds;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert!(app.surface_yaw != 0.0);
+        let _buf = render_to_buffer(&mut app, 60, 20);
+        assert_eq!(
+            app.plot_cache_rebuilds, cold,
+            "2D plots never rebuild from rotation"
+        );
+        assert!(app.plot_cache_hits >= 1);
+    }
+
+    /// Stage 4 audit: one rotation step rebuilds the cached canvas exactly
+    /// once; a subsequent hover (mouse `Moved`) blits from cache without
+    /// rebuilding. Selection and overlay toggles stay rebuild-free too.
+    #[test]
+    fn surface_rotation_then_hover_cache_audit() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("z = x^2 + y^2").expect("surface");
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        let cold = app.plot_cache_rebuilds;
+        let hits0 = app.plot_cache_hits;
+        assert_eq!(cold, 1, "first frame builds the cache");
+
+        // One Alt+Right step → exactly one rebuild.
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        assert_eq!(app.plot_cache_rebuilds, cold + 1, "rotation rebuilds once");
+        assert_eq!(app.plot_cache_hits, hits0, "rotation is not a hit");
+
+        // Hover (mouse Moved) → cache hit, no rebuild.
+        let inner = compute_layout(Rect::new(0, 0, 80, 24)).plot_inner;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: inner.x + inner.width / 2,
+            row: inner.y + inner.height / 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        assert_eq!(app.plot_cache_rebuilds, cold + 1, "hover never rebuilds");
+        assert!(app.plot_cache_hits > hits0, "hover blits from cache");
+
+        // Selection and overlay toggles stay rebuild-free.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char('h')));
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        assert_eq!(
+            app.plot_cache_rebuilds,
+            cold + 1,
+            "selection/help toggle never rebuilds"
+        );
     }
 
     #[test]
@@ -10021,7 +10390,8 @@ unknown = 42
 
     #[test]
     fn inequality_shades_holding_region() {
-        // y > x^2: above the parabola is shaded with '░', below is not.
+        // y > x^2: above the parabola is shaded with the light dot '·',
+        // below is not.
         let (buf, inner) = render_single("y>x^2", 60, 24);
         let vp = &App::default().viewport;
         let above = buf
@@ -10030,7 +10400,7 @@ unknown = 42
                 inner.y + vp.world_to_cell_y(inner, 5.0),
             ))
             .expect("cell in bounds");
-        assert_eq!(above.symbol(), "░", "region above parabola shaded");
+        assert_eq!(above.symbol(), "·", "region above parabola shaded");
         assert_eq!(above.fg, CURVE_COLORS[0]);
         let below = buf
             .cell((
@@ -10038,7 +10408,7 @@ unknown = 42
                 inner.y + vp.world_to_cell_y(inner, -5.0),
             ))
             .expect("cell in bounds");
-        assert_ne!(below.symbol(), "░", "region below parabola not shaded");
+        assert_ne!(below.symbol(), "·", "region below parabola not shaded");
     }
 
     #[test]
@@ -10059,7 +10429,7 @@ unknown = 42
     #[test]
     fn overlapping_inequality_shading_darkens() {
         // -2 < y < 2 via two inequalities: the overlap band is darker
-        // (▒) than the single-fill regions (░), Desmos-style.
+        // (░) than the single-fill regions (·), Desmos-style.
         let mut app = App::default();
         app.delete_last();
         app.add_expression("y<2").expect("upper");
@@ -10074,12 +10444,12 @@ unknown = 42
             ))
             .expect("cell in bounds")
         };
-        // (0, 1): inside both fills -> darkened ▒.
-        assert_eq!(cell_at(0.0, 1.0).symbol(), "▒", "overlap darkened");
-        // (0, 5): only y > -2 holds -> single fill ░.
-        assert_eq!(cell_at(0.0, 5.0).symbol(), "░", "single fill light");
-        // (0, -5): only y < 2 holds -> single fill ░.
-        assert_eq!(cell_at(0.0, -5.0).symbol(), "░", "single fill light");
+        // (0, 1): inside both fills -> darkened ░.
+        assert_eq!(cell_at(0.0, 1.0).symbol(), "░", "overlap darkened");
+        // (0, 5): only y > -2 holds -> single fill ·.
+        assert_eq!(cell_at(0.0, 5.0).symbol(), "·", "single fill light");
+        // (0, -5): only y < 2 holds -> single fill ·.
+        assert_eq!(cell_at(0.0, -5.0).symbol(), "·", "single fill light");
     }
 
     #[test]
@@ -10105,7 +10475,7 @@ unknown = 42
                 .expect("cell in bounds");
             assert_ne!(
                 on_line.symbol(),
-                "░",
+                "·",
                 "curve blocked by fill ({first} then {second})"
             );
             // (0, 3) is inside the fill and off the line.
@@ -10117,10 +10487,61 @@ unknown = 42
                 .expect("cell in bounds");
             assert_eq!(
                 in_fill.symbol(),
-                "░",
+                "·",
                 "fill missing ({first} then {second})"
             );
         }
+    }
+
+    /// Stage 2: fills are pass-1 only — the shaded region exists but never
+    /// replaces a curve stroke — and log axes gain faint minor decade
+    /// subdivisions ('┈' / '┆') when the visible exponent span is ≤ 6.
+    #[test]
+    fn fill_layering_and_log_minor_decades() {
+        // sin(x) lies entirely inside y > -3, so the curve is drawn over
+        // the fill everywhere it crosses it.
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("y > -3").expect("inequality");
+        app.add_expression("sin(x)").expect("curve");
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let fill_glyphs = buf
+            .content()
+            .iter()
+            .filter(|c| {
+                c.modifier.contains(Modifier::DIM) && matches!(c.symbol(), "·" | "░" | "▒" | "▓")
+            })
+            .count();
+        assert!(fill_glyphs > 0, "inequality fill rendered");
+        let strokes = buf
+            .content()
+            .iter()
+            .filter(|c| {
+                c.fg == app.curves[1].color
+                    && c.symbol()
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ('\u{2800}'..='\u{28FF}').contains(&ch))
+            })
+            .count();
+        assert!(strokes > 0, "curve strokes painted over the fill");
+
+        // SemiLogY with span ≤ 6 decades: minor decade rows appear. Fresh
+        // app — the inequality fill above would paint over every minor row.
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("x").expect("curve");
+        app.viewport.scale = AxisScale::SemiLogY;
+        app.viewport.y_min = 0.0;
+        app.viewport.y_max = 5.0;
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let minors = buf.content().iter().filter(|c| c.symbol() == "┈").count();
+        assert!(minors > 0, "minor decade rows on narrow log span");
+        // Wide span: the minors disappear to keep the grid clean.
+        app.viewport.y_max = 12.0;
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let minors = buf.content().iter().filter(|c| c.symbol() == "┈").count();
+        assert_eq!(minors, 0, "wide log span skips minor decades");
     }
 
     #[test]
@@ -10971,6 +11392,87 @@ unknown = 42
         assert!(
             reg.and_then(|c| c.fit_cache.as_ref()).is_some(),
             "regression fit cached after render"
+        );
+    }
+
+    /// Stage 3: regression rows render bracketed stat pills, every line of
+    /// a multi-line row still maps to its curve in `sidebar_hit`, and the
+    /// sidebar border shows REC while a macro is recording.
+    #[test]
+    fn regression_pills_row_hits_and_rec_indicator() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[1, 3, 2, 5, 4]").expect("data");
+        app.add_expression("y~mx+b").expect("regression");
+        render_to_buffer(&mut app, 80, 30);
+        // Bracketed stat pills in the row model: R² first, then m, b.
+        let (rows, start) = sidebar_window(&app, 28);
+        assert_eq!(start, 0, "everything fits at 80x30");
+        let reg = rows
+            .iter()
+            .position(|r| r.curve == 1)
+            .expect("regression row");
+        let reg_lines = &rows[reg].lines;
+        assert!(
+            reg_lines.iter().any(|l| l.starts_with("[R² = ")),
+            "R² pill: {reg_lines:?}"
+        );
+        // The expression header stays the row title; every stat line below
+        // it is a bracketed pill.
+        assert!(
+            reg_lines[1..]
+                .iter()
+                .all(|l| l.starts_with('[') && l.ends_with(']')),
+            "stat lines are pills: {reg_lines:?}"
+        );
+        assert!(
+            reg_lines.iter().any(|l| l.starts_with("[m = ")),
+            "m pill: {reg_lines:?}"
+        );
+        assert!(
+            reg_lines.iter().any(|l| l.starts_with("[b = ")),
+            "b pill: {reg_lines:?}"
+        );
+        // Hit mapping stays aligned: the swatch column toggles, and every
+        // line of the multi-line row selects the curve.
+        let sidebar = app.layout().sidebar;
+        let inner = Rect::new(
+            sidebar.x + 1,
+            sidebar.y + 1,
+            sidebar.width.saturating_sub(2),
+            sidebar.height.saturating_sub(2),
+        );
+        let list_h = usize::from(inner.height).saturating_sub(1);
+        let (rows, start) = sidebar_window(&app, list_h);
+        assert_eq!(start, 0);
+        let reg = rows
+            .iter()
+            .position(|r| r.curve == 1)
+            .expect("regression row");
+        let off: usize = rows[..reg].iter().map(|r| r.lines.len().max(1)).sum();
+        let y0 = inner.y + off as u16;
+        assert_eq!(
+            app.sidebar_hit(inner.x + 1, y0),
+            Some(SidebarHit::Swatch(1)),
+            "swatch on the regression row's first line"
+        );
+        for dy in 0..rows[reg].lines.len() {
+            assert_eq!(
+                app.sidebar_hit(inner.x + 3, y0 + dy as u16),
+                Some(SidebarHit::Curve(1)),
+                "line {dy} of the regression row maps to curve 1"
+            );
+        }
+        // REC indicator on the sidebar border while recording.
+        app.macro_recording = true;
+        let buf = render_to_buffer(&mut app, 80, 30);
+        let border_y = sidebar.y + sidebar.height - 1;
+        let row_text: String = (sidebar.x..sidebar.x + sidebar.width)
+            .map(|x| buf[(x, border_y)].symbol())
+            .collect();
+        assert!(
+            row_text.contains("REC"),
+            "REC indicator missing: {row_text:?}"
         );
     }
 
