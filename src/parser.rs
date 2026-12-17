@@ -168,6 +168,23 @@ impl Constraint {
     }
 }
 
+/// Hard limits that keep pathological input from overflowing the stack in
+/// the recursive parser, evaluator, pretty-printer and drop glue. Stress
+/// testing (Dec 2026) measured real crashes at ~3.3k `sin(` nesting levels,
+/// ~8.3k paren levels, ~4.2k unary-negation levels, and ~16k-term
+/// `x+x+...` chains (pretty-print), ~50k terms (eval), ~200k (drop).
+///
+/// `MAX_PARSE_DEPTH` is sized for the smallest stack this code can run on:
+/// debug-build nesting costs roughly 8-16 KB of stack per level, so 64
+/// levels peak around ~1 MB — safe inside libtest's 2 MB thread stack and
+/// the 8 MB main thread, in debug and release alike. It is still far above
+/// anything a human types (Desmos-style nesting rarely exceeds ~8 levels).
+/// `MAX_TOKENS` keeps flat chains well inside the downstream recursion
+/// limits. Oversized input gets a clean `ParseError` instead of a
+/// SIGSEGV/SIGABRT.
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_TOKENS: usize = 8192;
+
 /// Parse failure with a byte position into the input.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
@@ -711,6 +728,8 @@ struct Parser {
     /// Variable a postfix `'` differentiates with respect to: the form's
     /// curve variable (theta for polar, t for parametric, x otherwise).
     prime_var: &'static str,
+    /// Current recursion depth, guarded by [`MAX_PARSE_DEPTH`].
+    depth: usize,
 }
 
 impl Parser {
@@ -723,6 +742,7 @@ impl Parser {
             // The form's variable: polar parses with ["theta"], parametric
             // with ["t"], everything else with none (x).
             prime_var: allowed.first().copied().unwrap_or("x"),
+            depth: 0,
         }
     }
 
@@ -756,7 +776,27 @@ impl Parser {
         None
     }
 
+    /// Recursion-guarded entry point. Every nested sub-expression
+    /// (parentheses, function arguments, `sum`/`int` bodies, unary chains)
+    /// re-enters through here, so counting depth bounds the parser's stack
+    /// use; past [`MAX_PARSE_DEPTH`] the input is rejected with a clean
+    /// error instead of overflowing the stack (stress-tested crashes at
+    /// ~3.3k `sin(` levels and ~8.3k paren levels).
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            return Err(ParseError {
+                message: format!("expression nested too deeply (limit {MAX_PARSE_DEPTH})"),
+                position: self.peek_pos(),
+            });
+        }
+        let out = self.parse_expr_inner(min_prec);
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_expr_inner(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_prefix()?;
         while let Some(current) = self.peek().cloned() {
             // M6 postfix prime: `f'` differentiates what is to its left
@@ -1927,6 +1967,12 @@ fn parse_with(
     }
     let tokens = split_product_runs(tokens);
     let tokens = with_implicit_multiplication(tokens);
+    if tokens.len() > MAX_TOKENS {
+        return Err(ParseError {
+            message: format!("expression too long (limit {MAX_TOKENS} tokens)"),
+            position: tokens.get(MAX_TOKENS).map_or(input_len, |t| t.pos),
+        });
+    }
     let mut parser = Parser::new(tokens, input_len, allowed);
     let expr = parser.parse_expr(0)?;
     if parser.pos < parser.tokens.len() {
@@ -3449,6 +3495,35 @@ mod tests {
     fn check_err(input: &str) {
         let err = parse(input).unwrap_err();
         assert!(!err.message.is_empty());
+    }
+
+    #[test]
+    fn deep_nesting_is_rejected_not_fatal() {
+        // Stress testing (Dec 2026): recursive descent overflowed the stack
+        // at ~3.3k `sin(` levels, ~8.3k paren levels and ~4.2k unary-negation
+        // levels — SIGSEGV/SIGABRT, uncatchable. Token counts here stay
+        // under `MAX_TOKENS` so the depth guard is what fires.
+        let deep_sin = "sin(".repeat(2_000) + "x" + &")".repeat(2_000);
+        check_err(&deep_sin);
+        let deep_paren = "(".repeat(3_000) + "x" + &")".repeat(3_000);
+        check_err(&deep_paren);
+        let deep_neg = "-".repeat(2_000) + "x";
+        check_err(&deep_neg);
+    }
+
+    #[test]
+    fn oversized_expressions_are_rejected_not_fatal() {
+        // Long flat chains parse iteratively but overflow the recursive
+        // evaluator (~50k terms), pretty-printer (~16k) and drop glue
+        // (~200k) downstream; the token cap keeps all of those inside.
+        let chain = "x".to_string() + &"+x".repeat(100_000);
+        check_err(&chain);
+        // The guards must not bite real input: far past anything a human
+        // types, still fine.
+        let ok_chain = "x".to_string() + &"+x".repeat(1_000);
+        assert!(parse(&ok_chain).is_ok());
+        let ok_nested = "sin(".repeat(50) + "x" + &")".repeat(50);
+        assert!(parse(&ok_nested).is_ok());
     }
 
     #[test]

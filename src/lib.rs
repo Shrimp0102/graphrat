@@ -206,27 +206,61 @@ impl Viewport {
         (self.plot_to_world_x(x), self.plot_to_world_y(y))
     }
 
-    /// Pan by a fraction of the visible span (both axes).
+    /// True when candidate bounds form a usable window: every value finite,
+    /// each axis strictly increasing, and the spans computable without
+    /// overflow. Every viewport mutation is gated on this so repeated
+    /// extreme zoom/pan can never poison the view with inf/NaN — stress
+    /// testing (Dec 2026) found ~3.9k consecutive scroll-zoom-outs overflow
+    /// the span, after which the center computation produced NaN that no
+    /// pan/zoom could clear (only reset). Rejected mutations leave the view
+    /// unchanged, so nothing reachable through normal input is affected.
+    fn bounds_sane(x_min: f64, x_max: f64, y_min: f64, y_max: f64) -> bool {
+        x_min.is_finite()
+            && x_max.is_finite()
+            && y_min.is_finite()
+            && y_max.is_finite()
+            && x_min < x_max
+            && y_min < y_max
+            && (x_max - x_min).is_finite()
+            && (y_max - y_min).is_finite()
+    }
+
+    /// Pan by a fraction of the visible span (both axes). A pan that would
+    /// push the view to non-finite or degenerate bounds (e.g. an absurd
+    /// drag fraction) is ignored.
     pub fn pan(&mut self, dx_frac: f64, dy_frac: f64) {
         let dx = self.x_span() * dx_frac;
         let dy = self.y_span() * dy_frac;
-        self.x_min += dx;
-        self.x_max += dx;
-        self.y_min += dy;
-        self.y_max += dy;
+        let (x_min, x_max, y_min, y_max) = (
+            self.x_min + dx,
+            self.x_max + dx,
+            self.y_min + dy,
+            self.y_max + dy,
+        );
+        if Self::bounds_sane(x_min, x_max, y_min, y_max) {
+            self.x_min = x_min;
+            self.x_max = x_max;
+            self.y_min = y_min;
+            self.y_max = y_max;
+        }
     }
 
     /// Zoom around the viewport center. `factor > 1` zooms out,
-    /// `factor < 1` zooms in.
+    /// `factor < 1` zooms in. A zoom that would push the view to
+    /// non-finite or degenerate bounds (zero/negative/NaN factor, or a span
+    /// overflowing f64) is ignored.
     pub fn zoom(&mut self, factor: f64) {
         let cx = (self.x_min + self.x_max) / 2.0;
         let cy = (self.y_min + self.y_max) / 2.0;
         let half_w = self.x_span() / 2.0 * factor;
         let half_h = self.y_span() / 2.0 * factor;
-        self.x_min = cx - half_w;
-        self.x_max = cx + half_w;
-        self.y_min = cy - half_h;
-        self.y_max = cy + half_h;
+        let (x_min, x_max, y_min, y_max) = (cx - half_w, cx + half_w, cy - half_h, cy + half_h);
+        if Self::bounds_sane(x_min, x_max, y_min, y_max) {
+            self.x_min = x_min;
+            self.x_max = x_max;
+            self.y_min = y_min;
+            self.y_max = y_max;
+        }
     }
 
     /// Zoom around an arbitrary anchor: scale both spans by `factor` while
@@ -248,10 +282,15 @@ impl Viewport {
         let fy = (anchor_y - self.y_min) / self.y_span();
         let new_x_span = self.x_span() * factor;
         let new_y_span = self.y_span() * factor;
-        self.x_min = anchor_x - fx * new_x_span;
-        self.x_max = self.x_min + new_x_span;
-        self.y_min = anchor_y - fy * new_y_span;
-        self.y_max = self.y_min + new_y_span;
+        let x_min = anchor_x - fx * new_x_span;
+        let y_min = anchor_y - fy * new_y_span;
+        let (x_max, y_max) = (x_min + new_x_span, y_min + new_y_span);
+        if Self::bounds_sane(x_min, x_max, y_min, y_max) {
+            self.x_min = x_min;
+            self.x_max = x_max;
+            self.y_min = y_min;
+            self.y_max = y_max;
+        }
     }
 
     /// Restore the default view.
@@ -1737,13 +1776,20 @@ impl App {
         };
         let dx = margin(x_lo, x_hi, scale == AxisScale::LogLog);
         let dy = margin(y_lo, y_hi, scale != AxisScale::Linear);
-        self.viewport = Viewport {
+        let fitted = Viewport {
             x_min: x_lo - dx,
             x_max: x_hi + dx,
             y_min: y_lo - dy,
             y_max: y_hi + dy,
             scale,
         };
+        if !Viewport::bounds_sane(fitted.x_min, fitted.x_max, fitted.y_min, fitted.y_max) {
+            // Data at the extremes of f64 can overflow the padded bounds;
+            // keep the current view rather than poison it.
+            self.status_note = Some("data range too extreme to fit".to_string());
+            return false;
+        }
+        self.viewport = fitted;
         self.trace = None;
         self.status_note = Some(if log_ok {
             "fit view to data".to_string()
@@ -3091,8 +3137,13 @@ impl App {
         // twice the naive ratio for one world unit to look square.
         let half =
             self.viewport.x_span() * (f64::from(inner.height) * 2.0) / f64::from(inner.width) / 2.0;
-        self.viewport.y_min = cy - half;
-        self.viewport.y_max = cy + half;
+        let (y_min, y_max) = (cy - half, cy + half);
+        // An extreme x span can overflow the derived y bounds; keep the
+        // current view rather than poison it (see `Viewport::bounds_sane`).
+        if Viewport::bounds_sane(self.viewport.x_min, self.viewport.x_max, y_min, y_max) {
+            self.viewport.y_min = y_min;
+            self.viewport.y_max = y_max;
+        }
     }
 
     /// M5: save the session to [`default_session_path`], noting the result.
@@ -8714,6 +8765,37 @@ mod tests {
         vp.zoom(0.5); // zoom back in 2x
         assert!((vp.x_min - -10.0).abs() < 1e-9);
         assert!((vp.x_max - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn viewport_rejects_poisoning_mutations() {
+        // Stress testing (Dec 2026): ~3.9k consecutive scroll-zoom-outs
+        // overflowed the span to ±inf, after which the center computation
+        // produced NaN and no pan/zoom could recover — only reset. Mutations
+        // that would poison the viewport must be ignored instead.
+        let mut vp = Viewport::default();
+        for _ in 0..20_000 {
+            vp.zoom(1.2);
+            assert!(vp.x_min.is_finite() && vp.x_max.is_finite());
+            assert!(vp.y_min.is_finite() && vp.y_max.is_finite());
+            assert!(vp.x_min < vp.x_max && vp.y_min < vp.y_max);
+        }
+        // Hostile factors are ignored, and the view stays usable.
+        vp.zoom(f64::NAN);
+        vp.zoom(f64::INFINITY);
+        vp.zoom(0.0);
+        vp.zoom(-1.0);
+        vp.pan(f64::MAX, 0.0);
+        vp.pan(f64::NAN, 1.0);
+        vp.zoom_at(f64::MAX, 0.0, 0.0);
+        vp.zoom_at(f64::NAN, 0.0, 0.0);
+        assert!(vp.x_min.is_finite() && vp.x_max.is_finite());
+        assert!(vp.y_min.is_finite() && vp.y_max.is_finite());
+        assert!(vp.x_min < vp.x_max && vp.y_min < vp.y_max);
+        // Zooming back in still works from the saturated state.
+        let span = vp.x_span();
+        vp.zoom(0.5);
+        assert!(vp.x_span() > 0.0 && vp.x_span() < span);
     }
 
     #[test]
