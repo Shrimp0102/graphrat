@@ -3136,14 +3136,18 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     if app.macro_recording {
         left_spans.push(Span::styled(
             " ● REC ",
-            Style::default().fg(ERROR_COLOR).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(ERROR_COLOR)
+                .add_modifier(Modifier::BOLD),
         ));
     }
     if app.animation.is_some() {
         if let Some((name, _)) = app.active_param() {
             left_spans.push(Span::styled(
                 format!(" ▶ {name} "),
-                Style::default().fg(ACCENT_COLOR).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(ACCENT_COLOR)
+                    .add_modifier(Modifier::BOLD),
             ));
         }
     }
@@ -3153,10 +3157,7 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     if app.show_residuals {
         left_spans.push(Span::styled(" res ", Style::default().fg(ACCENT_COLOR)));
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(left_spans)).style(bar),
-        chunks[0],
-    );
+    frame.render_widget(Paragraph::new(Line::from(left_spans)).style(bar), chunks[0]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             view,
@@ -3257,14 +3258,10 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
             let val = *app.params.get(name).unwrap_or(&1.0);
             let frac = ((val + 10.0) / 20.0).clamp(0.0, 1.0);
             let pos = (frac * 8.0).round() as usize;
-            let track: String = (0..9)
-                .map(|k| if k == pos { '●' } else { '─' })
-                .collect();
+            let track: String = (0..9).map(|k| if k == pos { '●' } else { '─' }).collect();
             let active = app.animation.is_some()
                 && i == selected
-                && app
-                    .active_param()
-                    .is_some_and(|(n, _)| n == name.as_str());
+                && app.active_param().is_some_and(|(n, _)| n == name.as_str());
             let prefix = if active { '▶' } else { ' ' };
             lines.push(format!("{prefix}{name}={} {track}", fmt_num(val)));
         }
@@ -3439,9 +3436,7 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
                     && li >= slider_start
                     && curve.is_some_and(|c| {
                         app.active_param()
-                            .is_some_and(|(n, _)| {
-                                n == c.params[li - slider_start].as_str()
-                            })
+                            .is_some_and(|(n, _)| n == c.params[li - slider_start].as_str())
                     });
                 if row.curve == usize::MAX || curve.is_some_and(|c| !c.visible) {
                     Style::default().fg(DIM_TEXT)
@@ -3881,6 +3876,7 @@ pub struct FitResult {
 ///   `y~c/(1+e^(-x+b))`): derivative-free Nelder-Mead minimizes the SSE
 ///   over the coefficient letters, with shape-aware log-linearization
 ///   starts where the math allows.
+///
 /// Returns the fitted model as an [`Expr`] (coefficients substituted in),
 /// or `None` when the data can't determine a fit (too few points, all at
 /// the same x, or a singular/failed system).
@@ -4519,10 +4515,7 @@ fn nelder_mead(f: &mut impl FnMut(&[f64]) -> f64, starts: &[Vec<f64>]) -> (f64, 
             }
         }
         simplex.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if best
-            .as_ref()
-            .map_or(true, |(b_sse, _)| simplex[0].0 < *b_sse)
-        {
+        if best.as_ref().is_none_or(|(b_sse, _)| simplex[0].0 < *b_sse) {
             best = Some((simplex[0].0, simplex[0].1.clone()));
         }
     }
@@ -4889,18 +4882,16 @@ fn rasterize_series(
     }
 }
 
+/// Projected mesh rows plus its bounding box `(umin, vmin, umax, vmax)`.
+type SurfaceMesh = (Vec<Vec<(f64, f64)>>, (f64, f64, f64, f64));
+
 /// M6 isometric surface mesh: sample `z = f(x, y)` on an `(nx+1) x (ny+1)`
 /// grid spanning the viewport's x/y domain and project isometrically —
 /// `u = (x - y) cos30°`, `v = (x + y)/2 - z` (v grows downward, z lifts).
 /// Undefined samples stay NaN and split the grid lines. Returns the mesh
 /// lines (constant-y rows first, then constant-x columns) plus the bounding
 /// box of the finite projections.
-fn surface_mesh(
-    expr: &parser::Expr,
-    vp: &Viewport,
-    nx: usize,
-    ny: usize,
-) -> (Vec<Vec<(f64, f64)>>, (f64, f64, f64, f64)) {
+fn surface_mesh(expr: &parser::Expr, vp: &Viewport, nx: usize, ny: usize) -> SurfaceMesh {
     const COS30: f64 = 0.8660254037844387; // cos(30°) = sqrt(3)/2
     let mut proj = vec![(f64::NAN, f64::NAN); (nx + 1) * (ny + 1)];
     let mut umin = f64::INFINITY;
@@ -5165,8 +5156,8 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                         }
                     })),
                     parser::Parsed::Polar(expr) => Box::new((0..=param_samples).map(|i| {
-                        let th = -PARAM_RANGE
-                            + 2.0 * PARAM_RANGE * (i as f64) / (param_samples as f64);
+                        let th =
+                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (param_samples as f64);
                         let r = parser::eval_var(expr, "theta", th);
                         let (x, y) = (r * th.cos(), r * th.sin());
                         match restriction {
@@ -5175,8 +5166,8 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                         }
                     })),
                     parser::Parsed::Parametric(xe, ye) => Box::new((0..=param_samples).map(|i| {
-                        let t = -PARAM_RANGE
-                            + 2.0 * PARAM_RANGE * (i as f64) / (param_samples as f64);
+                        let t =
+                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (param_samples as f64);
                         let (x, y) = (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
                         match restriction {
                             Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
@@ -6007,35 +5998,20 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
             Some(ec) if ec < caret => {
                 spans.push(Span::styled(display_chars(&buf, 0, ec), text_style));
                 spans.push(Span::styled(chars[ec].to_string(), err_style));
-                spans.push(Span::styled(
-                    display_chars(&buf, ec + 1, caret),
-                    text_style,
-                ));
+                spans.push(Span::styled(display_chars(&buf, ec + 1, caret), text_style));
             }
-            _ => spans.push(Span::styled(
-                display_chars(&buf, 0, caret),
-                text_style,
-            )),
+            _ => spans.push(Span::styled(display_chars(&buf, 0, caret), text_style)),
         }
         spans.push(Span::styled("▏", caret_style));
         // Right of the caret: split out the error character when it sits
         // after the caret (and is not an end-of-input error).
         match err_char {
             Some(ec) if ec >= caret && ec < n => {
-                spans.push(Span::styled(
-                    display_chars(&buf, caret, ec),
-                    text_style,
-                ));
+                spans.push(Span::styled(display_chars(&buf, caret, ec), text_style));
                 spans.push(Span::styled(chars[ec].to_string(), err_style));
-                spans.push(Span::styled(
-                    display_chars(&buf, ec + 1, n),
-                    text_style,
-                ));
+                spans.push(Span::styled(display_chars(&buf, ec + 1, n), text_style));
             }
-            _ => spans.push(Span::styled(
-                display_chars(&buf, caret, n),
-                text_style,
-            )),
+            _ => spans.push(Span::styled(display_chars(&buf, caret, n), text_style)),
         }
         match &app.last_error {
             Some(err) => spans.push(Span::styled(
@@ -6435,10 +6411,7 @@ fn render_help(app: &App, frame: &mut Frame) {
                 .style(Style::default().fg(DIM_TEXT).bg(PANEL_BG)),
         );
     }
-    frame.render_widget(
-        Paragraph::new(text).block(block).scroll((scroll, 0)),
-        card,
-    );
+    frame.render_widget(Paragraph::new(text).block(block).scroll((scroll, 0)), card);
 }
 
 /// Default session file: `$HOME/.local/share/graphrat/session.gr`, or
@@ -6772,8 +6745,8 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                 // renderer, then map the projected bbox onto the viewport's
                 // world box so the standard world→SVG mapping lays it out.
                 // (SVG pixels are square — no cell-aspect compensation.)
-                let nx = ((w / 3).max(12)).min(48) as usize;
-                let ny = ((h / 5).max(8)).min(32) as usize;
+                let nx = (w / 3).clamp(12, 48) as usize;
+                let ny = (h / 5).clamp(8, 32) as usize;
                 let (lines, (umin, vmin, umax, vmax)) = surface_mesh(expr, vp, nx, ny);
                 let du = umax - umin;
                 let dv = vmax - vmin;
@@ -7128,7 +7101,11 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
             } else {
                 (sy(0.0) + 16.0).clamp(14.0, h as f64 - 6.0)
             };
-            let text = if log_x { log_tick_label(gx) } else { fmt_num(gx) };
+            let text = if log_x {
+                log_tick_label(gx)
+            } else {
+                fmt_num(gx)
+            };
             out.push_str(&format!(
                 "<text x=\"{cx:.1}\" y=\"{ty:.1}\" fill=\"#{text_hex}\" font-size=\"12\" text-anchor=\"middle\">{text}</text>\n"
             ));
@@ -7157,7 +7134,11 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
             } else {
                 (sx(0.0) - 6.0).clamp(34.0, w as f64 - 6.0)
             };
-            let text = if log_y { log_tick_label(gy) } else { fmt_num(gy) };
+            let text = if log_y {
+                log_tick_label(gy)
+            } else {
+                fmt_num(gy)
+            };
             out.push_str(&format!(
                 "<text x=\"{tx:.1}\" y=\"{:.1}\" fill=\"#{text_hex}\" font-size=\"12\" text-anchor=\"end\">{text}</text>\n",
                 cy + 4.0
@@ -7792,7 +7773,7 @@ mod tests {
             let s = grid_step(span);
             let lines = span / s;
             assert!(
-                lines >= 4.0 && lines <= 12.0 + 1e-9,
+                (4.0..=(12.0 + 1e-9)).contains(&lines),
                 "span {span}: step {s} gives {lines} lines"
             );
             let mantissa = s / 10f64.powf(s.log10().floor());
@@ -9675,7 +9656,7 @@ unknown = 42
         // the plot, one curve column wide, x column right-aligned in
         // X_W = 9 cells at the panel's inner left edge.
         let plot = app.layout().plot_inner;
-        let panel_w = 9 + 1 * (11 + 1) + 4;
+        let panel_w = 9 + (11 + 1) + 4;
         let field_x = plot.x + plot.width - panel_w + 1;
         let mut distinct: Vec<String> = Vec::new();
         for row in 0..24 {
@@ -11117,16 +11098,14 @@ unknown = 42
         assert!(app.help_visible);
         // Before scrolling, the Session section is clipped.
         let buf0 = render_to_buffer(&mut app, 80, 20);
-        let clipped = (0..20)
-            .any(|y| row_text(&buf0, y, 0, 80).contains("Session"));
+        let clipped = (0..20).any(|y| row_text(&buf0, y, 0, 80).contains("Session"));
         assert!(!clipped, "Session must be clipped without scrolling");
         for _ in 0..30 {
             app.handle_key(key(KeyCode::Down));
         }
         assert_eq!(app.help_scroll, 30);
         let buf = render_to_buffer(&mut app, 80, 20);
-        let found = (0..20)
-            .any(|y| row_text(&buf, y, 0, 80).contains("Session"));
+        let found = (0..20).any(|y| row_text(&buf, y, 0, 80).contains("Session"));
         assert!(found, "Session section visible after scrolling down");
         // Up scrolls back, and toggling help closes resets the offset.
         app.handle_key(key(KeyCode::Up));
@@ -11158,9 +11137,7 @@ unknown = 42
         let mut app = App::empty();
         app.add_expression("a*x").expect("parametric expr");
         let buf = render_to_buffer(&mut app, 100, 24);
-        let text: String = (0..24)
-            .map(|y| row_text(&buf, y, 0, 100) + "\n")
-            .collect();
+        let text: String = (0..24).map(|y| row_text(&buf, y, 0, 100) + "\n").collect();
         assert!(text.contains("a=1"), "slider value shown:\n{text}");
         assert!(text.contains('─'), "slider track drawn:\n{text}");
         assert!(text.contains('●'), "slider thumb drawn:\n{text}");
@@ -11176,18 +11153,14 @@ unknown = 42
             app.add_expression(&format!("x+{i}")).expect("expr");
         }
         let buf = render_to_buffer(&mut app, 100, 16);
-        let text: String = (0..16)
-            .map(|y| row_text(&buf, y, 0, 100) + "\n")
-            .collect();
+        let text: String = (0..16).map(|y| row_text(&buf, y, 0, 100) + "\n").collect();
         assert!(text.contains('▼'), "▼ when list overflows below:\n{text}");
         assert!(!text.contains('▲'), "no ▲ at the top of the list:\n{text}");
         for _ in 0..24 {
             app.handle_key(key(KeyCode::Tab));
         }
         let buf = render_to_buffer(&mut app, 100, 16);
-        let text: String = (0..16)
-            .map(|y| row_text(&buf, y, 0, 100) + "\n")
-            .collect();
+        let text: String = (0..16).map(|y| row_text(&buf, y, 0, 100) + "\n").collect();
         assert!(text.contains('▲'), "▲ when rows hide above:\n{text}");
     }
 
@@ -11206,10 +11179,7 @@ unknown = 42
         // Renders without panicking while collapsed.
         let _buf = render_to_buffer(&mut app, 100, 24);
         // Ctrl+B toggles it back.
-        app.handle_key(KeyEvent::new(
-            KeyCode::Char('b'),
-            KeyModifiers::CONTROL,
-        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         assert!(app.sidebar_visible);
         assert!(app.layout().sidebar.width > 0);
     }
@@ -11225,8 +11195,7 @@ unknown = 42
         let layout = app.layout();
         let col = layout.sidebar.x + layout.sidebar.width - 1;
         let mut found = false;
-        for row in layout.sidebar.y + 1..layout.sidebar.y + layout.sidebar.height - 1
-        {
+        for row in layout.sidebar.y + 1..layout.sidebar.y + layout.sidebar.height - 1 {
             if let Some(cell) = buf.cell((col, row)) {
                 if cell.symbol() == "┃" && cell.fg == ACCENT_COLOR {
                     found = true;
@@ -11291,5 +11260,4 @@ unknown = 42
         }
         assert!(found, "caret rendered in the error color");
     }
-
 }
