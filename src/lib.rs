@@ -826,6 +826,11 @@ pub struct App {
     /// `t`: Desmos-style value table overlay (right-anchored panel in the
     /// plot area listing x and f(x) for the visible curves).
     pub table_visible: bool,
+    /// Desmos-style tangent overlay (Shift+T): when the trace sits on a
+    /// visible explicit curve `y = f(x)`, draws the local tangent line
+    /// through `(x0, y0)` and labels the slope `f'(x0)`. Pure per-frame
+    /// overlay — it never touches the `PlotCache`.
+    pub show_tangent: bool,
     /// Table x-step override (None = the auto grid step). `[`/`]` resize
     /// it while the table overlay is open.
     pub table_step: Option<f64>,
@@ -1131,6 +1136,7 @@ impl App {
             def_sel: None,
             angle_mode: parser::AngleMode::Radians,
             table_visible: false,
+            show_tangent: false,
             table_step: None,
             table_col: 0,
             user_vars: BTreeMap::new(),
@@ -2535,6 +2541,18 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('t')) => {
                 self.table_visible = !self.table_visible;
+                Action::Continue
+            }
+            (_, KeyCode::Char('T')) => {
+                self.show_tangent = !self.show_tangent;
+                self.status_note = Some(
+                    if self.show_tangent {
+                        "tangent on (Shift+T)"
+                    } else {
+                        "tangent off"
+                    }
+                    .to_string(),
+                );
                 Action::Continue
             }
             // M4 slider parameters: [ / ] nudge the active parameter of the
@@ -4431,10 +4449,12 @@ struct PlotCache {
 /// Snapshot of everything the static plot canvas layers depend on. See
 /// [`PlotCacheKey`] for what is deliberately left out.
 fn plot_cache_key(app: &App, inner: Rect) -> PlotCacheKey {
+    // `curve_parts` unwraps Constrained/Domain wrappers, so a Surface
+    // hidden inside either still gates the rotation bits in.
     let has_surface = app
         .curves
         .iter()
-        .any(|c| matches!(c.kind, parser::Parsed::Surface(_)));
+        .any(|c| matches!(curve_parts(&c.kind).0, parser::Parsed::Surface(_)));
     PlotCacheKey {
         inner,
         vp_bits: [
@@ -4544,6 +4564,7 @@ fn render_plot(frame: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     draw_pinned(buf, inner, app);
+    draw_tangent(buf, inner, app);
     draw_trace(buf, inner, app);
 }
 
@@ -6963,6 +6984,64 @@ fn draw_dot_label(buf: &mut Buffer, inner: Rect, vp: &Viewport, m: &DotLabel<'_>
     }
 }
 
+/// Desmos-style tangent overlay (Shift+T): when the trace sits on a
+/// visible explicit curve `y = f(x)`, rasterize the local tangent line
+/// `y = y0 + f'(x0)·(x − x0)` across the visible x range and label the
+/// slope near the top-left of the plot. The slope comes from central
+/// differences; pure per-frame layer — `PlotCache` is never touched.
+fn draw_tangent(buf: &mut Buffer, inner: Rect, app: &App) {
+    if !app.show_tangent {
+        return;
+    }
+    let Some((idx, x0, y0)) = app.trace else {
+        return;
+    };
+    let Some(curve) = app.curves.get(idx).filter(|c| c.visible) else {
+        return;
+    };
+    let expr = match curve_parts(&curve.kind).0 {
+        parser::Parsed::Explicit(e) => e,
+        _ => return,
+    };
+    // Central difference for f'(x0); the step scales with |x0| so the
+    // probe points stay in the function's smooth neighborhood.
+    let h = 1e-6 * x0.abs().max(1.0);
+    let f_plus = parser::eval(expr, x0 + h);
+    let f_minus = parser::eval(expr, x0 - h);
+    let slope = (f_plus - f_minus) / (2.0 * h);
+    if !slope.is_finite() || !y0.is_finite() {
+        return;
+    }
+    let vp = &app.viewport;
+    // Dense enough sampling that braille rasterization sees no gaps.
+    let n = (inner.width as usize).saturating_mul(2).max(64);
+    let dx = (vp.x_max - vp.x_min) / n as f64;
+    let points = (0..=n).map(|i| {
+        let x = vp.x_min + dx * i as f64;
+        (x, y0 + slope * (x - x0))
+    });
+    rasterize_series(buf, inner, vp, curve.color, points);
+
+    // Compact slope label, top-left inside the plot area, in the trace
+    // label color on the canvas background.
+    let label = format!("m = {}", fmt_num(slope));
+    let style = Style::default()
+        .fg(TRACE_LABEL_COLOR)
+        .bg(app.theme.canvas())
+        .add_modifier(Modifier::BOLD);
+    for (i, ch) in label.chars().enumerate() {
+        let x = inner.x + 1 + i as u16;
+        let y = inner.y;
+        if x >= inner.x + inner.width || y >= inner.y + inner.height {
+            break;
+        }
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_char(ch);
+            paint_cell(cell, style);
+        }
+    }
+}
+
 /// Draw the mouse trace point: a filled dot on the curve plus its coordinates.
 fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
     let Some((idx, x, y)) = app.trace else {
@@ -7406,11 +7485,12 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 54 rows: fits the M5 session/export keys, the M6 Calculus section,
+    // 55 rows: fits the M5 session/export keys, the M6 Calculus section,
     // the Definitions section, the stretch undo/export keys, the M6 macro
-    // line, the M6 surface form, the curve-reorder keys and the surface
-    // rotation line without clipping (content is 54 rows).
-    let height = area.height.min(54);
+    // line, the M6 surface form, the curve-reorder keys, the surface
+    // rotation line and the tangent-overlay line without clipping
+    // (content is 55 rows).
+    let height = area.height.min(55);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -7477,6 +7557,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  type sum / int / prod, press Tab → fill slots"),
         item("  d/dx x^2  ·  postfix (x^2)'  derivatives"),
         item("  constants (sums, definite integrals) show = value"),
+        item("  Shift+T tangent line + slope at the trace point"),
         Line::from(""),
         section(" Analysis"),
         item("  [1, 2, 7]   data list · y~<model> fits the list"),
@@ -8994,6 +9075,158 @@ mod tests {
             "2D plots never rebuild from rotation"
         );
         assert!(app.plot_cache_hits >= 1);
+    }
+
+    /// `has_surface` in `plot_cache_key` unwraps wrappers via `curve_parts`,
+    /// so a Surface inside `Constrained` or `Domain` still gates the
+    /// rotation bits in (rotating must rebuild), while plain 2D plots stay
+    /// a no-op (covered by `surface_rotation_is_a_cache_noop_on_two_d_plots`).
+    #[test]
+    fn wrapped_surface_still_gates_rotation_bits() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("z = x^2 + y^2").expect("surface");
+        // Wrap the parsed Surface by hand — the parser itself rejects
+        // restrictions on surfaces, so composition only exists at the type
+        // level, but `curve_parts` must see through it either way.
+        let expr = match &app.curves[0].kind {
+            parser::Parsed::Surface(e) => e.clone(),
+            other => panic!("expected Surface, got {other:?}"),
+        };
+        app.curves[0].kind = parser::Parsed::Constrained(
+            Box::new(parser::Parsed::Surface(expr.clone())),
+            parser::Constraint { checks: vec![] },
+        );
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        let cold = app.plot_cache_rebuilds;
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        assert_eq!(
+            app.plot_cache_rebuilds,
+            cold + 1,
+            "Constrained-wrapped Surface must rebuild on rotation"
+        );
+
+        app.curves[0].kind =
+            parser::Parsed::Domain(Box::new(parser::Parsed::Surface(expr)), -5.0, 5.0);
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        let cold = app.plot_cache_rebuilds;
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        assert_eq!(
+            app.plot_cache_rebuilds,
+            cold + 1,
+            "Domain-wrapped Surface must rebuild on rotation"
+        );
+    }
+
+    /// Stage 2: leaving the plot area must never leave stale readout
+    /// characters behind. `render_plot` blits the full inner.width ×
+    /// inner.height canvas from `PlotCache` onto the frame buffer before
+    /// `draw_pinned`/`draw_trace` run, and `draw_cursor_readout` returns
+    /// immediately when `cursor_cell` is None — so the freshly blitted
+    /// cells overwrite whatever the previous frame's readout drew. This
+    /// test reuses ONE TestBackend across frames so stale characters
+    /// would genuinely survive a broken blit.
+    #[test]
+    fn cursor_readout_clears_when_leaving_plot() {
+        let mut app = App::default();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test backend");
+        terminal
+            .draw(|frame| render(&mut app, frame))
+            .expect("cold draw");
+        let inner = compute_layout(Rect::new(0, 0, 80, 24)).plot_inner;
+        let rebuilds = app.plot_cache_rebuilds;
+        let readout_row = inner.y + inner.height - 1;
+        let row_text = |buf: &Buffer| -> String {
+            (inner.x..inner.x + inner.width)
+                .map(|x| buf[(x, readout_row)].symbol())
+                .collect()
+        };
+
+        // Hover the center of the plot: the (x.xxx, y.xxx) readout shows
+        // up on the plot area's bottom row.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: inner.x + inner.width / 2,
+            row: inner.y + inner.height / 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        terminal
+            .draw(|frame| render(&mut app, frame))
+            .expect("hover draw");
+        assert!(
+            app.cursor_cell.is_some(),
+            "hover inside the plot sets the cell"
+        );
+        let buf = terminal.backend().buffer().clone();
+        let text = row_text(&buf);
+        assert!(
+            text.contains('(') && text.contains(')'),
+            "readout missing from the bottom row: {text:?}"
+        );
+
+        // Move outside the plot area: cursor_cell clears, the readout must
+        // not survive into the next frame, and nothing may rebuild.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(
+            app.cursor_cell.is_none(),
+            "outside the plot clears the cell"
+        );
+        terminal
+            .draw(|frame| render(&mut app, frame))
+            .expect("exit draw");
+        assert_eq!(
+            app.plot_cache_rebuilds, rebuilds,
+            "cursor exit never rebuilds the canvas"
+        );
+        let buf = terminal.backend().buffer().clone();
+        let text = row_text(&buf);
+        assert!(
+            !text.contains('('),
+            "stale readout characters survived the blit: {text:?}"
+        );
+    }
+
+    /// Stage 3: Shift+T toggles the tangent overlay; with the trace on an
+    /// explicit curve it draws the local tangent and the `m = …` slope
+    /// label — and the whole overlay lives in the per-frame layer, so the
+    /// PlotCache must not rebuild.
+    #[test]
+    fn tangent_overlay_draws_and_preserves_cache() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("x^2").expect("curve");
+        let _buf = render_to_buffer(&mut app, 80, 24);
+        let cold = app.plot_cache_rebuilds;
+
+        // Toggle the overlay on and trace (0, 1) on x^2, where f'(1) = 2.
+        app.handle_key(press(KeyCode::Char('T'), KeyModifiers::SHIFT));
+        assert!(app.show_tangent, "Shift+T enables the overlay");
+        app.trace = Some((0, 1.0, 1.0));
+        let buf = render_to_buffer(&mut app, 80, 24);
+        assert_eq!(
+            app.plot_cache_rebuilds, cold,
+            "tangent overlay never rebuilds the cached canvas"
+        );
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(
+            text.contains("m = 2"),
+            "slope label missing from the frame: {text:?}"
+        );
+
+        // Toggling off removes the label again (still no rebuild).
+        app.handle_key(press(KeyCode::Char('T'), KeyModifiers::SHIFT));
+        assert!(!app.show_tangent);
+        let buf = render_to_buffer(&mut app, 80, 24);
+        assert_eq!(app.plot_cache_rebuilds, cold);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(!text.contains("m = 2"), "label survived the toggle-off");
     }
 
     /// Stage 4 audit: one rotation step rebuilds the cached canvas exactly
