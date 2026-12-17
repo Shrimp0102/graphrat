@@ -196,6 +196,21 @@ pub enum AngleMode {
 thread_local! {
     static ANGLE_MODE: std::cell::Cell<AngleMode> =
         const { std::cell::Cell::new(AngleMode::Radians) };
+    /// Fast-evaluation mode: when set, heavy calculus (numerical integration)
+    /// uses a coarse-but-display-accurate path instead of full precision.
+    /// The TUI sets this during active drags and slider animations so panning
+    /// stays responsive on `int(...)`-heavy plots; mirrors [`ANGLE_MODE`].
+    static FAST_EVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set this thread's fast-evaluation flag (see [`FAST_EVAL`]).
+pub fn set_fast_eval(fast: bool) {
+    FAST_EVAL.set(fast);
+}
+
+/// This thread's current fast-evaluation flag.
+pub fn fast_eval() -> bool {
+    FAST_EVAL.get()
 }
 
 /// Set this thread's angle mode (affects [`eval`] and friends' circular
@@ -899,6 +914,12 @@ impl Parser {
                     if name.len() == 1 && name.as_bytes()[0].is_ascii_lowercase() && name != "y" {
                         return Ok(Expr::Var(name));
                     }
+                    // Single ASCII uppercase letters are list variables
+                    // (`L = [1, 2, 7, 10]`, then `mean(L)`). They are never
+                    // slider parameters — those are single lowercase letters.
+                    if name.len() == 1 && name.as_bytes()[0].is_ascii_uppercase() {
+                        return Ok(Expr::Var(name));
+                    }
                     // Desmos-style Greek-letter variables (sliders).
                     if GREEK_VARS.contains(&name.as_str()) {
                         return Ok(Expr::Var(name));
@@ -1029,8 +1050,7 @@ impl Parser {
                     }
                     match colon {
                         Some(c) => {
-                            let cond =
-                                parse_constraint(&self.tokens[s..c], self.input_len)?;
+                            let cond = parse_constraint(&self.tokens[s..c], self.input_len)?;
                             self.pos = c + 1;
                             let val = self.parse_expr(0)?;
                             branches.push((cond, val));
@@ -1044,8 +1064,7 @@ impl Parser {
                 }
                 if branches.is_empty() && default.is_none() {
                     return Err(ParseError {
-                        message: "piecewise expression is empty — e.g. {x < 0: -x, x}"
-                            .into(),
+                        message: "piecewise expression is empty — e.g. {x < 0: -x, x}".into(),
                         position: tok.pos,
                     });
                 }
@@ -1090,16 +1109,17 @@ impl Parser {
             });
         }
         // List-literal rules: lists only inside list functions, and the
-        // strict list functions require their list argument(s).
+        // strict list functions require their list argument(s) — a list
+        // literal or a variable that may hold one (`mean(L)`).
         if LIST_FNS.contains(&name.as_str()) && name != "min" && name != "max" {
             let pair = matches!(name.as_str(), "cov" | "covp" | "corr" | "spearman");
-            if !matches!(args.first(), Some(Expr::ListLit(_))) {
+            if !matches!(args.first(), Some(Expr::ListLit(_) | Expr::Var(_))) {
                 return Err(ParseError {
                     message: format!("'{name}' needs a list argument, e.g. {name}([1, 2, 3])"),
                     position: call_pos,
                 });
             }
-            if pair && !matches!(args.get(1), Some(Expr::ListLit(_))) {
+            if pair && !matches!(args.get(1), Some(Expr::ListLit(_) | Expr::Var(_))) {
                 return Err(ParseError {
                     message: format!("'{name}' needs two list arguments"),
                     position: call_pos,
@@ -1469,7 +1489,11 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
                 // reserved); unknown names still error in the expression
                 // parser, single letters stay slider parameters.
                 "z" => {
-                    return Ok(Parsed::Surface(parse_with(rhs.to_vec(), &["y"], input_len)?));
+                    return Ok(Parsed::Surface(parse_with(
+                        rhs.to_vec(),
+                        &["y"],
+                        input_len,
+                    )?));
                 }
                 "r" => {
                     let expr = parse_with(rhs.to_vec(), &["theta"], input_len)?;
@@ -1640,10 +1664,21 @@ fn parse_form(toks: &[Token], input_len: usize) -> Result<Parsed, ParseError> {
             collect_vars(&left, &mut vars);
             collect_vars(&right, &mut vars);
             let has_t = vars.iter().any(|v| v == "t");
+            // Tuple parts may use slider parameters (single lowercase
+            // letters except x/y, Greek-letter names) plus the constants
+            // and the parametric variable `t`. Multi-letter unknowns
+            // (theta, phi, ...) never tokenize as variables here.
             let bad: Vec<&str> = vars
                 .iter()
                 .map(String::as_str)
-                .filter(|v| !matches!(*v, "t" | "pi" | "e"))
+                .filter(|v| {
+                    !(matches!(*v, "t" | "pi" | "e" | "tau")
+                        || GREEK_VARS.contains(v)
+                        || (v.len() == 1
+                            && v.as_bytes()[0].is_ascii_lowercase()
+                            && *v != "x"
+                            && *v != "y"))
+                })
                 .collect();
             if !bad.is_empty() {
                 let msg = if bad.contains(&"x") {
@@ -1936,11 +1971,20 @@ const SUM_MAX_TERMS: i64 = 100_000;
 /// first (a `sum`/`int`/derivative index shadows an outer binding), then
 /// `pi`/`e` as constants; anything else is NaN. NaN/Inf propagate for
 /// undefined values (asymptotes, domain errors) — callers break segments.
-pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
+pub fn eval_bind<'a>(expr: &'a Expr, binds: &[(&'a str, f64)]) -> f64 {
+    let mut env = binds.to_vec();
+    eval_env(expr, &mut env)
+}
+
+/// Internal evaluator over a mutable binder stack: `sum`/`prod`/`d/dx`/
+/// `int` push their index variable once and mutate it in place per
+/// iteration instead of copying the environment every time. Every push
+/// is paired with a pop, including the early NaN exits.
+fn eval_env<'a>(expr: &'a Expr, env: &mut Vec<(&'a str, f64)>) -> f64 {
     match expr {
         Expr::Num(n) => *n,
         Expr::Var(n) => {
-            if let Some((_, v)) = binds.iter().rev().find(|(name, _)| *name == n.as_str()) {
+            if let Some((_, v)) = env.iter().rev().find(|(name, _)| *name == n.as_str()) {
                 *v
             } else if n == "pi" {
                 std::f64::consts::PI
@@ -1952,15 +1996,15 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
                 f64::NAN // unreachable: validated at parse time
             }
         }
-        Expr::Neg(a) => -eval_bind(a, binds),
-        Expr::Add(a, b) => eval_bind(a, binds) + eval_bind(b, binds),
-        Expr::Sub(a, b) => eval_bind(a, binds) - eval_bind(b, binds),
-        Expr::Mul(a, b) => eval_bind(a, binds) * eval_bind(b, binds),
-        Expr::Div(a, b) => eval_bind(a, binds) / eval_bind(b, binds),
-        Expr::Pow(a, b) => eval_bind(a, binds).powf(eval_bind(b, binds)),
-        Expr::Call(fname, args) => eval_call(fname, args, binds),
+        Expr::Neg(a) => -eval_env(a, env),
+        Expr::Add(a, b) => eval_env(a, env) + eval_env(b, env),
+        Expr::Sub(a, b) => eval_env(a, env) - eval_env(b, env),
+        Expr::Mul(a, b) => eval_env(a, env) * eval_env(b, env),
+        Expr::Div(a, b) => eval_env(a, env) / eval_env(b, env),
+        Expr::Pow(a, b) => eval_env(a, env).powf(eval_env(b, env)),
+        Expr::Call(fname, args) => eval_call(fname, args, env),
         Expr::Fact(a) => {
-            let v = eval_bind(a, binds);
+            let v = eval_env(a, env);
             if v.fract() == 0.0 && (0.0..=170.0).contains(&v) {
                 let mut acc = 1.0;
                 for i in 1..=v as u32 {
@@ -1971,7 +2015,7 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
                 f64::NAN
             }
         }
-        Expr::Percent(a) => eval_bind(a, binds) / 100.0,
+        Expr::Percent(a) => eval_env(a, env) / 100.0,
         Expr::ListLit(_) => f64::NAN, // validated away at parse time
         Expr::Piecewise { branches, default } => {
             // First branch whose condition holds wins; the trailing
@@ -1980,13 +2024,13 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
                 if cond
                     .checks
                     .iter()
-                    .all(|(l, op, r)| op.test(eval_bind(l, binds), eval_bind(r, binds)))
+                    .all(|(l, op, r)| op.test(eval_env(l, env), eval_env(r, env)))
                 {
-                    return eval_bind(val, binds);
+                    return eval_env(val, env);
                 }
             }
             match default {
-                Some(d) => eval_bind(d, binds),
+                Some(d) => eval_env(d, env),
                 None => f64::NAN,
             }
         }
@@ -1996,8 +2040,8 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
             to,
             body,
         } => {
-            let a = eval_bind(from, binds);
-            let b = eval_bind(to, binds);
+            let a = eval_env(from, env);
+            let b = eval_env(to, env);
             if !a.is_finite() || !b.is_finite() {
                 return f64::NAN;
             }
@@ -2008,16 +2052,21 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
             if hi - lo + 1 > SUM_MAX_TERMS {
                 return f64::NAN;
             }
+            // Push the index once; the loop mutates it in place. A NaN
+            // term stops the walk and the entry is still popped below.
+            env.push((var.as_str(), 0.0));
+            let idx = env.len() - 1;
             let mut total = 1.0;
             for k in lo..=hi {
-                let mut nb: Vec<(&str, f64)> = binds.to_vec();
-                nb.push((var.as_str(), k as f64));
-                let term = eval_bind(body, &nb);
+                env[idx].1 = k as f64;
+                let term = eval_env(body, env);
                 if term.is_nan() {
-                    return f64::NAN;
+                    total = f64::NAN;
+                    break;
                 }
                 total *= term;
             }
+            env.pop();
             total
         }
         Expr::Sum {
@@ -2026,8 +2075,8 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
             to,
             body,
         } => {
-            let a = eval_bind(from, binds);
-            let b = eval_bind(to, binds);
+            let a = eval_env(from, env);
+            let b = eval_env(to, env);
             if !a.is_finite() || !b.is_finite() {
                 return f64::NAN;
             }
@@ -2038,16 +2087,21 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
             if hi - lo + 1 > SUM_MAX_TERMS {
                 return f64::NAN;
             }
+            // Push the index once; the loop mutates it in place. A NaN
+            // term stops the walk and the entry is still popped below.
+            env.push((var.as_str(), 0.0));
+            let idx = env.len() - 1;
             let mut total = 0.0;
             for k in lo..=hi {
-                let mut nb: Vec<(&str, f64)> = binds.to_vec();
-                nb.push((var.as_str(), k as f64));
-                let term = eval_bind(body, &nb);
+                env[idx].1 = k as f64;
+                let term = eval_env(body, env);
                 if term.is_nan() {
-                    return f64::NAN;
+                    total = f64::NAN;
+                    break;
                 }
                 total += term;
             }
+            env.pop();
             total
         }
         Expr::Integral {
@@ -2056,18 +2110,18 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
             from,
             to,
         } => {
-            let a = eval_bind(from, binds);
-            let b = eval_bind(to, binds);
+            let a = eval_env(from, env);
+            let b = eval_env(to, env);
             if !a.is_finite() || !b.is_finite() {
                 return f64::NAN;
             }
-            simpson(body, var, binds, a, b)
+            simpson(body, var.as_str(), env, a, b)
         }
         Expr::Deriv { var, body } => {
             // Central difference at the variable's current value: exact for
             // polynomials up to cubic order; h scaled with |v| to keep the
             // truncation/cancellation balance reasonable near zero.
-            let v = match binds.iter().rev().find(|(n, _)| *n == var.as_str()) {
+            let v = match env.iter().rev().find(|(n, _)| *n == var.as_str()) {
                 Some((_, v)) => *v,
                 None => return f64::NAN, // e.g. d/dt with no t in scope
             };
@@ -2075,11 +2129,14 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
                 return f64::NAN;
             }
             let h = 1e-6 * v.abs().max(1.0);
-            let mut fp: Vec<(&str, f64)> = binds.to_vec();
-            fp.push((var.as_str(), v + h));
-            let mut fm: Vec<(&str, f64)> = binds.to_vec();
-            fm.push((var.as_str(), v - h));
-            (eval_bind(body, &fp) - eval_bind(body, &fm)) / (2.0 * h)
+            // One env entry, moved to v+h then v-h — no per-side copies.
+            env.push((var.as_str(), v + h));
+            let idx = env.len() - 1;
+            let f_plus = eval_env(body, env);
+            env[idx].1 = v - h;
+            let f_minus = eval_env(body, env);
+            env.pop();
+            (f_plus - f_minus) / (2.0 * h)
         }
     }
 }
@@ -2087,12 +2144,19 @@ pub fn eval_bind(expr: &Expr, binds: &[(&str, f64)]) -> f64 {
 /// Evaluate a multi-argument or list function (Desmos semantics).
 /// Single-argument built-ins fall through to [`FUNCTIONS`]; unknown names
 /// (user functions the editor has not defined yet) evaluate to NaN.
-fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
-    let ev = |i: usize| eval_bind(&args[i], binds);
+fn eval_call<'a>(fname: &str, args: &'a [Expr], env: &mut Vec<(&'a str, f64)>) -> f64 {
+    // A closure would hold a mutable capture of the binder stack for its
+    // whole lifetime and block the eval_list calls below; the macro
+    // reborrows per invocation instead.
+    macro_rules! ev {
+        ($i:expr) => {
+            eval_env(&args[$i], env)
+        };
+    }
     match fname {
-        "log" if args.len() == 1 => ev(0).log10(),
+        "log" if args.len() == 1 => ev!(0).log10(),
         "log" if args.len() == 2 => {
-            let (b, v) = (ev(0), ev(1));
+            let (b, v) = (ev!(0), ev!(1));
             if b <= 0.0 || (b - 1.0).abs() < f64::EPSILON {
                 f64::NAN
             } else {
@@ -2100,7 +2164,7 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             }
         }
         "mod" => {
-            let (a, b) = (ev(0), ev(1));
+            let (a, b) = (ev!(0), ev!(1));
             if !a.is_finite() || !b.is_finite() || b == 0.0 {
                 f64::NAN
             } else {
@@ -2108,7 +2172,7 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             }
         }
         "atan2" => {
-            let (y, x) = (ev(0), ev(1));
+            let (y, x) = (ev!(0), ev!(1));
             if !y.is_finite() || !x.is_finite() {
                 f64::NAN
             } else {
@@ -2116,16 +2180,16 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             }
         }
         "hypot" => {
-            let (a, b) = (ev(0), ev(1));
+            let (a, b) = (ev!(0), ev!(1));
             if !a.is_finite() || !b.is_finite() {
                 f64::NAN
             } else {
                 a.hypot(b)
             }
         }
-        "round" if args.len() == 1 => ev(0).round(),
+        "round" if args.len() == 1 => ev!(0).round(),
         "round" if args.len() == 2 => {
-            let (v, p) = (ev(0), ev(1));
+            let (v, p) = (ev!(0), ev!(1));
             if !v.is_finite() || !p.is_finite() || p < 0.0 || p > 15.0 {
                 f64::NAN
             } else {
@@ -2136,7 +2200,7 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
         "gcd" | "lcm" => {
             let mut vals: Vec<i64> = Vec::with_capacity(args.len());
             for a in args {
-                let v = eval_bind(a, binds);
+                let v = eval_env(a, env);
                 if !v.is_finite() || v.fract() != 0.0 || v.abs() > 9e15 {
                     return f64::NAN;
                 }
@@ -2161,7 +2225,7 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             }
         }
         "nthroot" => {
-            let (n, x) = (ev(0), ev(1));
+            let (n, x) = (ev!(0), ev!(1));
             if !n.is_finite() || !x.is_finite() || n < 1.0 || n.fract() != 0.0 || n > 64.0 {
                 f64::NAN
             } else if x < 0.0 {
@@ -2176,7 +2240,7 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             }
         }
         "nCr" | "nPr" => {
-            let (n, r) = (ev(0), ev(1));
+            let (n, r) = (ev!(0), ev!(1));
             if !n.is_finite()
                 || !r.is_finite()
                 || n.fract() != 0.0
@@ -2204,12 +2268,12 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
         "min" | "max" => {
             // One list argument, or variadic numbers.
             let vals: Vec<f64> = if args.len() == 1 {
-                match eval_list(&args[0], binds) {
+                match eval_list(&args[0], env) {
                     Some(v) => v,
                     None => return f64::NAN,
                 }
             } else {
-                args.iter().map(|a| eval_bind(a, binds)).collect()
+                args.iter().map(|a| eval_env(a, env)).collect()
             };
             if vals.is_empty() {
                 return f64::NAN;
@@ -2221,7 +2285,7 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             }
         }
         "mean" | "median" | "total" | "count" | "stdev" | "stdevp" | "var" | "mad" => {
-            let v = match eval_list(&args[0], binds) {
+            let v = match eval_list(&args[0], env) {
                 Some(v) if !v.is_empty() => v,
                 _ => return f64::NAN,
             };
@@ -2265,11 +2329,11 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             }
         }
         "quartile" | "quantile" => {
-            let v = match eval_list(&args[0], binds) {
+            let v = match eval_list(&args[0], env) {
                 Some(v) if !v.is_empty() => v,
                 _ => return f64::NAN,
             };
-            let q = ev(1);
+            let q = ev!(1);
             let scale = if fname == "quartile" { 4.0 } else { 1.0 };
             if !q.is_finite() || q < 0.0 || q > scale {
                 return f64::NAN;
@@ -2279,11 +2343,11 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             quantile_sorted(&s, q / scale)
         }
         "cov" | "covp" | "corr" | "spearman" => {
-            let xs = match eval_list(&args[0], binds) {
+            let xs = match eval_list(&args[0], env) {
                 Some(v) if !v.is_empty() => v,
                 _ => return f64::NAN,
             };
-            let ys = match eval_list(&args[1], binds) {
+            let ys = match eval_list(&args[1], env) {
                 Some(v) if !v.is_empty() => v,
                 _ => return f64::NAN,
             };
@@ -2309,7 +2373,7 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
             }
         }
         _ => {
-            let v = eval_bind(&args[0], binds);
+            let v = eval_env(&args[0], env);
             let Some((_, f)) = FUNCTIONS.iter().find(|(n, _)| *n == fname) else {
                 return f64::NAN;
             };
@@ -2327,9 +2391,9 @@ fn eval_call(fname: &str, args: &[Expr], binds: &[(&str, f64)]) -> f64 {
 }
 
 /// Evaluate a literal-list argument; `None` for non-list expressions.
-fn eval_list(expr: &Expr, binds: &[(&str, f64)]) -> Option<Vec<f64>> {
+fn eval_list<'a>(expr: &'a Expr, env: &mut Vec<(&'a str, f64)>) -> Option<Vec<f64>> {
     match expr {
-        Expr::ListLit(elems) => Some(elems.iter().map(|e| eval_bind(e, binds)).collect()),
+        Expr::ListLit(elems) => Some(elems.iter().map(|e| eval_env(e, env)).collect()),
         _ => None,
     }
 }
@@ -2356,9 +2420,7 @@ fn expr_has_list_lit(expr: &Expr) -> bool {
                     .iter()
                     .any(|(l, _, r)| expr_has_list_lit(l) || expr_has_list_lit(r))
                     || expr_has_list_lit(val)
-            }) || default
-                .as_ref()
-                .is_some_and(|d| expr_has_list_lit(d))
+            }) || default.as_ref().is_some_and(|d| expr_has_list_lit(d))
         }
     }
 }
@@ -2435,13 +2497,22 @@ fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
 }
 
 /// Composite Simpson rule over `n` panels.
-fn simpson_panels(body: &Expr, var: &str, binds: &[(&str, f64)], a: f64, b: f64, n: usize) -> f64 {
-    let f = |t: f64| {
-        let mut nb: Vec<(&str, f64)> = binds.to_vec();
-        nb.push((var, t));
-        eval_bind(body, &nb)
-    };
+fn simpson_panels<'a>(
+    body: &'a Expr,
+    var: &'a str,
+    env: &mut Vec<(&'a str, f64)>,
+    a: f64,
+    b: f64,
+    n: usize,
+) -> f64 {
     let h = (b - a) / n as f64;
+    // Push the index once; each evaluation just updates it in place.
+    env.push((var, a));
+    let idx = env.len() - 1;
+    let mut f = |t: f64| {
+        env[idx].1 = t;
+        eval_env(body, env)
+    };
     let mut acc = f(a) + f(b);
     let mut i = 1usize;
     while i < n {
@@ -2449,21 +2520,31 @@ fn simpson_panels(body: &Expr, var: &str, binds: &[(&str, f64)], a: f64, b: f64,
         acc += w * f(a + i as f64 * h);
         i += 1;
     }
+    env.pop();
     acc * h / 3.0
 }
 
-/// M6 definite integral: composite Simpson with Richardson refinement —
-/// double the panel count until two successive estimates agree to ~1e-10
-/// relative (capped at 8 refinements).
-fn simpson(body: &Expr, var: &str, binds: &[(&str, f64)], a: f64, b: f64) -> f64 {
+/// M6 definite integral: composite Simpson with Richardson refinement.
+///
+/// Full-precision mode doubles the panel count until two successive
+/// estimates agree to ~1e-10 relative (capped at 8 refinements). In
+/// fast-eval mode ([`set_fast_eval`]) — during active drags and slider
+/// animations — it starts coarser (16 panels) and refines at most twice to
+/// ~1e-5 relative, which is plenty for display and keeps `int(...)`-heavy
+/// plots interactive.
+fn simpson<'a>(body: &'a Expr, var: &'a str, env: &mut Vec<(&'a str, f64)>, a: f64, b: f64) -> f64 {
     if a == b {
         return 0.0;
     }
-    let mut n = 64usize;
-    let mut prev = simpson_panels(body, var, binds, a, b, n);
-    for _ in 0..8 {
-        let next = simpson_panels(body, var, binds, a, b, n * 2);
-        if (next - prev).abs() <= 1e-10 * next.abs().max(1.0) {
+    let (mut n, max_refine, tol) = if FAST_EVAL.get() {
+        (16usize, 2usize, 1e-5f64)
+    } else {
+        (64usize, 8usize, 1e-10f64)
+    };
+    let mut prev = simpson_panels(body, var, env, a, b, n);
+    for _ in 0..max_refine {
+        let next = simpson_panels(body, var, env, a, b, n * 2);
+        if (next - prev).abs() <= tol * next.abs().max(1.0) {
             return next;
         }
         prev = next;
@@ -2491,12 +2572,18 @@ pub fn eval2(expr: &Expr, x: f64, y: f64) -> f64 {
 
 /// M4: names of the slider parameters in a parsed curve — single lowercase
 /// letters other than x/y, in first-appearance order, deduplicated.
-/// Regression models are excluded (the fit determines their coefficients),
-/// and polar/point/parametric/list forms have no parameters.
+/// Regression models are excluded (the fit determines their coefficients);
+/// polar/list forms have no parameters, and parametric forms never expose
+/// `t` (it is the curve variable, not a slider).
 pub fn param_names(kind: &Parsed) -> Vec<String> {
+    // `t` is the parametric variable: on Parametric forms it must never
+    // become a slider parameter. Constrained wraps recurse, so the
+    // recursive call sees an inner Parametric directly.
+    let exclude_t = matches!(kind, Parsed::Parametric(..));
     let exprs: Vec<&Expr> = match kind {
         Parsed::Explicit(e) | Parsed::Implicit(e) | Parsed::Surface(e) => vec![e],
         Parsed::Inequality(a, _, b) => vec![a, b],
+        Parsed::Point(a, b) | Parsed::Parametric(a, b) => vec![a, b],
         Parsed::Constrained(inner, _) => return param_names(inner),
         _ => Vec::new(),
     };
@@ -2507,10 +2594,11 @@ pub fn param_names(kind: &Parsed) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for v in vars {
         // Slider-eligible: single lowercase letters (except x/y) and
-        // Desmos-style Greek-letter names.
-        let is_param =
-            (v.len() == 1 && v.as_bytes()[0].is_ascii_lowercase() && v != "x" && v != "y")
-                || GREEK_VARS.contains(&v.as_str());
+        // Desmos-style Greek-letter names; `t` stays the parametric
+        // variable.
+        let is_param = !(exclude_t && v == "t")
+            && ((v.len() == 1 && v.as_bytes()[0].is_ascii_lowercase() && v != "x" && v != "y")
+                || GREEK_VARS.contains(&v.as_str()));
         if is_param && !out.contains(&v) {
             out.push(v);
         }
@@ -2562,7 +2650,10 @@ fn split_product_runs(toks: Vec<Token>) -> Vec<Token> {
 fn is_known_ident(name: &str) -> bool {
     FUNCTIONS.iter().any(|(n, _)| *n == name)
         || NARY.iter().any(|(n, _, _)| *n == name)
-        || matches!(name, "sum" | "int" | "prod" | "pi" | "e" | "tau" | "theta" | "phi")
+        || matches!(
+            name,
+            "sum" | "int" | "prod" | "pi" | "e" | "tau" | "theta" | "phi"
+        )
         || GREEK_VARS.contains(&name)
 }
 
@@ -2681,7 +2772,11 @@ fn subst_inner(
                                 .checks
                                 .iter()
                                 .map(|(l, op, r)| {
-                                    (subst_inner(l, params, skip), *op, subst_inner(r, params, skip))
+                                    (
+                                        subst_inner(l, params, skip),
+                                        *op,
+                                        subst_inner(r, params, skip),
+                                    )
                                 })
                                 .collect(),
                         },
@@ -2710,14 +2805,16 @@ pub fn subst_params_kind(kind: &Parsed, params: &std::collections::HashMap<Strin
             let checks = c
                 .checks
                 .iter()
-                .map(|(lhs, op, rhs)| {
-                    (subst_params(lhs, params), *op, subst_params(rhs, params))
-                })
+                .map(|(lhs, op, rhs)| (subst_params(lhs, params), *op, subst_params(rhs, params)))
                 .collect();
             Parsed::Constrained(
                 Box::new(subst_params_kind(inner, params)),
                 Constraint { checks },
             )
+        }
+        Parsed::Point(x, y) => Parsed::Point(subst_params(x, params), subst_params(y, params)),
+        Parsed::Parametric(x, y) => {
+            Parsed::Parametric(subst_params(x, params), subst_params(y, params))
         }
         other => other.clone(),
     }
@@ -2769,7 +2866,12 @@ pub fn subst_defs_kind(
         ),
         Parsed::PointList(pts) => Parsed::PointList(
             pts.iter()
-                .map(|(x, y)| Ok((sd(x, vars, funcs, &empty, 0)?, sd(y, vars, funcs, &empty, 0)?)))
+                .map(|(x, y)| {
+                    Ok((
+                        sd(x, vars, funcs, &empty, 0)?,
+                        sd(y, vars, funcs, &empty, 0)?,
+                    ))
+                })
                 .collect::<Result<Vec<_>, ParseError>>()?,
         ),
         Parsed::Polar(e) => Parsed::Polar(sd(e, vars, funcs, &empty, 0)?),
@@ -2797,7 +2899,10 @@ pub fn subst_defs_kind(
                     ))
                 })
                 .collect::<Result<Vec<_>, ParseError>>()?;
-            Parsed::Constrained(Box::new(subst_defs_kind(inner, vars, funcs)?), Constraint { checks })
+            Parsed::Constrained(
+                Box::new(subst_defs_kind(inner, vars, funcs)?),
+                Constraint { checks },
+            )
         }
         other => other.clone(),
     })
@@ -3072,9 +3177,7 @@ fn sp(e: &Expr, param: &str, arg: &Expr, binds: &[String]) -> Expr {
                     let checks = cond
                         .checks
                         .iter()
-                        .map(|(l, op, r)| {
-                            (sp(l, param, arg, binds), *op, sp(r, param, arg, binds))
-                        })
+                        .map(|(l, op, r)| (sp(l, param, arg, binds), *op, sp(r, param, arg, binds)))
                         .collect();
                     (Constraint { checks }, sp(val, param, arg, binds))
                 })
@@ -3378,6 +3481,46 @@ mod tests {
     }
 
     #[test]
+    fn tuple_slider_params() {
+        // Slider parameters are allowed inside point/parametric tuples.
+        let kind = curve("(a, a^2)");
+        assert!(matches!(kind, Parsed::Point(..)), "expected point");
+        assert_eq!(param_names(&kind), vec!["a".to_string()]);
+        // Greek-letter parameters work the same way.
+        let kind = curve("(alpha, alpha^2)");
+        assert!(matches!(kind, Parsed::Point(..)));
+        assert_eq!(param_names(&kind), vec!["alpha".to_string()]);
+        // Parametric: sliders are exposed, but `t` never becomes one.
+        let kind = curve("(a*cos(t), b*sin(t))");
+        assert!(
+            matches!(kind, Parsed::Parametric(..)),
+            "expected parametric"
+        );
+        assert_eq!(
+            param_names(&kind),
+            vec!["a".to_string(), "b".to_string()],
+            "t must not become a slider parameter"
+        );
+        // Constrained parametric unwraps to the same parameter set.
+        let kind = curve("(a*cos(t), b*sin(t)) {t>=0}");
+        assert!(matches!(kind, Parsed::Constrained(..)));
+        assert_eq!(param_names(&kind), vec!["a".to_string(), "b".to_string()]);
+        // Plain circles keep no parameters.
+        let kind = curve("(cos(t), sin(t))");
+        assert!(matches!(kind, Parsed::Parametric(..)));
+        assert!(param_names(&kind).is_empty());
+        // Constant-only tuples still parse with no parameters.
+        let kind = curve("(2, 3)");
+        assert!(matches!(kind, Parsed::Point(..)));
+        assert!(param_names(&kind).is_empty());
+        // The old validation still holds: x/y and unknown multi-letter
+        // names are rejected.
+        assert!(parse_curve("(x, 2)").is_err());
+        assert!(parse_curve("(2, x)").is_err());
+        assert!(parse_curve("(2, theta)").is_err());
+    }
+
+    #[test]
     fn curve_form_errors() {
         let bad = [
             "(x, 2)",     // x is not allowed in tuples
@@ -3413,6 +3556,25 @@ mod tests {
         assert!(eval_var(&expr, "theta", std::f64::consts::FRAC_PI_2).abs() < 1e-12);
         // eval() is eval_var with "x".
         assert_eq!(eval(&parse_ok("x+1"), 2.0), 3.0);
+    }
+
+    #[test]
+    fn eval_env_binder_stack_balanced() {
+        // Nested binders resolve innermost-first and stay balanced:
+        // sum(k=1..3, sum(j=1..3, k*j)) = 6 + 12 + 18 = 36.
+        let nested = parse_ok("sum(k=1..3, sum(j=1..3, k*j))");
+        assert_eq!(eval_bind(&nested, &[]), 36.0);
+
+        // A NaN term stops a sum early; the pushed index entry must still
+        // be popped so the surrounding binding is untouched.
+        let poisoned = parse_ok("x + sum(k=1..3, sqrt(-k))");
+        assert!(eval_bind(&poisoned, &[("x", 2.0)]).is_nan());
+
+        // Stronger: after an interrupted sum, a sibling evaluation must see
+        // a clean stack — the outer `k` is unbound here, so a leaked index
+        // entry would make this 6 + 3 = 9 instead of NaN.
+        let leaked = parse_ok("sum(k=1..3, k) + k");
+        assert!(eval_bind(&leaked, &[]).is_nan());
     }
 
     #[test]
@@ -3625,10 +3787,7 @@ mod tests {
         // `y` is a surface variable here (elsewhere it stays reserved).
         assert!((eval2(&e, 1.0, 2.0) - 5.0).abs() < 1e-12);
         // Slider parameters are collected for the sidebar.
-        assert_eq!(
-            param_names(&curve("z = a*x^2 + b*y")),
-            vec!["a", "b"]
-        );
+        assert_eq!(param_names(&curve("z = a*x^2 + b*y")), vec!["a", "b"]);
         // Surfaces don't take restrictions.
         assert!(parse_curve("z = x^2 {x >= 0}").is_err());
         // A bare `y = ...` stays an explicit curve, not a surface.
@@ -3757,6 +3916,19 @@ mod tests {
         // Roadmap acceptance: int(sin(x), x, 0, pi) = 2.
         let v = eval_at("int(sin(x), x, 0, pi)", 0.0);
         assert!((v - 2.0).abs() < 1e-9, "got {v}");
+    }
+
+    #[test]
+    fn fast_eval_simpson_keeps_integral_accurate() {
+        // Part 16: fast-eval mode (16-panel Simpson, at most 2 refinements,
+        // 1e-5 tolerance) must still land int(sin(x), x, 0, pi) within
+        // 1e-4 of 2.0 — coarse enough to keep pans responsive, accurate
+        // enough to display.
+        set_fast_eval(true);
+        let v = eval_at("int(sin(x), x, 0, pi)", 0.0);
+        set_fast_eval(false);
+        assert!((v - 2.0).abs() < 1e-4, "got {v}");
+        assert!(!fast_eval(), "flag reset");
     }
 
     #[test]

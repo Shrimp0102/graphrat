@@ -286,11 +286,7 @@ fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
             let juxtapose =
                 matches!(**a, Expr::Num(_)) && matches!(**b, Expr::Var(_) | Expr::Fact(_));
             if juxtapose {
-                hstack(
-                    &child_ops(a, 3, stack_ops),
-                    &child_ops(b, 3, stack_ops),
-                    "",
-                )
+                hstack(&child_ops(a, 3, stack_ops), &child_ops(b, 3, stack_ops), "")
             } else {
                 hstack(
                     &child_ops(a, 2, stack_ops),
@@ -398,7 +394,12 @@ fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
                 Blk::text(&inline(e))
             }
         }
-        Expr::Integral { var, from, to, body } => {
+        Expr::Integral {
+            var,
+            from,
+            to,
+            body,
+        } => {
             if stack_ops {
                 // ∫ with bounds stacked around the symbol, body to the right.
                 let f = inline(from);
@@ -607,13 +608,21 @@ fn curve_lines_ops(parsed: &Parsed, fallback: &str, stack_ops: bool) -> Vec<Stri
                 .join(", ")
         )],
         Parsed::Parametric(x, y) => {
-            let inner =
-                hstack(&expr_block_ops(x, stack_ops), &expr_block_ops(y, stack_ops), ", ");
+            let inner = hstack(
+                &expr_block_ops(x, stack_ops),
+                &expr_block_ops(y, stack_ops),
+                ", ",
+            );
             parens(&inner).lines
         }
         Parsed::Inequality(l, op, r) => {
             let gap = format!(" {} ", cmp_sym(*op));
-            hstack(&expr_block_ops(l, stack_ops), &expr_block_ops(r, stack_ops), &gap).lines
+            hstack(
+                &expr_block_ops(l, stack_ops),
+                &expr_block_ops(r, stack_ops),
+                &gap,
+            )
+            .lines
         }
         Parsed::Constrained(inner, c) => {
             let mut lines = curve_lines_ops(inner, fallback, stack_ops);
@@ -921,4 +930,3 @@ mod tests {
         );
     }
 }
-

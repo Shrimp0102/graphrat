@@ -10,7 +10,10 @@ pub mod pretty;
 
 use std::collections::{BTreeMap, HashMap};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 
 /// Construct a key-press event (crossterm has no `From<(KeyCode, mods)>`).
 fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
@@ -38,7 +41,25 @@ pub enum Action {
     Quit,
 }
 
+/// Axis scaling mode: `Linear` maps world coordinates straight to screen
+/// positions; `SemiLogY` puts y on a base-10 log scale; `LogLog` puts both
+/// axes on log scales. Cycled with Shift+L.
+///
+/// On log axes the viewport's bounds for that axis are base-10 *exponents*
+/// (e.g. `y_min..y_max = [-2.0, 2.0]` shows world y in `[0.01, 100]`),
+/// which makes pan/zoom multiplicative in world space with no changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AxisScale {
+    #[default]
+    Linear,
+    SemiLogY,
+    LogLog,
+}
+
 /// World-space viewport: the visible rectangle in math coordinates.
+///
+/// On log axes (`scale != AxisScale::Linear`), the log axis's bounds store
+/// base-10 exponents instead of world values (see [`AxisScale`]).
 ///
 /// Pure math — no rendering dependencies — so pan/zoom can be unit tested.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,16 +68,19 @@ pub struct Viewport {
     pub x_max: f64,
     pub y_min: f64,
     pub y_max: f64,
+    /// Axis scaling mode (default: [`AxisScale::Linear`]).
+    pub scale: AxisScale,
 }
 
 impl Default for Viewport {
-    /// Default view: roughly `[-10, 10]` on both axes.
+    /// Default view: roughly `[-10, 10]` on both axes, linear scales.
     fn default() -> Self {
         Self {
             x_min: -10.0,
             x_max: 10.0,
             y_min: -10.0,
             y_max: 10.0,
+            scale: AxisScale::Linear,
         }
     }
 }
@@ -70,33 +94,116 @@ impl Viewport {
         self.y_max - self.y_min
     }
 
-    /// Whether a world point lies inside the viewport rectangle.
+    /// True when x is on a base-10 log scale (x bounds are exponents).
+    pub fn log_x(&self) -> bool {
+        self.scale == AxisScale::LogLog
+    }
+
+    /// True when y is on a base-10 log scale (y bounds are exponents).
+    pub fn log_y(&self) -> bool {
+        self.scale != AxisScale::Linear
+    }
+
+    /// Map a world x into the axis's plot space: identity on a linear x
+    /// axis, `log10(x)` on a log x axis (where the viewport stores
+    /// exponents). Non-positive world values map to NaN — they have no
+    /// place on a log axis and clip away cleanly downstream.
+    pub fn world_to_plot_x(&self, x: f64) -> f64 {
+        if self.log_x() {
+            if x > 0.0 {
+                x.log10()
+            } else {
+                f64::NAN
+            }
+        } else {
+            x
+        }
+    }
+
+    /// Map a world y into the axis's plot space (see
+    /// [`Self::world_to_plot_x`]).
+    pub fn world_to_plot_y(&self, y: f64) -> f64 {
+        if self.log_y() {
+            if y > 0.0 {
+                y.log10()
+            } else {
+                f64::NAN
+            }
+        } else {
+            y
+        }
+    }
+
+    /// Map a plot-space x (viewport units: world on linear axes, exponent
+    /// on log axes) back to world coordinates.
+    pub fn plot_to_world_x(&self, px: f64) -> f64 {
+        if self.log_x() {
+            10f64.powf(px)
+        } else {
+            px
+        }
+    }
+
+    /// Map a plot-space y back to world coordinates (see
+    /// [`Self::plot_to_world_x`]).
+    pub fn plot_to_world_y(&self, py: f64) -> f64 {
+        if self.log_y() {
+            10f64.powf(py)
+        } else {
+            py
+        }
+    }
+
+    /// Whether a world point lies inside the viewport rectangle. On log
+    /// axes the point is mapped into plot space first, so non-positive
+    /// coordinates on a log axis are never on screen.
     pub fn on_screen(&self, x: f64, y: f64) -> bool {
-        x >= self.x_min && x <= self.x_max && y >= self.y_min && y <= self.y_max
+        let px = self.world_to_plot_x(x);
+        let py = self.world_to_plot_y(y);
+        px.is_finite()
+            && py.is_finite()
+            && px >= self.x_min
+            && px <= self.x_max
+            && py >= self.y_min
+            && py <= self.y_max
     }
 
     /// Map world x to a cell column within `area` (left-edge convention:
     /// column `col` covers `[x_min + col*span/w, x_min + (col+1)*span/w)`;
-    /// cell centers align with `cell_to_world`; clamped to the area).
+    /// cell centers align with `cell_to_world`; clamped to the area). The
+    /// world value is mapped into plot space first (`log10` on a log x
+    /// axis); a non-finite mapped value (non-positive on a log axis)
+    /// clamps to column 0.
     pub fn world_to_cell_x(&self, area: Rect, x: f64) -> u16 {
+        let x = self.world_to_plot_x(x);
+        if !x.is_finite() {
+            return 0;
+        }
         let frac = (x - self.x_min) / self.x_span();
         let col = frac * f64::from(area.width);
         col.clamp(0.0, f64::from(area.width.saturating_sub(1))) as u16
     }
 
     /// Map world y to a cell row within `area` (left-edge convention,
-    /// y_max at the top; clamped to the area).
+    /// y_max at the top; clamped to the area). Mapped into plot space
+    /// first, like [`Self::world_to_cell_x`].
     pub fn world_to_cell_y(&self, area: Rect, y: f64) -> u16 {
+        let y = self.world_to_plot_y(y);
+        if !y.is_finite() {
+            return 0;
+        }
         let frac = (self.y_max - y) / self.y_span();
         let row = frac * f64::from(area.height);
         row.clamp(0.0, f64::from(area.height.saturating_sub(1))) as u16
     }
 
-    /// Map a cell position back to world coordinates (cell centers).
+    /// Map a cell position back to world coordinates (cell centers). On
+    /// log axes the cell's plot-space coordinate is converted back through
+    /// `10^p`.
     pub fn cell_to_world(&self, area: Rect, col: u16, row: u16) -> (f64, f64) {
         let x = self.x_min + (f64::from(col) + 0.5) / f64::from(area.width) * self.x_span();
         let y = self.y_max - (f64::from(row) + 0.5) / f64::from(area.height) * self.y_span();
-        (x, y)
+        (self.plot_to_world_x(x), self.plot_to_world_y(y))
     }
 
     /// Pan by a fraction of the visible span (both axes).
@@ -126,7 +233,17 @@ impl Viewport {
     /// keeping the world point `(anchor_x, anchor_y)` at the same fractional
     /// screen position (Desmos-style scroll-to-cursor zoom). `factor > 1`
     /// zooms out, `factor < 1` zooms in.
+    ///
+    /// The anchor is a world-space point; on log axes it is mapped into
+    /// plot space (exponents) first so it stays put — identity on linear
+    /// axes. Pan/zoom themselves need no changes: shifting/scaling the
+    /// stored exponents is multiplication/division in world space.
     pub fn zoom_at(&mut self, factor: f64, anchor_x: f64, anchor_y: f64) {
+        let anchor_x = self.world_to_plot_x(anchor_x);
+        let anchor_y = self.world_to_plot_y(anchor_y);
+        if !(anchor_x.is_finite() && anchor_y.is_finite()) {
+            return; // off the log-domain edge — leave the view unchanged
+        }
         let fx = (anchor_x - self.x_min) / self.x_span();
         let fy = (anchor_y - self.y_min) / self.y_span();
         let new_x_span = self.x_span() * factor;
@@ -154,6 +271,12 @@ pub struct Curve {
     /// M4 slider parameters of this curve (names in first-appearance
     /// order); values live in [`App::params`]. Empty for most curves.
     pub params: Vec<String>,
+    /// M4 regression readout cache: the fit for this curve's
+    /// `Parsed::Regression` model, keyed by the exact dataset it was
+    /// fitted on (`(x, y)` f64 bit patterns) so hover/pan frames reuse
+    /// it instead of re-running the fit. `None` for non-regression
+    /// curves; reset whenever `kind` changes.
+    pub fit_cache: Option<(Vec<(u64, u64)>, FitResult)>,
 }
 
 impl Curve {
@@ -256,23 +379,35 @@ fn free_x_bound(e: &parser::Expr, bound: &[&str]) -> bool {
         Expr::Pow(a, b) => free_x_bound(a, bound) || free_x_bound(b, bound),
         Expr::Call(_, args) => args.iter().any(|a| free_x_bound(a, bound)),
         Expr::ListLit(items) => items.iter().any(|a| free_x_bound(a, bound)),
-        Expr::Sum { var, from, to, body } | Expr::Prod { var, from, to, body } => {
-            free_x_bound(from, bound)
-                || free_x_bound(to, bound)
-                || {
-                    let mut inner: Vec<&str> = bound.to_vec();
-                    inner.push(var);
-                    free_x_bound(body, &inner)
-                }
+        Expr::Sum {
+            var,
+            from,
+            to,
+            body,
         }
-        Expr::Integral { var, from, to, body } => {
-            free_x_bound(from, bound)
-                || free_x_bound(to, bound)
-                || {
-                    let mut inner: Vec<&str> = bound.to_vec();
-                    inner.push(var);
-                    free_x_bound(body, &inner)
-                }
+        | Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => {
+            free_x_bound(from, bound) || free_x_bound(to, bound) || {
+                let mut inner: Vec<&str> = bound.to_vec();
+                inner.push(var);
+                free_x_bound(body, &inner)
+            }
+        }
+        Expr::Integral {
+            var,
+            from,
+            to,
+            body,
+        } => {
+            free_x_bound(from, bound) || free_x_bound(to, bound) || {
+                let mut inner: Vec<&str> = bound.to_vec();
+                inner.push(var);
+                free_x_bound(body, &inner)
+            }
         }
         // d/dx of anything is a function of x in general — stay conservative.
         Expr::Deriv { var, body } => var == "x" || free_x_bound(body, bound),
@@ -488,7 +623,12 @@ pub enum SidebarHit {
 #[derive(Debug)]
 pub struct App {
     pub viewport: Viewport,
+    /// Viewport saved when entering log scale from linear (restored when
+    /// cycling back to linear via Shift+L).
+    pub pre_log_viewport: Option<Viewport>,
     pub help_visible: bool,
+    /// Scroll offset (in lines) of the help modal body (Part B).
+    pub help_scroll: u16,
     /// M6 function library (`l`): searchable example-expression palette.
     pub library_visible: bool,
     pub library_query: String,
@@ -520,6 +660,9 @@ pub struct App {
     pub template_kind: Option<String>,
     /// Parse error from the last committed expression, if any.
     pub last_error: Option<String>,
+    /// Part E: byte offset of the parse error inside the input buffer, so
+    /// the status bar can highlight the offending character.
+    pub last_error_pos: Option<usize>,
     /// Mouse trace point: (curve index, world x, world y).
     pub trace: Option<(usize, f64, f64)>,
     /// Area of the last rendered frame (for mapping mouse coordinates).
@@ -557,9 +700,21 @@ pub struct App {
     pub sidebar_w: Option<u16>,
     /// True while dragging the sidebar/plot divider (resizes the split).
     pub divider_drag: bool,
+    /// Part D: collapse/expand the expressions sidebar (`b` or Ctrl+B).
+    pub sidebar_visible: bool,
     /// M5: ASCII fallback for analysis markers (`[ui] markers = "ascii"`),
     /// for terminals/fonts that cannot render the diamond/circle glyphs.
     pub markers_ascii: bool,
+    /// `Shift+E`: residual overlay for regression curves — plot
+    /// `(x_i, y_i - y_hat(x_i))` for the visible fit.
+    pub show_residuals: bool,
+    /// True while `trace` sits on a snapped key point (root, extremum,
+    /// intersection); a left click there pins its coordinate callout.
+    pub trace_is_key: bool,
+    /// Pinned coordinate callouts `(curve idx, x, y)` — persistent until
+    /// curves or parameters change, Esc clears them, or another click on
+    /// the same point unpins it.
+    pub pinned_points: Vec<(usize, f64, f64)>,
     /// Angle unit for circular trig functions (`m` toggles, Desmos parity).
     /// Mirrored into the parser's thread-local mode on every change.
     pub angle_mode: parser::AngleMode,
@@ -577,6 +732,16 @@ pub struct App {
     /// Stretch: suppress per-curve snapshots while a session load rebuilds
     /// the curve list (one snapshot spans the whole load).
     no_undo: bool,
+    /// Cache of the static plot canvas cells (canvas fill, grid, curve
+    /// strokes — including marching squares, inequality shading, and
+    /// analysis markers — and tick labels), keyed on everything those
+    /// layers depend on. Hover tracing, selection changes, overlays, and
+    /// pinned-point clicks blit the cached cells instead of re-running
+    /// the solvers.
+    plot_cache: Option<PlotCache>,
+    /// Plot-cache telemetry: rebuilds (cache misses) and blits (hits).
+    plot_cache_rebuilds: u64,
+    plot_cache_hits: u64,
 }
 
 /// Stretch: undo snapshot of the document state — curve source text,
@@ -612,9 +777,7 @@ enum Definition {
 // Names the parser owns — they can never be redefined by the user.
 // `z` joins the set for the M6 surface form `z = f(x, y)`: definitions and
 // sliders may not claim it, same deal as `y`.
-const RESERVED_NAMES: &[&str] = &[
-    "x", "y", "z", "r", "t", "theta", "phi", "pi", "e", "tau",
-];
+const RESERVED_NAMES: &[&str] = &["x", "y", "z", "r", "t", "theta", "phi", "pi", "e", "tau"];
 
 /// Detect a user definition: `name = rhs` or `name(param) = rhs`.
 ///
@@ -706,7 +869,9 @@ impl App {
     pub fn empty() -> Self {
         Self {
             viewport: Viewport::default(),
+            pre_log_viewport: None,
             help_visible: false,
+            help_scroll: 0,
             library_visible: false,
             library_query: String::new(),
             library_sel: 0,
@@ -722,6 +887,7 @@ impl App {
             template_slot: 0,
             template_kind: None,
             last_error: None,
+            last_error_pos: None,
             trace: None,
             last_area: Rect::default(),
             theme: Theme::default(),
@@ -737,7 +903,11 @@ impl App {
             drag: None,
             sidebar_w: None,
             divider_drag: false,
+            sidebar_visible: true,
             markers_ascii: false,
+            show_residuals: false,
+            trace_is_key: false,
+            pinned_points: Vec::new(),
             angle_mode: parser::AngleMode::Radians,
             table_visible: false,
             user_vars: BTreeMap::new(),
@@ -745,6 +915,9 @@ impl App {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             no_undo: false,
+            plot_cache: None,
+            plot_cache_rebuilds: 0,
+            plot_cache_hits: 0,
         }
     }
 
@@ -1001,7 +1174,12 @@ impl App {
                     (name.clone(), Some(param.clone()), rhs.clone())
                 }
             };
-            parser::parse_expression(&rhs).map_err(|e| e.to_string())?;
+            if let Err(e) = parser::parse_expression(&rhs) {
+                // Part E: remember where the definition body failed to
+                // parse so the input bar can highlight it.
+                self.last_error_pos = Some(e.position);
+                return Err(e.to_string());
+            }
             self.push_undo();
             match param {
                 None => {
@@ -1012,13 +1190,21 @@ impl App {
                 }
             }
             self.refresh_curves();
-            self.last_error = None;
+            self.clear_error();
             return Ok(());
         }
         let (defs_v, defs_f) = self.compiled_defs();
-        let kind = parser::parse_curve(input)
+        // Part E: remember where the parse failed so the input bar can
+        // highlight the offending character.
+        let kind = match parser::parse_curve(input)
             .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(k) => k,
+            Err(e) => {
+                self.last_error_pos = Some(e.position);
+                return Err(e.to_string());
+            }
+        };
         self.push_undo();
         let params = parser::param_names(&kind);
         let kind = self.with_defaults(&kind);
@@ -1030,8 +1216,9 @@ impl App {
             color,
             visible: true,
             params,
+            fit_cache: None,
         });
-        self.last_error = None;
+        self.clear_error();
         Ok(())
     }
 
@@ -1076,9 +1263,14 @@ impl App {
                 // definitions and sliders keep both.
                 curve.params = parser::param_names(&kind);
                 curve.kind = self.with_defaults(&kind);
+                // A new kind invalidates any cached regression fit.
+                curve.fit_cache = None;
             }
         }
         self.curves = curves;
+        // Re-parsed kinds invalidate pinned callouts (indices/kinds may
+        // no longer match what was pinned).
+        self.pinned_points.clear();
     }
 
     /// M4: register default values (1.0) for any parameters in `kind` that
@@ -1102,11 +1294,14 @@ impl App {
                     .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
                 {
                     curve.kind = parser::subst_params_kind(&kind, &self.params);
+                    // A re-substituted kind invalidates any cached fit.
+                    curve.fit_cache = None;
                 }
             }
         }
         // A moved curve invalidates any pinned trace point.
         self.trace = None;
+        self.pinned_points.clear();
     }
 
     /// M4: the active parameter of the selected curve — (name, value) — or
@@ -1203,7 +1398,138 @@ impl App {
             return None;
         }
         self.push_undo();
+        self.pinned_points.clear();
         self.curves.pop()
+    }
+
+    /// Remove the *selected* curve (Desmos-style `d`), clamping the
+    /// selection afterwards. `delete_last` stays for direct/test use.
+    pub fn delete_selected(&mut self) -> Option<Curve> {
+        if self.curves.is_empty() {
+            return None;
+        }
+        self.push_undo();
+        let idx = self.selected.min(self.curves.len() - 1);
+        let removed = self.curves.remove(idx);
+        self.selected = self.selected.min(self.curves.len().saturating_sub(1));
+        self.trace = None;
+        self.pinned_points.clear();
+        self.param_idx = 0;
+        Some(removed)
+    }
+
+    /// Fit the view to every data point of the visible curves (Desmos-style
+    /// `f`): points, point lists, and data lists contribute `(x, y)` pairs;
+    /// function curves contribute nothing (their samples are unbounded).
+    /// Pads each side by 10% of the data extent (unit width when the data
+    /// is degenerate, e.g. a single point). Returns `false` and leaves the
+    /// viewport untouched when there is nothing to fit.
+    pub fn zoom_to_fit(&mut self) -> bool {
+        let mut xmin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for c in self.curves.iter().filter(|c| c.visible) {
+            match curve_parts(&c.kind).0 {
+                parser::Parsed::Point(..) => {
+                    if let Some((x, y)) = c.as_point() {
+                        xmin = xmin.min(x);
+                        xmax = xmax.max(x);
+                        ymin = ymin.min(y);
+                        ymax = ymax.max(y);
+                    }
+                }
+                parser::Parsed::PointList(pts) => {
+                    for (px, py) in pts {
+                        let (x, y) = (parser::eval(px, 0.0), parser::eval(py, 0.0));
+                        if x.is_finite() && y.is_finite() {
+                            xmin = xmin.min(x);
+                            xmax = xmax.max(x);
+                            ymin = ymin.min(y);
+                            ymax = ymax.max(y);
+                        }
+                    }
+                }
+                parser::Parsed::List(vals) => {
+                    for (i, v) in vals.iter().enumerate() {
+                        let (x, y) = (i as f64 + 1.0, *v);
+                        if y.is_finite() {
+                            xmin = xmin.min(x);
+                            xmax = xmax.max(x);
+                            ymin = ymin.min(y);
+                            ymax = ymax.max(y);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !xmin.is_finite() || !ymin.is_finite() {
+            self.status_note = Some("no data points to fit".to_string());
+            return false;
+        }
+        let dx = if (xmax - xmin).abs() < 1e-9 {
+            1.0
+        } else {
+            (xmax - xmin) * 0.1
+        };
+        let dy = if (ymax - ymin).abs() < 1e-9 {
+            1.0
+        } else {
+            (ymax - ymin) * 0.1
+        };
+        self.viewport = Viewport {
+            x_min: xmin - dx,
+            x_max: xmax + dx,
+            y_min: ymin - dy,
+            y_max: ymax + dy,
+            // Fitting works in world coordinates; the view returns to
+            // linear scale (log bounds are exponents, not world values).
+            scale: AxisScale::Linear,
+        };
+        self.trace = None;
+        self.status_note = Some("fit view to data".to_string());
+        true
+    }
+
+    /// Cycle the axis scales: `Linear` -> `SemiLogY` -> `LogLog` ->
+    /// `Linear` (Shift+L). On log axes the viewport's bounds for that axis
+    /// are base-10 exponents, so entering log mode converts the current
+    /// world bounds with `log10` — falling back to exponents `[-2.0, 2.0]`
+    /// (world `[0.01, 100]`) when the linear bounds include zero or
+    /// negative values, which have no place on a log axis. Leaving log
+    /// mode restores the viewport saved on entry.
+    pub fn cycle_axis_scale(&mut self) {
+        match self.viewport.scale {
+            AxisScale::Linear => {
+                self.pre_log_viewport = Some(self.viewport.clone());
+                self.viewport.scale = AxisScale::SemiLogY;
+                if self.viewport.y_min > 0.0 && self.viewport.y_max > self.viewport.y_min {
+                    self.viewport.y_min = self.viewport.y_min.log10();
+                    self.viewport.y_max = self.viewport.y_max.log10();
+                } else {
+                    self.viewport.y_min = -2.0;
+                    self.viewport.y_max = 2.0;
+                }
+                self.status_note = Some("semi-log y (Shift+L)".to_string());
+            }
+            AxisScale::SemiLogY => {
+                self.viewport.scale = AxisScale::LogLog;
+                if self.viewport.x_min > 0.0 && self.viewport.x_max > self.viewport.x_min {
+                    self.viewport.x_min = self.viewport.x_min.log10();
+                    self.viewport.x_max = self.viewport.x_max.log10();
+                } else {
+                    self.viewport.x_min = -2.0;
+                    self.viewport.x_max = 2.0;
+                }
+                self.status_note = Some("log-log (Shift+L)".to_string());
+            }
+            AxisScale::LogLog => {
+                self.viewport = self.pre_log_viewport.take().unwrap_or_default();
+                self.status_note = Some("linear axes".to_string());
+            }
+        }
+        self.trace = None;
     }
 
     /// Index of the selected curve, or `None` when there are no curves.
@@ -1220,9 +1546,17 @@ impl App {
         // Same pipeline as add_expression: resolve user definitions first,
         // then bake slider values (param names from the pre-substitution form).
         let (defs_v, defs_f) = self.compiled_defs();
-        let kind = parser::parse_curve(input)
+        // Part E: remember where the parse failed so the input bar can
+        // highlight the offending character.
+        let kind = match parser::parse_curve(input)
             .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(k) => k,
+            Err(e) => {
+                self.last_error_pos = Some(e.position);
+                return Err(e.to_string());
+            }
+        };
         if idx >= self.curves.len() {
             return Err("no such curve".to_string());
         }
@@ -1234,7 +1568,11 @@ impl App {
                 c.input = input.to_string();
                 c.kind = kind;
                 c.params = params;
-                self.last_error = None;
+                // The replacement kind invalidates any cached regression fit.
+                c.fit_cache = None;
+                // Pinned callouts may reference the replaced curve.
+                self.pinned_points.clear();
+                self.clear_error();
                 Ok(())
             }
             None => Err("no such curve".to_string()),
@@ -1306,6 +1644,7 @@ impl App {
                     color: pal[color_idx % pal.len()],
                     visible: *visible,
                     params,
+                    fit_cache: None,
                 });
             }
         }
@@ -1316,8 +1655,9 @@ impl App {
         // Stale interactions never survive an undo.
         self.editing = None;
         self.trace = None;
+        self.pinned_points.clear();
         self.drag = None;
-        self.last_error = None;
+        self.clear_error();
     }
 
     /// Undo the last document change (add/edit/delete/visibility/parameter).
@@ -1411,14 +1751,42 @@ impl App {
         if self.library_visible {
             return self.handle_library_key(key);
         }
+        // Part B: while the help modal is open, navigation keys scroll it
+        // instead of panning the viewport behind it.
+        if self.help_visible {
+            match (key.modifiers, key.code) {
+                (KeyModifiers::NONE, KeyCode::Up) | (KeyModifiers::NONE, KeyCode::Char('k')) => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1);
+                    return Action::Continue;
+                }
+                (KeyModifiers::NONE, KeyCode::Down) | (KeyModifiers::NONE, KeyCode::Char('j')) => {
+                    self.help_scroll = self.help_scroll.saturating_add(1);
+                    return Action::Continue;
+                }
+                (KeyModifiers::NONE, KeyCode::PageUp) => {
+                    self.help_scroll = self.help_scroll.saturating_sub(10);
+                    return Action::Continue;
+                }
+                (KeyModifiers::NONE, KeyCode::PageDown) => {
+                    self.help_scroll = self.help_scroll.saturating_add(10);
+                    return Action::Continue;
+                }
+                _ => {}
+            }
+        }
         match (key.modifiers, key.code) {
             (KeyModifiers::NONE, KeyCode::Char('q')) => Action::Quit,
-            // Esc unwinds: trace point first, then help, then quit.
+            // Esc unwinds: trace point first, then pinned callouts, then
+            // help, then quit.
             (KeyModifiers::NONE, KeyCode::Esc) => {
                 if self.trace.take().is_some() {
                     Action::Continue
+                } else if !self.pinned_points.is_empty() {
+                    self.pinned_points.clear();
+                    Action::Continue
                 } else if self.help_visible {
                     self.help_visible = false;
+                    self.help_scroll = 0;
                     Action::Continue
                 } else {
                     Action::Quit
@@ -1437,8 +1805,7 @@ impl App {
                 }
             }
             (KeyModifiers::NONE, KeyCode::Char('d')) => {
-                self.delete_last();
-                self.selected = self.selected.min(self.curves.len().saturating_sub(1));
+                self.delete_selected();
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('v')) => {
@@ -1504,6 +1871,18 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('h')) => {
                 self.help_visible = !self.help_visible;
+                self.help_scroll = 0;
+                Action::Continue
+            }
+            // Part D: collapse/expand the expressions sidebar.
+            (KeyModifiers::NONE, KeyCode::Char('b'))
+            | (KeyModifiers::CONTROL, KeyCode::Char('b')) => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.status_note = Some(if self.sidebar_visible {
+                    "sidebar shown".to_string()
+                } else {
+                    "sidebar hidden (b shows)".to_string()
+                });
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('l')) => {
@@ -1514,6 +1893,28 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('g')) => {
                 self.viewport.reset();
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('f')) => {
+                self.zoom_to_fit();
+                Action::Continue
+            }
+            // Residual overlay toggle — uppercase E, so the lowercase
+            // `e` (edit curve) binding is unaffected.
+            (_, KeyCode::Char('E')) => {
+                self.show_residuals = !self.show_residuals;
+                self.status_note = Some(if self.show_residuals {
+                    "residuals on".to_string()
+                } else {
+                    "residuals off".to_string()
+                });
+                Action::Continue
+            }
+            // Axis-scale cycle (Linear -> SemiLogY -> LogLog) — uppercase
+            // L, so the lowercase `l` (function library) binding is
+            // unaffected.
+            (_, KeyCode::Char('L')) => {
+                self.cycle_axis_scale();
                 Action::Continue
             }
             // M5: session save/load, CSV export, palette + aspect toggles.
@@ -1630,7 +2031,7 @@ impl App {
             KeyCode::Esc => {
                 self.exit_input();
                 self.editing = None;
-                self.last_error = None;
+                self.clear_error();
             }
             KeyCode::Enter => {
                 let input = self.input_buffer.trim().to_string();
@@ -1676,7 +2077,7 @@ impl App {
                     self.input_buffer.remove(byte);
                     self.input_caret -= 1;
                     self.refresh_template_slots();
-                    self.last_error = None;
+                    self.clear_error();
                 }
             }
             KeyCode::Delete => {
@@ -1685,7 +2086,7 @@ impl App {
                     let byte = self.byte_index(self.input_caret);
                     self.input_buffer.remove(byte);
                     self.refresh_template_slots();
-                    self.last_error = None;
+                    self.clear_error();
                 }
             }
             KeyCode::Left => self.input_caret = self.input_caret.saturating_sub(1),
@@ -1716,7 +2117,7 @@ impl App {
                 self.input_buffer.insert(byte, c);
                 self.input_caret += 1;
                 self.refresh_template_slots();
-                self.last_error = None;
+                self.clear_error();
             }
             _ => {}
         }
@@ -1731,6 +2132,12 @@ impl App {
         self.clear_template();
     }
 
+    /// Clear the displayed parse error and its highlight position (Part E).
+    fn clear_error(&mut self) {
+        self.last_error = None;
+        self.last_error_pos = None;
+    }
+
     /// Byte offset of the `char_idx`-th char (clamped to the string end).
     fn byte_index(&self, char_idx: usize) -> usize {
         self.input_buffer
@@ -1742,7 +2149,9 @@ impl App {
 
     /// Char index of a byte offset (clamped to the string end).
     fn char_index(&self, byte: usize) -> usize {
-        self.input_buffer[..byte.min(self.input_buffer.len())].chars().count()
+        self.input_buffer[..byte.min(self.input_buffer.len())]
+            .chars()
+            .count()
     }
 
     /// Leave template mode (buffer stays as typed — a half-filled template
@@ -1784,7 +2193,7 @@ impl App {
             self.input_caret = first;
             self.template_slot = 0;
         }
-        self.last_error = None;
+        self.clear_error();
     }
 
     /// Recompute the template's slot positions after a buffer edit, so Tab
@@ -1831,8 +2240,7 @@ impl App {
                 // ", x, " anchor, upper before the closing ')'.
                 let anchor: Vec<char> = ", x, ".chars().collect();
                 let a = (base..chars.len()).find(|&i| {
-                    i + anchor.len() <= chars.len()
-                        && chars[i..i + anchor.len()] == anchor[..]
+                    i + anchor.len() <= chars.len() && chars[i..i + anchor.len()] == anchor[..]
                 });
                 let close = chars.iter().rposition(|&c| c == ')');
                 match (a, close) {
@@ -1883,7 +2291,7 @@ impl App {
                 self.input_buffer.clear();
                 self.input_caret = 0;
                 self.clear_template();
-                self.last_error = None;
+                self.clear_error();
                 return;
             }
         };
@@ -1891,7 +2299,7 @@ impl App {
         self.input_buffer = self.input_history[idx].clone();
         self.input_caret = self.input_buffer.chars().count();
         self.clear_template();
-        self.last_error = None;
+        self.clear_error();
     }
 
     /// Mouse handling (0-based cell coordinates): hover traces the nearest
@@ -2000,8 +2408,20 @@ impl App {
                 let was_click = self.drag.as_ref().map(|d| !d.moved).unwrap_or(false);
                 self.drag = None;
                 if was_click {
-                    if let Some((i, _, _)) = self.trace {
+                    if let Some((i, x, y)) = self.trace {
                         self.selected = i;
+                        // Click a snapped key point to pin its coordinate
+                        // callout (Desmos-style click-to-pin); clicking the
+                        // same point again unpins it.
+                        if self.trace_is_key {
+                            if let Some(pos) = self.pinned_points.iter().position(|&(_, px, py)| {
+                                (px - x).abs() < 1e-4 && (py - y).abs() < 1e-4
+                            }) {
+                                self.pinned_points.remove(pos);
+                            } else {
+                                self.pinned_points.push((i, x, y));
+                            }
+                        }
                     }
                 }
                 Action::Continue
@@ -2075,7 +2495,7 @@ impl App {
         self.input_caret = 0;
         self.history_idx = None;
         self.clear_template();
-        self.last_error = None;
+        self.clear_error();
     }
 
     /// M6: library entries matching the query (category or expression
@@ -2152,7 +2572,7 @@ impl App {
         self.input_caret = self.input_buffer.chars().count();
         self.history_idx = None;
         self.clear_template();
-        self.last_error = None;
+        self.clear_error();
     }
 
     /// M5: keep the y span proportional to the x span so one world unit is
@@ -2257,16 +2677,32 @@ impl App {
     /// The UI layout for the last rendered area, applying the user's
     /// sidebar-width override (divider drag) when set.
     pub fn layout(&self) -> UiLayout {
-        match self.sidebar_w {
+        let mut lay = match self.sidebar_w {
             Some(w) => compute_layout_with(self.last_area, w),
             None => compute_layout(self.last_area),
+        };
+        if !self.sidebar_visible {
+            // Part D: collapsed sidebar — the plot spans the full body
+            // width and the sidebar rect collapses to zero width.
+            let body = body_rect(self.last_area);
+            lay.sidebar = Rect::new(body.x, body.y, 0, body.height);
+            lay.plot = Rect::new(body.x, body.y, body.width, body.height);
+            lay.plot_inner = Rect::new(
+                body.x.saturating_add(1),
+                body.y.saturating_add(1),
+                body.width.saturating_sub(2),
+                body.height.saturating_sub(2),
+            );
         }
+        lay
     }
 
-    /// Snap the trace to the visible curve nearest the cursor: explicit
-    /// curves by vertical distance, point curves by cell distance (within
-    /// ~2 cells); clear it when nothing is close. Polar/parametric curves
-    /// don't snap (no cursor-x correspondence).
+    /// Snap the trace to the visible curve nearest the cursor, Desmos-style:
+    /// key points (roots, extrema, pairwise intersections) of explicit
+    /// curves within 1.5 cells snap first and exactly; otherwise explicit
+    /// curves trace by vertical distance and point/parametric curves by
+    /// cell distance (within ~2 cells); clear it when nothing is close.
+    /// Polar and parametric curves trace their nearest sampled point.
     fn update_trace(&mut self, col: u16, row: u16) {
         let Some(inner) = self.plot_inner() else {
             return;
@@ -2278,6 +2714,26 @@ impl App {
         {
             return; // outside the plot: keep the last trace point
         }
+        let cx = f64::from(col - inner.x);
+        let cy = f64::from(row - inner.y);
+
+        // Key-point snapping (highest priority): a root, extremum, or
+        // intersection within 1.5 cells snaps the trace to the exact point.
+        let mut key: Option<(usize, f64, f64, f64)> = None; // (idx, d, x, y)
+        for (i, x, y) in self.key_points() {
+            let dx = f64::from(self.viewport.world_to_cell_x(inner, x)) - cx;
+            let dy = f64::from(self.viewport.world_to_cell_y(inner, y)) - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= 1.5 && key.is_none_or(|(_, bd, _, _)| d < bd) {
+                key = Some((i, d, x, y));
+            }
+        }
+        if let Some((i, _, x, y)) = key {
+            self.trace = Some((i, x, y));
+            self.trace_is_key = true;
+            return;
+        }
+
         let (wx, wy) = self
             .viewport
             .cell_to_world(inner, col - inner.x, row - inner.y);
@@ -2331,32 +2787,182 @@ impl App {
                         }
                     }
                 }
-                parser::Parsed::Polar(..) | parser::Parsed::Parametric(..) => {}
+                parser::Parsed::Polar(expr) => {
+                    if let Some((d, point)) = self.trace_param_series(inner, cx, cy, |th| {
+                        let r = parser::eval_var(expr, "theta", th);
+                        (r * th.cos(), r * th.sin())
+                    }) {
+                        if best.is_none_or(|(_, bd, _)| d < bd) {
+                            best = Some((i, d, point));
+                        }
+                    }
+                }
+                parser::Parsed::Parametric(xe, ye) => {
+                    if let Some((d, point)) = self.trace_param_series(inner, cx, cy, |t| {
+                        (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t))
+                    }) {
+                        if best.is_none_or(|(_, bd, _)| d < bd) {
+                            best = Some((i, d, point));
+                        }
+                    }
+                }
                 parser::Parsed::Implicit(..)
                 | parser::Parsed::Inequality(..)
                 | parser::Parsed::List(..)
                 | parser::Parsed::Regression(..)
                 | parser::Parsed::Surface(..) => {}
                 parser::Parsed::Constrained(inner_kind, restriction) => {
-                    // Trace the inner explicit part, skipping points the
-                    // restriction excludes.
-                    if let parser::Parsed::Explicit(expr) = inner_kind.as_ref() {
-                        let y = parser::eval(expr, wx);
-                        if !y.is_finite() || !restriction.holds(wx, y) {
-                            continue;
+                    match inner_kind.as_ref() {
+                        // Trace the inner explicit part, skipping points the
+                        // restriction excludes.
+                        parser::Parsed::Explicit(expr) => {
+                            let y = parser::eval(expr, wx);
+                            if !y.is_finite() || !restriction.holds(wx, y) {
+                                continue;
+                            }
+                            let d =
+                                (y - wy).abs() * f64::from(inner.height) / self.viewport.y_span();
+                            if best.is_none_or(|(_, bd, _)| d < bd) {
+                                best = Some((i, d, (wx, y)));
+                            }
                         }
-                        let d = (y - wy).abs() * f64::from(inner.height) / self.viewport.y_span();
-                        if best.is_none_or(|(_, bd, _)| d < bd) {
-                            best = Some((i, d, (wx, y)));
+                        parser::Parsed::Polar(expr) => {
+                            if let Some((d, point)) = self.trace_param_series(inner, cx, cy, |th| {
+                                let r = parser::eval_var(expr, "theta", th);
+                                let (x, y) = (r * th.cos(), r * th.sin());
+                                if restriction.holds(x, y) {
+                                    (x, y)
+                                } else {
+                                    (f64::NAN, f64::NAN)
+                                }
+                            }) {
+                                if best.is_none_or(|(_, bd, _)| d < bd) {
+                                    best = Some((i, d, point));
+                                }
+                            }
                         }
+                        parser::Parsed::Parametric(xe, ye) => {
+                            if let Some((d, point)) = self.trace_param_series(inner, cx, cy, |t| {
+                                let (x, y) =
+                                    (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
+                                if restriction.holds(x, y) {
+                                    (x, y)
+                                } else {
+                                    (f64::NAN, f64::NAN)
+                                }
+                            }) {
+                                if best.is_none_or(|(_, bd, _)| d < bd) {
+                                    best = Some((i, d, point));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
         match best {
-            Some((i, d, point)) if d <= 2.0 => self.trace = Some((i, point.0, point.1)),
-            _ => self.trace = None,
+            Some((i, d, point)) if d <= 2.0 => {
+                self.trace = Some((i, point.0, point.1));
+                self.trace_is_key = false;
+            }
+            _ => {
+                self.trace = None;
+                self.trace_is_key = false;
+            }
         }
+    }
+
+    /// Desmos-style key points of the visible explicit curves in the
+    /// viewport: roots, local extrema, and pairwise intersections, as
+    /// `(curve index, x, y)`. Mirrors `draw_analysis_markers` — same
+    /// curve filter (visible, non-constant, explicit) and caps
+    /// (`MAX_CURVES`, `MAX_MARKS`).
+    fn key_points(&self) -> Vec<(usize, f64, f64)> {
+        const MAX_CURVES: usize = 8;
+        const MAX_MARKS: usize = 8;
+        let explicit: Vec<(usize, &parser::Expr)> = self
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.visible && c.constant_value().is_none())
+            .filter_map(|(i, c)| match &c.kind {
+                parser::Parsed::Explicit(e) => Some((i, e)),
+                _ => None,
+            })
+            .collect();
+        if explicit.is_empty() || explicit.len() > MAX_CURVES {
+            return Vec::new();
+        }
+        let vp = &self.viewport;
+        let mut pts: Vec<(usize, f64, f64)> = Vec::new();
+        for (i, expr) in &explicit {
+            let expr = *expr;
+            for x in find_roots(|x| parser::eval(expr, x), vp.x_min, vp.x_max, MAX_MARKS) {
+                if vp.on_screen(x, 0.0) {
+                    pts.push((*i, x, 0.0));
+                }
+            }
+            for (x, y, _is_max) in
+                find_extrema(|x| parser::eval(expr, x), vp.x_min, vp.x_max, MAX_MARKS)
+            {
+                if vp.on_screen(x, y) {
+                    pts.push((*i, x, y));
+                }
+            }
+        }
+        // Pairwise intersections: the marker (and the snapped trace) belongs
+        // to the first curve of the pair, matching the marker color.
+        for (a, (i, ea)) in explicit.iter().enumerate() {
+            for (_, eb) in &explicit[a + 1..] {
+                let ea = *ea;
+                let eb = *eb;
+                let xs = find_intersections(
+                    |x| parser::eval(ea, x),
+                    |x| parser::eval(eb, x),
+                    vp.x_min,
+                    vp.x_max,
+                    MAX_MARKS,
+                );
+                for x in xs {
+                    let y = parser::eval(ea, x);
+                    if vp.on_screen(x, y) {
+                        pts.push((*i, x, y));
+                    }
+                }
+            }
+        }
+        pts
+    }
+
+    /// Nearest point on a parametrically sampled curve to the cursor: 240
+    /// samples across `[-PARAM_RANGE, PARAM_RANGE]`, keeping finite
+    /// on-screen points and measuring Euclidean cell distance to the cursor
+    /// cell `(cx, cy)`. Returns the best `(distance, world point)`; the
+    /// caller applies the snap radius.
+    fn trace_param_series(
+        &self,
+        inner: Rect,
+        cx: f64,
+        cy: f64,
+        mut point_at: impl FnMut(f64) -> (f64, f64),
+    ) -> Option<(f64, (f64, f64))> {
+        const TRACE_SAMPLES: usize = 240;
+        let mut best: Option<(f64, (f64, f64))> = None;
+        for s in 0..TRACE_SAMPLES {
+            let t = -PARAM_RANGE + 2.0 * PARAM_RANGE * (s as f64) / (TRACE_SAMPLES as f64);
+            let (px, py) = point_at(t);
+            if !(px.is_finite() && py.is_finite()) || !self.viewport.on_screen(px, py) {
+                continue;
+            }
+            let dx = f64::from(self.viewport.world_to_cell_x(inner, px)) - cx;
+            let dy = f64::from(self.viewport.world_to_cell_y(inner, py)) - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, (px, py)));
+            }
+        }
+        best
     }
 }
 
@@ -2418,9 +3024,12 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     if app.equal_aspect {
         app.enforce_aspect(layout.plot_inner);
     }
+    // M4 readouts: refresh regression fit caches before anything draws
+    // (sidebar stats, plot) so no frame re-runs the fit itself.
+    update_regression_caches(app);
     render_header(app, frame, layout.header);
     render_sidebar(app, frame, layout.sidebar);
-    draw_divider_hint(frame, layout.sidebar);
+    draw_divider_hint(frame, layout.sidebar, app.divider_drag);
     // M6 live preview: while typing, ghost the in-progress expression into
     // the plot only — pushed after the sidebar draws and popped before the
     // table, so it never pollutes the curve list or value table. Parse
@@ -2438,6 +3047,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
                     color: Color::DarkGray,
                     visible: true,
                     params: Vec::new(),
+                    fit_cache: None,
                 }
             })
     } else {
@@ -2466,7 +3076,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
 /// Draw the resize-handle hint on the divider: the sidebar's right border
 /// column becomes a heavy `┃` (drag it to move the sidebar/plot split). The
 /// rounded corners are left untouched so the panel keeps its shape.
-fn draw_divider_hint(frame: &mut Frame, sidebar: Rect) {
+fn draw_divider_hint(frame: &mut Frame, sidebar: Rect, dragging: bool) {
     if sidebar.width < 2 || sidebar.height < 3 {
         return;
     }
@@ -2475,6 +3085,10 @@ fn draw_divider_hint(frame: &mut Frame, sidebar: Rect) {
     for row in sidebar.y + 1..sidebar.y + sidebar.height - 1 {
         if let Some(cell) = buf.cell_mut((col, row)) {
             cell.set_char('┃');
+            if dragging {
+                // Part D: light the divider up while it is being dragged.
+                paint_cell(cell, Style::default().fg(ACCENT_COLOR));
+            }
         }
     }
 }
@@ -2490,8 +3104,14 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         parser::AngleMode::Radians => "rad",
         parser::AngleMode::Degrees => "deg",
     };
+    // Compact axis-scale tag (only when not linear).
+    let scale_tag = match vp.scale {
+        AxisScale::Linear => "",
+        AxisScale::SemiLogY => " semi-log",
+        AxisScale::LogLog => " log-log",
+    };
     let view = format!(
-        " {angle_tag} x [{:.1}, {:.1}]   y [{:.1}, {:.1}] ",
+        " {angle_tag}{scale_tag} x [{:.1}, {:.1}]   y [{:.1}, {:.1}] ",
         vp.x_min, vp.x_max, vp.y_min, vp.y_max
     );
     let bar = Style::default().bg(app.theme.bar());
@@ -2500,18 +3120,41 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
         Constraint::Length(view.chars().count() as u16),
     ])
     .split(area);
+    let mut left_spans = vec![
+        Span::styled(
+            " graphrat ",
+            Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(DIM_TEXT),
+        ),
+    ];
+    // Part B: persistent mode badges — kept next to the version tag on the
+    // left chunk so the viewport extents on the right never push them
+    // off-screen.
+    if app.macro_recording {
+        left_spans.push(Span::styled(
+            " ● REC ",
+            Style::default().fg(ERROR_COLOR).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if app.animation.is_some() {
+        if let Some((name, _)) = app.active_param() {
+            left_spans.push(Span::styled(
+                format!(" ▶ {name} "),
+                Style::default().fg(ACCENT_COLOR).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    if app.equal_aspect {
+        left_spans.push(Span::styled(" 1:1 ", Style::default().fg(ACCENT_COLOR)));
+    }
+    if app.show_residuals {
+        left_spans.push(Span::styled(" res ", Style::default().fg(ACCENT_COLOR)));
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                " graphrat ",
-                Style::default().fg(TEXT_COLOR).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("v{}", env!("CARGO_PKG_VERSION")),
-                Style::default().fg(DIM_TEXT),
-            ),
-        ]))
-        .style(bar),
+        Paragraph::new(Line::from(left_spans)).style(bar),
         chunks[0],
     );
     frame.render_widget(
@@ -2592,6 +3235,39 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
                 *last = format!("{last} = {}", fmt_num(v));
             }
         }
+        // M4 regression readouts: R² gets its own line first so it is
+        // never truncated on narrow 80-col terminals, then one compact
+        // line per fitted coefficient.
+        if let parser::Parsed::Regression(_) = curve_parts(&curve.kind).0 {
+            if let Some((_, fit)) = &curve.fit_cache {
+                let r2_str = if fit.r2.is_finite() {
+                    fmt_num(fit.r2)
+                } else {
+                    "—".to_string()
+                };
+                lines.push(format!("R² = {r2_str}"));
+                for (name, val) in &fit.params {
+                    lines.push(format!("{name} = {}", fmt_num(*val)));
+                }
+            }
+        }
+        // Part C: inline slider bars — one compact 9-char track per curve
+        // parameter over [-10, 10], so values read at a glance.
+        for name in &curve.params {
+            let val = *app.params.get(name).unwrap_or(&1.0);
+            let frac = ((val + 10.0) / 20.0).clamp(0.0, 1.0);
+            let pos = (frac * 8.0).round() as usize;
+            let track: String = (0..9)
+                .map(|k| if k == pos { '●' } else { '─' })
+                .collect();
+            let active = app.animation.is_some()
+                && i == selected
+                && app
+                    .active_param()
+                    .is_some_and(|(n, _)| n == name.as_str());
+            let prefix = if active { '▶' } else { ' ' };
+            lines.push(format!("{prefix}{name}={} {track}", fmt_num(val)));
+        }
         rows.push(SidebarRow {
             curve: i,
             lines,
@@ -2636,7 +3312,48 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         return;
     }
     let n = app.curves.len();
-    let block = Block::bordered()
+    let selected = app.selected.min(n.saturating_sub(1));
+    // Inner geometry first: titles never change the bordered inner rect,
+    // so the scroll indicators can be computed before the block renders.
+    let inner = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .inner(area);
+    if inner.is_empty() {
+        frame.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_COLOR))
+                .style(Style::default().bg(app.theme.sidebar()))
+                .title_top(
+                    Line::from(format!(" Expressions · {n} ")).style(
+                        Style::default()
+                            .fg(LABEL_COLOR)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ),
+            area,
+        );
+        return;
+    }
+    // Reserve the last row for the add affordance.
+    let list_h = inner.height.saturating_sub(1) as usize;
+    let max_w = usize::from(inner.width).saturating_sub(4);
+    let (rows, start) = sidebar_window(app, list_h);
+    // Part C: scroll indicators — ▲/▼ on the border while rows hide above
+    // or below the current window.
+    let heights: Vec<usize> = rows.iter().map(|r| r.lines.len().max(1)).collect();
+    let mut visible = 0usize;
+    let mut used = 0usize;
+    for &h in heights.iter().skip(start) {
+        if used + h > list_h {
+            break;
+        }
+        used += h;
+        visible += 1;
+    }
+    let has_above = start > 0;
+    let has_below = start + visible < rows.len();
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER_COLOR))
         .style(Style::default().bg(app.theme.sidebar()))
@@ -2647,16 +3364,21 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
         );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.is_empty() {
-        return;
+    if has_above {
+        block = block.title_top(
+            Line::from(" ▲ ")
+                .right_aligned()
+                .style(Style::default().fg(DIM_TEXT)),
+        );
     }
-    let selected = app.selected.min(n.saturating_sub(1));
-    // Reserve the last row for the add affordance.
-    let list_h = inner.height.saturating_sub(1) as usize;
-    let max_w = usize::from(inner.width).saturating_sub(4);
-    let (rows, start) = sidebar_window(app, list_h);
+    if has_below {
+        block = block.title_bottom(
+            Line::from(" ▼ ")
+                .right_aligned()
+                .style(Style::default().fg(DIM_TEXT)),
+        );
+    }
+    frame.render_widget(block, area);
     let mut lines: Vec<Line> = Vec::with_capacity(list_h + 2);
     let mut budget = list_h;
     for row in rows.iter().skip(start) {
@@ -2705,11 +3427,38 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             }
             budget -= 1;
             let swatch = if li == 0 { swatch } else { ' ' };
+            // Continuation lines (stacked fractions, regression readouts,
+            // slider bars) read in the label color so stats sit cleanly
+            // below the colored formula; hidden curves dim them. The
+            // selected curve's active parameter line pops in the accent.
+            let line_style = if li > 0 {
+                let n_params = curve.map(|c| c.params.len()).unwrap_or(0);
+                let slider_start = row.lines.len().saturating_sub(n_params);
+                let active_param_line = is_sel
+                    && n_params > 0
+                    && li >= slider_start
+                    && curve.is_some_and(|c| {
+                        app.active_param()
+                            .is_some_and(|(n, _)| {
+                                n == c.params[li - slider_start].as_str()
+                            })
+                    });
+                if row.curve == usize::MAX || curve.is_some_and(|c| !c.visible) {
+                    Style::default().fg(DIM_TEXT)
+                } else if active_param_line {
+                    Style::default().fg(ACCENT_COLOR)
+                } else {
+                    Style::default().fg(LABEL_COLOR)
+                }
+                .patch(base)
+            } else {
+                text_style
+            };
             let expr = truncate_chars(text, max_w);
             let expr_len = expr.chars().count() as u16;
             let mut spans = vec![
                 Span::styled(format!(" {swatch} "), swatch_style),
-                Span::styled(expr, text_style),
+                Span::styled(expr, line_style),
             ];
             if is_sel {
                 // Pad to the full inner width so the highlight spans the row.
@@ -2731,9 +3480,22 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Clip a world-space segment to the viewport rectangle (Liang–Barsky).
-/// Returns the clipped endpoints, or `None` if the segment is fully outside.
+/// Clip a segment to the viewport rectangle (Liang–Barsky). Endpoints are
+/// mapped into the axes' plot space first — identity on linear axes,
+/// `log10` on log axes (where the viewport stores exponents) — so the
+/// returned endpoints are in plot space and `rasterize_segment`'s
+/// `(v - bound) / span` mapping is correct for both scale types.
+/// Non-positive world coordinates on a log axis map to NaN and clip the
+/// whole segment away. Returns the clipped endpoints, or `None` if the
+/// segment is fully outside.
 fn clip_segment(x1: f64, y1: f64, x2: f64, y2: f64, vp: &Viewport) -> Option<(f64, f64, f64, f64)> {
+    let x1 = vp.world_to_plot_x(x1);
+    let y1 = vp.world_to_plot_y(y1);
+    let x2 = vp.world_to_plot_x(x2);
+    let y2 = vp.world_to_plot_y(y2);
+    if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
+        return None;
+    }
     let dx = x2 - x1;
     let dy = y2 - y1;
     let mut t0 = 0.0f64;
@@ -2764,7 +3526,91 @@ fn clip_segment(x1: f64, y1: f64, x2: f64, y2: f64, vp: &Viewport) -> Option<(f6
     Some((x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy))
 }
 
-fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
+/// Everything that can change the static plot canvas layers — canvas fill,
+/// grid, curve strokes (including marching squares, inequality shading, and
+/// analysis markers), and tick labels. Frames with equal keys draw identical
+/// pixels, so the cached cells can be blitted instead of re-running the
+/// solvers. Deliberately excludes trace/hover state, selection, overlay
+/// visibility, and pinned points: those layers draw live on top of the
+/// cache, so hovering, selecting, or opening the help card never rebuilds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlotCacheKey {
+    inner: Rect,
+    /// Viewport (x_min, x_max, y_min, y_max) as raw f64 bits — after any
+    /// equal-aspect rescale, which runs before the plot draws.
+    vp_bits: [u64; 4],
+    /// Axis scaling mode — log axes change grid, ticks, and curve mapping,
+    /// so a scale change invalidates the static layers.
+    scale: AxisScale,
+    transparent: bool,
+    canvas_bg: Color,
+    markers_ascii: bool,
+    angle_mode: parser::AngleMode,
+    show_residuals: bool,
+    /// `(input, visible, color)` per curve. The input re-parses against the
+    /// definitions and params below, so it fully determines the geometry.
+    curves: Vec<(String, bool, Color)>,
+    /// Slider params as `(name, f64 bits)`, sorted by name (HashMap order
+    /// is not stable across processes).
+    params: Vec<(String, u64)>,
+    user_vars: Vec<(String, String)>,
+    user_funcs: Vec<(String, String, String)>,
+}
+
+/// The static plot canvas cells for one [`PlotCacheKey`]: canvas fill, grid,
+/// curve strokes, analysis markers, and tick labels, in row-major order over
+/// a `width × height` area.
+#[derive(Debug, Clone)]
+struct PlotCache {
+    key: PlotCacheKey,
+    cells: Vec<Cell>,
+}
+
+/// Snapshot of everything the static plot canvas layers depend on. See
+/// [`PlotCacheKey`] for what is deliberately left out.
+fn plot_cache_key(app: &App, inner: Rect) -> PlotCacheKey {
+    PlotCacheKey {
+        inner,
+        vp_bits: [
+            app.viewport.x_min.to_bits(),
+            app.viewport.x_max.to_bits(),
+            app.viewport.y_min.to_bits(),
+            app.viewport.y_max.to_bits(),
+        ],
+        scale: app.viewport.scale,
+        transparent: app.theme.transparent,
+        canvas_bg: app.theme.canvas(),
+        markers_ascii: app.markers_ascii,
+        angle_mode: app.angle_mode,
+        show_residuals: app.show_residuals,
+        curves: app
+            .curves
+            .iter()
+            .map(|c| (c.input.clone(), c.visible, c.color))
+            .collect(),
+        params: {
+            let mut p: Vec<(String, u64)> = app
+                .params
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_bits()))
+                .collect();
+            p.sort();
+            p
+        },
+        user_vars: app
+            .user_vars
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        user_funcs: app
+            .user_funcs
+            .iter()
+            .map(|(k, pf)| (k.clone(), pf.0.clone(), pf.1.clone()))
+            .collect(),
+    }
+}
+
+fn render_plot(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.is_empty() {
         return;
     }
@@ -2776,20 +3622,47 @@ fn render_plot(frame: &mut Frame, area: Rect, app: &App) {
     if inner.width < 2 || inner.height < 2 {
         return;
     }
+    // Static layers (canvas fill, grid, curves — including marching squares,
+    // inequality shading, and analysis markers — and tick labels) depend only
+    // on what [`plot_cache_key`] captures. A matching key blits the cached
+    // cells; only a miss re-renders them into an off-screen buffer.
+    let key = plot_cache_key(app, inner);
+    if matches!(&app.plot_cache, Some(c) if c.key == key) {
+        app.plot_cache_hits += 1;
+    } else {
+        app.plot_cache_rebuilds += 1;
+        let local = Rect::new(0, 0, inner.width, inner.height);
+        let mut off = Buffer::empty(local);
+        // Canvas fill: the plot surface sits one shade deeper than the panels
+        // (btop-style layering) and doubles as the halo background for labels.
+        let canvas = Style::default().bg(app.theme.canvas());
+        for y in 0..inner.height {
+            for x in 0..inner.width {
+                if let Some(cell) = off.cell_mut((x, y)) {
+                    cell.set_style(canvas);
+                }
+            }
+        }
+        draw_grid(&mut off, local, &app.viewport);
+        plot_curves(&mut off, local, app);
+        draw_tick_labels(&mut off, local, app);
+        app.plot_cache = Some(PlotCache {
+            key,
+            cells: off.content().to_vec(),
+        });
+    }
+    // Blit the static cells, then draw the live layers on top.
     let buf = frame.buffer_mut();
-    // Canvas fill: the plot surface sits one shade deeper than the panels
-    // (btop-style layering) and doubles as the halo background for labels.
-    let canvas = Style::default().bg(app.theme.canvas());
-    for y in inner.y..inner.y + inner.height {
-        for x in inner.x..inner.x + inner.width {
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.set_style(canvas);
+    if let Some(cache) = &app.plot_cache {
+        for (i, cell) in cache.cells.iter().enumerate() {
+            let x = inner.x + (i % inner.width as usize) as u16;
+            let y = inner.y + (i / inner.width as usize) as u16;
+            if let Some(c) = buf.cell_mut((x, y)) {
+                *c = cell.clone();
             }
         }
     }
-    draw_grid(buf, inner, &app.viewport);
-    plot_curves(buf, inner, app);
-    draw_tick_labels(buf, inner, app);
+    draw_pinned(buf, inner, app);
     draw_trace(buf, inner, app);
 }
 
@@ -2983,6 +3856,17 @@ fn model_degree(model: &parser::Expr) -> usize {
     }
 }
 
+/// The outcome of a regression fit: the fitted model expression, the
+/// coefficient values in model-appearance order (letters for lettered
+/// models, `c0..cn` in ascending power order for letterless ones), and
+/// the coefficient of determination R² (`NaN` when undefined).
+#[derive(Debug, Clone)]
+pub struct FitResult {
+    pub expr: parser::Expr,
+    pub params: Vec<(String, f64)>,
+    pub r2: f64,
+}
+
 /// M4: least-squares fit of a model shape to `(x, y)` data.
 ///
 /// The model's role is its *shape*:
@@ -2990,7 +3874,9 @@ fn model_degree(model: &parser::Expr) -> usize {
 ///   degree (`y~x^2` -> quadratic) and the normal equations solve exactly.
 /// - Letters over {1, x, x^k, ln x, log x} (`y~a+b*x`, `y~a+b*ln(x)`):
 ///   the model is linear in its coefficients, so one column per term is
-///   solved exactly by least squares.
+///   solved exactly by least squares — every letter keeps its own fitted
+///   value, numeric factors folded into the basis column (`y~2*a*x+b`
+///   fits `a` against `2x`).
 /// - Any other shape (`y~a*b^x` exponential, `y~a*x^b` power, logistic,
 ///   `y~c/(1+e^(-x+b))`): derivative-free Nelder-Mead minimizes the SSE
 ///   over the coefficient letters, with shape-aware log-linearization
@@ -2999,25 +3885,66 @@ fn model_degree(model: &parser::Expr) -> usize {
 /// or `None` when the data can't determine a fit (too few points, all at
 /// the same x, or a singular/failed system).
 pub fn fit_regression(model: &parser::Expr, data: &[(f64, f64)]) -> Option<parser::Expr> {
+    fit_regression_details(model, data).map(|r| r.expr)
+}
+
+/// Like [`fit_regression`], but also returns the fitted coefficients and
+/// R². Lettered models that decompose into a linear basis go through the
+/// exact solve (not just log models), so `y~ax+b` and `y~ax^2+bx+c` map
+/// every letter accurately; everything else falls back to Nelder-Mead.
+/// Letterless models use the polynomial normal equations (`c0..cn`).
+pub fn fit_regression_details(model: &parser::Expr, data: &[(f64, f64)]) -> Option<FitResult> {
     if data.len() < 2 {
         return None;
     }
     let letters = model_letters(model);
-    if !letters.is_empty() {
+    let (expr, params) = if !letters.is_empty() {
         if let Some(terms) = decompose_model(model) {
-            let has_log = terms.iter().any(|t| matches!(t.2, Basis::Ln | Basis::Log10));
-            if has_log {
-                // Exact basis solve; a failure here means singular data
-                // (e.g. all points at the same x), which nothing can fix.
-                return fit_linear_basis(model, &terms, data);
-            }
-            // Lettered pure-polynomial models keep the normal-equations
-            // path (the fitted curve matches a free full polynomial).
-            return fit_regression_poly(model, data);
+            // Exact basis solve; a failure here means singular data
+            // (e.g. all points at the same x), which nothing can fix.
+            fit_linear_basis(model, &terms, data)?
+        } else {
+            fit_regression_nonlinear(model, &letters, data)?
         }
-        return fit_regression_nonlinear(model, &letters, data);
-    }
-    fit_regression_poly(model, data)
+    } else {
+        fit_regression_poly(model, data)?
+    };
+    // R² = 1 - SS_res / SS_tot across all finite points.
+    let finite: Vec<(f64, f64)> = data
+        .iter()
+        .filter(|&&(x, y)| x.is_finite() && y.is_finite())
+        .cloned()
+        .collect();
+    let r2 = if finite.is_empty() {
+        f64::NAN
+    } else {
+        let mean_y = finite.iter().map(|&(_, y)| y).sum::<f64>() / finite.len() as f64;
+        let ss_tot: f64 = finite
+            .iter()
+            .map(|&(_, y)| (y - mean_y) * (y - mean_y))
+            .sum();
+        let ss_res: f64 = finite
+            .iter()
+            .map(|&(x, y)| {
+                let d = y - parser::eval(&expr, x);
+                d * d
+            })
+            .sum();
+        if !ss_res.is_finite() {
+            f64::NAN
+        } else if ss_tot <= 1e-15 {
+            // Constant (or nearly so) data: a perfect fit scores 1,
+            // anything else is undefined rather than a misleading 0.
+            if ss_res <= 1e-12 {
+                1.0
+            } else {
+                f64::NAN
+            }
+        } else {
+            1.0 - ss_res / ss_tot
+        }
+    };
+    Some(FitResult { expr, params, r2 })
 }
 
 /// A least-squares basis function: a factor a coefficient letter may multiply.
@@ -3071,54 +3998,63 @@ fn decompose_model(model: &parser::Expr) -> Option<Vec<(String, f64, Basis)>> {
         }
     }
 
-    // One term: exactly one coefficient letter times a recognized basis.
-    fn term(e: &Expr) -> Option<(String, Basis)> {
-        fn factors<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    // One term: exactly one coefficient letter times a recognized basis,
+    // with numeric factors and unary signs folded into a single scale
+    // (`y~2*a*x+b` → term scale 2.0, so `a` fits against `2x`).
+    fn term(e: &Expr) -> Option<(String, f64, Basis)> {
+        fn go(
+            e: &Expr,
+            letter: &mut Option<String>,
+            basis: &mut Basis,
+            seen_basis: &mut bool,
+            scale: &mut f64,
+        ) -> Option<()> {
             match e {
                 Expr::Mul(a, b) => {
-                    factors(a, out);
-                    factors(b, out);
+                    go(a, letter, basis, seen_basis, scale)?;
+                    go(b, letter, basis, seen_basis, scale)
                 }
-                _ => out.push(e),
-            }
-        }
-        let mut fs = Vec::new();
-        factors(e, &mut fs);
-        let mut letter: Option<String> = None;
-        let mut basis = Basis::Const;
-        let mut seen_basis = false;
-        for f in fs {
-            match f {
-                Expr::Num(_) => {} // numeric factor: folded into the coefficient
+                Expr::Neg(inner) => {
+                    *scale = -*scale;
+                    go(inner, letter, basis, seen_basis, scale)
+                }
+                Expr::Num(n) => {
+                    *scale *= *n;
+                    Some(())
+                }
                 Expr::Var(v) if is_model_letter(v) => {
                     if letter.is_some() {
                         return None;
                     }
-                    letter = Some(v.clone());
+                    *letter = Some(v.clone());
+                    Some(())
                 }
                 Expr::Var(v) if v == "x" => {
-                    if seen_basis {
+                    if *seen_basis {
                         return None;
                     }
-                    basis = Basis::XPow(1);
-                    seen_basis = true;
+                    *basis = Basis::XPow(1);
+                    *seen_basis = true;
+                    Some(())
                 }
-                Expr::Var(_) => return None, // y/theta/phi as a factor: reject
+                Expr::Var(_) => None, // y/theta/phi as a factor: reject
                 Expr::Pow(b, p) => {
-                    if seen_basis {
+                    if *seen_basis {
                         return None;
                     }
                     // x^k with a numeric exponent only; letter bases/exponents
                     // (exponential, power) are not a linear basis.
                     let is_x = matches!(&**b, Expr::Var(ref v) if v == "x");
-                    let ok_exp = matches!(&**p, Expr::Num(n) if n.is_finite() && *n >= 0.0 && *n < 64.0);
+                    let ok_exp =
+                        matches!(&**p, Expr::Num(n) if n.is_finite() && *n >= 0.0 && *n < 64.0);
                     if is_x && ok_exp {
                         if let Expr::Num(n) = &**p {
-                            basis = Basis::XPow(*n as usize);
+                            *basis = Basis::XPow(*n as usize);
                         }
-                        seen_basis = true;
+                        *seen_basis = true;
+                        Some(())
                     } else {
-                        return None;
+                        None
                     }
                 }
                 Expr::Call(name, args)
@@ -3126,17 +4062,27 @@ fn decompose_model(model: &parser::Expr) -> Option<Vec<(String, f64, Basis)>> {
                         && args.len() == 1
                         && matches!(args[0], Expr::Var(ref v) if v == "x") =>
                 {
-                    if seen_basis {
+                    if *seen_basis {
                         return None;
                     }
-                    basis = if name == "ln" { Basis::Ln } else { Basis::Log10 };
-                    seen_basis = true;
+                    *basis = if name == "ln" {
+                        Basis::Ln
+                    } else {
+                        Basis::Log10
+                    };
+                    *seen_basis = true;
+                    Some(())
                 }
-                _ => return None,
+                _ => None,
             }
         }
+        let mut letter: Option<String> = None;
+        let mut basis = Basis::Const;
+        let mut seen_basis = false;
+        let mut scale = 1.0f64;
+        go(e, &mut letter, &mut basis, &mut seen_basis, &mut scale)?;
         let letter = letter?;
-        Some((letter, basis))
+        Some((letter, scale, basis))
     }
 
     let mut additive_terms = Vec::new();
@@ -3147,12 +4093,12 @@ fn decompose_model(model: &parser::Expr) -> Option<Vec<(String, f64, Basis)>> {
     let mut out = Vec::with_capacity(additive_terms.len());
     let mut seen_letters: Vec<String> = Vec::new();
     for (sign, t) in additive_terms {
-        let (letter, basis) = term(t)?;
+        let (letter, scale, basis) = term(t)?;
         if seen_letters.contains(&letter) {
             return None; // a letter used twice isn't a linear basis
         }
         seen_letters.push(letter.clone());
-        out.push((letter, sign, basis));
+        out.push((letter, sign * scale, basis));
     }
     Some(out)
 }
@@ -3165,7 +4111,7 @@ fn fit_linear_basis(
     model: &parser::Expr,
     terms: &[(String, f64, Basis)],
     data: &[(f64, f64)],
-) -> Option<parser::Expr> {
+) -> Option<(parser::Expr, Vec<(String, f64)>)> {
     let n = terms.len();
     if data.len() < n {
         return None;
@@ -3177,8 +4123,8 @@ fn fit_linear_basis(
             return None;
         }
         let mut cols = vec![0.0; n];
-        for (j, (_, sign, basis)) in terms.iter().enumerate() {
-            let v = sign * basis_value(*basis, x);
+        for (j, (_, scale, basis)) in terms.iter().enumerate() {
+            let v = scale * basis_value(*basis, x);
             if !v.is_finite() {
                 return None; // ln/log of a non-positive x
             }
@@ -3196,7 +4142,13 @@ fn fit_linear_basis(
     for (t, c) in terms.iter().zip(coeffs.iter()) {
         map.insert(t.0.clone(), *c);
     }
-    Some(parser::subst_params(model, &map))
+    // Each letter's exact fitted value, in model appearance order.
+    let params: Vec<(String, f64)> = terms
+        .iter()
+        .zip(coeffs.iter())
+        .map(|(t, c)| (t.0.clone(), *c))
+        .collect();
+    Some((parser::subst_params(model, &map), params))
 }
 
 /// Is this name a regression coefficient letter? Single lowercase ASCII
@@ -3288,10 +4240,7 @@ fn mentions_x(e: &parser::Expr) -> bool {
 }
 
 /// Every Pow node (base, exponent) in the expression, in visitation order.
-fn collect_pows<'a>(
-    e: &'a parser::Expr,
-    out: &mut Vec<(&'a parser::Expr, &'a parser::Expr)>,
-) {
+fn collect_pows<'a>(e: &'a parser::Expr, out: &mut Vec<(&'a parser::Expr, &'a parser::Expr)>) {
     match e {
         parser::Expr::Pow(b, p) => {
             out.push((b, p));
@@ -3359,7 +4308,7 @@ fn fit_regression_nonlinear(
     model: &parser::Expr,
     letters: &[String],
     data: &[(f64, f64)],
-) -> Option<parser::Expr> {
+) -> Option<(parser::Expr, Vec<(String, f64)>)> {
     if data.len() < letters.len() + 1 {
         return None;
     }
@@ -3464,7 +4413,12 @@ fn fit_regression_nonlinear(
     for (l, v) in letters.iter().zip(best_params.iter()) {
         map.insert(l.clone(), *v);
     }
-    Some(parser::subst_params(model, &map))
+    let params: Vec<(String, f64)> = letters
+        .iter()
+        .zip(best_params.iter())
+        .map(|(l, v)| (l.clone(), *v))
+        .collect();
+    Some((parser::subst_params(model, &map), params))
 }
 
 /// Nelder-Mead simplex minimization (derivative-free; standard reflection /
@@ -3493,8 +4447,7 @@ fn nelder_mead(f: &mut impl FnMut(&[f64]) -> f64, starts: &[Vec<f64>]) -> (f64, 
             let f_second_worst = simplex[n - 1].0;
             let f_worst = simplex[n].0;
             // Convergence: SSE spread collapsed AND the simplex shrank.
-            let scale =
-                1.0 + simplex[0].1.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let scale = 1.0 + simplex[0].1.iter().fold(0.0f64, |m, v| m.max(v.abs()));
             let mut diam = 0.0f64;
             for i in 0..=n {
                 for j in i + 1..=n {
@@ -3504,9 +4457,7 @@ fn nelder_mead(f: &mut impl FnMut(&[f64]) -> f64, starts: &[Vec<f64>]) -> (f64, 
                     diam = diam.max(d2);
                 }
             }
-            if (f_worst - f_best) <= 1e-9 * (1.0 + f_best.abs())
-                && diam.sqrt() <= 1e-7 * scale
-            {
+            if (f_worst - f_best) <= 1e-9 * (1.0 + f_best.abs()) && diam.sqrt() <= 1e-7 * scale {
                 break;
             }
             // Centroid of all vertices except the worst.
@@ -3568,7 +4519,10 @@ fn nelder_mead(f: &mut impl FnMut(&[f64]) -> f64, starts: &[Vec<f64>]) -> (f64, 
             }
         }
         simplex.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if best.as_ref().map_or(true, |(b_sse, _)| simplex[0].0 < *b_sse) {
+        if best
+            .as_ref()
+            .map_or(true, |(b_sse, _)| simplex[0].0 < *b_sse)
+        {
             best = Some((simplex[0].0, simplex[0].1.clone()));
         }
     }
@@ -3576,7 +4530,12 @@ fn nelder_mead(f: &mut impl FnMut(&[f64]) -> f64, starts: &[Vec<f64>]) -> (f64, 
 }
 
 /// The M4 polynomial path: normal equations over the model's x-degree.
-fn fit_regression_poly(model: &parser::Expr, data: &[(f64, f64)]) -> Option<parser::Expr> {
+/// Used only for letterless models (`y~x^2`); params are named `c0..cn`
+/// in ascending power order.
+fn fit_regression_poly(
+    model: &parser::Expr,
+    data: &[(f64, f64)],
+) -> Option<(parser::Expr, Vec<(String, f64)>)> {
     use parser::Expr;
     if data.len() < 2 {
         return None;
@@ -3620,7 +4579,13 @@ fn fit_regression_poly(model: &parser::Expr, data: &[(f64, f64)]) -> Option<pars
             Box::new(Expr::Mul(Box::new(Expr::Num(*coef)), Box::new(basis))),
         );
     }
-    Some(fitted)
+    // Params named c0..cn in ascending power order.
+    let params: Vec<(String, f64)> = coeffs
+        .iter()
+        .enumerate()
+        .map(|(k, c)| (format!("c{k}"), *c))
+        .collect();
+    Some((fitted, params))
 }
 
 /// Solve `a x = b` by Gaussian elimination with partial pivoting.
@@ -3742,35 +4707,111 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
     }
 }
 
-/// Faint graph-paper grid with brighter axes (Desmos-like).
+/// Faint graph-paper grid with brighter axes (Desmos-like). On a log axis
+/// the major lines sit at integer exponents (thinned to [`log_grid_step`]
+/// when zoomed way out); there is no zero line to highlight, so log-axis
+/// lines all use the faint grid style.
 fn draw_grid(buf: &mut Buffer, inner: Rect, vp: &Viewport) {
     let grid = Style::default().fg(GRID_COLOR);
     let axis = Style::default().fg(AXIS_COLOR);
-    let step_x = grid_step(vp.x_span());
-    let mut gx = (vp.x_min / step_x).ceil() * step_x;
-    while gx <= vp.x_max {
-        let col = vp.world_to_cell_x(inner, gx);
-        let style = if gx.abs() < step_x * 1e-6 { axis } else { grid };
-        for row in inner.y..inner.y + inner.height {
-            if let Some(cell) = buf.cell_mut((inner.x + col, row)) {
-                cell.set_char('│');
-                paint_cell(cell, style);
+    if vp.log_x() {
+        let step = log_grid_step(vp.x_span());
+        let mut gx = (vp.x_min / step).ceil() * step;
+        while gx <= vp.x_max {
+            // gx is an exponent; map through 10^gx so the canonical world
+            // mapper places the line.
+            let col = vp.world_to_cell_x(inner, vp.plot_to_world_x(gx));
+            for row in inner.y..inner.y + inner.height {
+                if let Some(cell) = buf.cell_mut((inner.x + col, row)) {
+                    cell.set_char('│');
+                    paint_cell(cell, grid);
+                }
             }
+            gx += step;
         }
-        gx += step_x;
+    } else {
+        let step_x = grid_step(vp.x_span());
+        let mut gx = (vp.x_min / step_x).ceil() * step_x;
+        while gx <= vp.x_max {
+            let col = vp.world_to_cell_x(inner, gx);
+            let style = if gx.abs() < step_x * 1e-6 { axis } else { grid };
+            for row in inner.y..inner.y + inner.height {
+                if let Some(cell) = buf.cell_mut((inner.x + col, row)) {
+                    cell.set_char('│');
+                    paint_cell(cell, style);
+                }
+            }
+            gx += step_x;
+        }
     }
-    let step_y = grid_step(vp.y_span());
-    let mut gy = (vp.y_min / step_y).ceil() * step_y;
-    while gy <= vp.y_max {
-        let row = vp.world_to_cell_y(inner, gy);
-        let style = if gy.abs() < step_y * 1e-6 { axis } else { grid };
-        for col in inner.x..inner.x + inner.width {
-            if let Some(cell) = buf.cell_mut((col, inner.y + row)) {
-                cell.set_char('─');
-                paint_cell(cell, style);
+    if vp.log_y() {
+        let step = log_grid_step(vp.y_span());
+        let mut gy = (vp.y_min / step).ceil() * step;
+        while gy <= vp.y_max {
+            let row = vp.world_to_cell_y(inner, vp.plot_to_world_y(gy));
+            for col in inner.x..inner.x + inner.width {
+                if let Some(cell) = buf.cell_mut((col, inner.y + row)) {
+                    // Crisp crossings (same rule as the linear pass): keep
+                    // vertical lines alive through the intersection.
+                    let crosses = cell.symbol() == "│";
+                    cell.set_char(if crosses { '┼' } else { '─' });
+                    let style = if crosses && cell.fg == AXIS_COLOR {
+                        axis
+                    } else {
+                        grid
+                    };
+                    paint_cell(cell, style);
+                }
             }
+            gy += step;
         }
-        gy += step_y;
+    } else {
+        let step_y = grid_step(vp.y_span());
+        let mut gy = (vp.y_min / step_y).ceil() * step_y;
+        while gy <= vp.y_max {
+            let row = vp.world_to_cell_y(inner, gy);
+            let is_axis = gy.abs() < step_y * 1e-6;
+            for col in inner.x..inner.x + inner.width {
+                if let Some(cell) = buf.cell_mut((col, inner.y + row)) {
+                    // Crisp crossings: a horizontal '─' would overwrite the
+                    // vertical grid lines (and the y-axis), leaving gaps.
+                    // Upgrade the cell to '┼' instead; axis colour wins when
+                    // either side is an axis.
+                    let crosses = cell.symbol() == "│";
+                    cell.set_char(if crosses { '┼' } else { '─' });
+                    let style = if is_axis || (crosses && cell.fg == AXIS_COLOR) {
+                        axis
+                    } else {
+                        grid
+                    };
+                    paint_cell(cell, style);
+                }
+            }
+            gy += step_y;
+        }
+    }
+}
+
+/// Step between major grid lines / tick labels on a log axis: one decade
+/// normally, thinned to the 1-2-5 [`grid_step`] when the visible exponent
+/// span is large enough (zoomed way out) that decades would crowd.
+fn log_grid_step(span: f64) -> f64 {
+    if span <= 12.0 {
+        1.0
+    } else {
+        grid_step(span)
+    }
+}
+
+/// Compact label for the decade tick at exponent `k` on a log axis:
+/// `fmt_num(10^k)` while the value reads naturally (`-3 <= k <= 5`),
+/// scientific `1eK` beyond that (Desmos-style).
+fn log_tick_label(k: f64) -> String {
+    let ki = k.round() as i64;
+    if (-3..=5).contains(&ki) {
+        fmt_num(10f64.powf(ki as f64))
+    } else {
+        format!("1e{}", ki)
     }
 }
 
@@ -3822,7 +4863,13 @@ fn rasterize_series(
     let mut prev: Option<(f64, f64)> = None;
     for (x, y) in points {
         if let Some((px, py)) = prev {
-            let clipped = if y.is_finite() && py.is_finite() && (y - py).abs() < jump_limit {
+            // Asymptote/jump detection happens in plot space: on log axes
+            // world y differences span decades, so compare the mapped
+            // coordinates (identity on linear axes). Non-finite mapped
+            // values (non-positive on a log axis) break the run.
+            let (py_m, y_m) = (vp.world_to_plot_y(py), vp.world_to_plot_y(y));
+            let clipped = if py_m.is_finite() && y_m.is_finite() && (y_m - py_m).abs() < jump_limit
+            {
                 clip_segment(px, py, x, y, vp)
             } else {
                 None
@@ -3893,12 +4940,28 @@ fn surface_mesh(
 /// and points render as labeled markers. `{...}` restrictions mask samples.
 fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
     let vp = &app.viewport;
+    // Interactive-precision guard: during an active drag or slider
+    // animation, switch to fast evaluation (coarse Simpson integrals) and
+    // 1-sample-per-column x sampling so panning stays responsive on
+    // `int(...)`-heavy and multi-curve plots. The flag is reset before
+    // returning (see the end of this function).
+    let interactive = app.drag.is_some() || app.animation.is_some();
+    parser::set_fast_eval(interactive);
     // Pass 1: every inequality's shaded region goes down first, so fills
     // never block curves, boundaries, or markers drawn on top (Desmos
     // layering: fills are background, lines are foreground). Overlapping
     // fills stack in list order.
     shade_inequality_regions(buf, inner, app);
-    let x_samples = usize::from(inner.width) * 3;
+    let x_samples = if interactive {
+        usize::from(inner.width) // 1 sample per column while dragging
+    } else {
+        usize::from(inner.width) * 3
+    };
+    let param_samples = if interactive {
+        360 // coarse sweep while dragging/animating
+    } else {
+        PARAM_SAMPLES
+    };
     for curve in app.curves.iter().filter(|c| c.visible) {
         // Constants (definite integrals, numeric sums) are numbers, not
         // functions: the sidebar shows their "= value" and the plot stays
@@ -3988,26 +5051,19 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                 }
             }
             parser::Parsed::Regression(model) => {
-                // M4: fit the most recent visible data list and draw the
-                // fitted curve over the data's x range.
-                let Some(data) = app.curves.iter().rev().find_map(|c| {
-                    if !c.visible {
-                        return None;
-                    }
-                    match &c.kind {
-                        parser::Parsed::List(values) => Some(
-                            values
-                                .iter()
-                                .enumerate()
-                                .map(|(i, v)| (i as f64 + 1.0, *v))
-                                .collect::<Vec<_>>(),
-                        ),
-                        _ => None,
-                    }
-                }) else {
+                // M4: fit the most recent visible data list or point list
+                // and draw the fitted curve over the data's x range.
+                // Reuse the per-curve fit cache (refreshed by render);
+                // headless callers fall back to fitting on demand.
+                let Some(data) = latest_regression_data(app) else {
                     continue;
                 };
-                let Some(fitted) = fit_regression(model, &data) else {
+                let fitted = curve
+                    .fit_cache
+                    .as_ref()
+                    .map(|(_, f)| f.expr.clone())
+                    .or_else(|| fit_regression(model, &data));
+                let Some(fitted) = fitted else {
                     continue;
                 };
                 let x_min = data.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
@@ -4028,6 +5084,18 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                     })
                     .collect();
                 rasterize_series(buf, inner, vp, curve.color, points.into_iter());
+                if app.show_residuals {
+                    // Residual overlay (Shift+E): (x_i, y_i - y_hat(x_i))
+                    // for every data point, in the curve's color.
+                    let glyph = if app.markers_ascii { 'x' } else { '×' };
+                    let style = Style::default().fg(curve.color).bg(app.theme.canvas());
+                    for &(x, y) in &data {
+                        let r = y - parser::eval(&fitted, x);
+                        if r.is_finite() && vp.on_screen(x, r) {
+                            draw_marker(buf, inner, vp, x, r, glyph, style);
+                        }
+                    }
+                }
             }
             parser::Parsed::Surface(expr) => {
                 // M6 isometric 3D: sample z = f(x, y) over the viewport's
@@ -4057,19 +5125,14 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                 for line in &lines {
                     for pair in line.windows(2) {
                         let [(u0, v0), (u1, v1)] = pair else { continue };
-                        if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite())
-                        {
+                        if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
                             continue; // hole in the surface splits the run
                         }
                         let c0 = (u0 - umin) * su;
                         let r0 = (v0 - vmin) * sv;
                         let c1 = (u1 - umin) * su;
                         let r1 = (v1 - vmin) * sv;
-                        let steps = (c1 - c0)
-                            .abs()
-                            .max((r1 - r0).abs())
-                            .ceil()
-                            .max(1.0) as usize;
+                        let steps = (c1 - c0).abs().max((r1 - r0).abs()).ceil().max(1.0) as usize;
                         for step in 0..=steps {
                             let t = step as f64 / steps as f64;
                             let col = (c0 + (c1 - c0) * t).round() as i64;
@@ -4090,16 +5153,20 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
             kind => {
                 let points: Box<dyn Iterator<Item = (f64, f64)>> = match kind {
                     parser::Parsed::Explicit(expr) => Box::new((0..=x_samples).map(|i| {
-                        let x = vp.x_min + vp.x_span() * (i as f64) / (x_samples as f64);
+                        // Sample uniformly in plot space, then map to world:
+                        // on log axes the viewport stores exponents, so
+                        // x = 10^px spreads decades evenly across the screen.
+                        let px = vp.x_min + vp.x_span() * (i as f64) / (x_samples as f64);
+                        let x = vp.plot_to_world_x(px);
                         let y = parser::eval(expr, x);
                         match restriction {
                             Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
                             _ => (x, y),
                         }
                     })),
-                    parser::Parsed::Polar(expr) => Box::new((0..=PARAM_SAMPLES).map(|i| {
-                        let th =
-                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                    parser::Parsed::Polar(expr) => Box::new((0..=param_samples).map(|i| {
+                        let th = -PARAM_RANGE
+                            + 2.0 * PARAM_RANGE * (i as f64) / (param_samples as f64);
                         let r = parser::eval_var(expr, "theta", th);
                         let (x, y) = (r * th.cos(), r * th.sin());
                         match restriction {
@@ -4107,9 +5174,9 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                             _ => (x, y),
                         }
                     })),
-                    parser::Parsed::Parametric(xe, ye) => Box::new((0..=PARAM_SAMPLES).map(|i| {
-                        let t =
-                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                    parser::Parsed::Parametric(xe, ye) => Box::new((0..=param_samples).map(|i| {
+                        let t = -PARAM_RANGE
+                            + 2.0 * PARAM_RANGE * (i as f64) / (param_samples as f64);
                         let (x, y) = (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
                         match restriction {
                             Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
@@ -4161,8 +5228,16 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
             }
         }
     }
-    // M4 analysis markers on top of the curves.
-    draw_analysis_markers(buf, inner, vp, app);
+    // M4 analysis markers on top of the curves. Skipped during an active
+    // drag: root/extremum scanning costs ~512 samples per curve, and the
+    // markers reappear immediately on mouse release.
+    if app.drag.is_none() {
+        draw_analysis_markers(buf, inner, vp, app);
+    }
+    // Interactive-precision guard: always clear the fast-eval flag before
+    // returning, so later code (and early returns added in future) never
+    // sees a stale `true`.
+    parser::set_fast_eval(false);
 }
 
 /// Split a [`parser::Parsed`] into its inner form and trailing restriction.
@@ -4170,6 +5245,76 @@ fn curve_parts(kind: &parser::Parsed) -> (&parser::Parsed, Option<&parser::Const
     match kind {
         parser::Parsed::Constrained(inner, restriction) => (inner.as_ref(), Some(restriction)),
         other => (other, None),
+    }
+}
+
+/// Most recent visible regression dataset, as `(x, y)` pairs:
+/// - `Parsed::List` (`[y1, y2, ...]`) maps to `x = 1..n`.
+/// - `Parsed::PointList` (`[(x1, y1), ...]`) evaluates each component
+///   pair and keeps the finite ones; an all-non-finite list yields no
+///   data here and the search continues to older curves.
+fn latest_regression_data(app: &App) -> Option<Vec<(f64, f64)>> {
+    app.curves.iter().rev().find_map(|c| {
+        if !c.visible {
+            return None;
+        }
+        match &c.kind {
+            parser::Parsed::List(values) => Some(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (i as f64 + 1.0, *v))
+                    .collect::<Vec<_>>(),
+            ),
+            parser::Parsed::PointList(pts) => {
+                let pairs: Vec<(f64, f64)> = pts
+                    .iter()
+                    .map(|(px, py)| (parser::eval(px, 0.0), parser::eval(py, 0.0)))
+                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                    .collect();
+                if pairs.is_empty() {
+                    None
+                } else {
+                    Some(pairs)
+                }
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Refresh the per-curve regression fit caches (M4 readouts). Each fit is
+/// keyed by the exact dataset bits it was computed from, so hover/pan
+/// frames reuse the cached fit instead of re-running Nelder-Mead. Only
+/// visible regression curves are refreshed; headless callers (exports)
+/// fall back to fitting on demand when the cache is `None`.
+fn update_regression_caches(app: &mut App) {
+    let data = latest_regression_data(app);
+    let key: Option<Vec<(u64, u64)>> = data
+        .as_ref()
+        .map(|d| d.iter().map(|&(x, y)| (x.to_bits(), y.to_bits())).collect());
+    for c in app.curves.iter_mut() {
+        if !c.visible {
+            continue;
+        }
+        // Clone the model out so the borrow of `c.kind` ends before the
+        // cache assignment below (models are tiny; this is per frame).
+        let model = match curve_parts(&c.kind).0 {
+            parser::Parsed::Regression(model) => model.clone(),
+            _ => continue,
+        };
+        let Some(data) = data.as_ref() else {
+            c.fit_cache = None;
+            continue;
+        };
+        if c.fit_cache
+            .as_ref()
+            .is_some_and(|(k, _)| Some(k) == key.as_ref())
+        {
+            continue; // data unchanged: keep the cached fit
+        }
+        let fitted = fit_regression_details(&model, data);
+        c.fit_cache = fitted.map(|f| (key.clone().unwrap_or_default(), f));
     }
 }
 
@@ -4492,8 +5637,11 @@ fn removable_limit(expr: &parser::Expr, x: f64, vp: &Viewport) -> Option<f64> {
     Some((left + right) / 2.0)
 }
 
-/// Mark braille dot coverage of a clipped world-space segment (32 samples):
+/// Mark braille dot coverage of a clipped plot-space segment (32 samples):
 /// each sample lands in one of the cell's 8 sub-dots (2 cols x 4 rows).
+/// Coordinates are in the axes' plot space (world on linear axes, exponents
+/// on log axes — see `clip_segment`), which `(v - bound) / span` maps
+/// uniformly for both scale types.
 fn rasterize_segment(
     coverage: &mut BTreeMap<(u16, u16), u8>,
     vp: &Viewport,
@@ -4540,17 +5688,22 @@ fn rasterize_segment(
 
 /// Terminal column for a world x — same left-edge convention as the curve
 /// plotter, so labels line up with grid lines and curves. Absolute
-/// coordinates; `None` when the value is outside the viewport.
+/// coordinates; `None` when the value is outside the viewport. Containment
+/// is checked in plot space, so non-positive values on a log axis (which
+/// map to NaN) are always outside.
 fn label_col(vp: &Viewport, inner: Rect, x: f64) -> Option<u16> {
-    if !(vp.x_min..=vp.x_max).contains(&x) {
+    let px = vp.world_to_plot_x(x);
+    if !(px.is_finite() && (vp.x_min..=vp.x_max).contains(&px)) {
         return None;
     }
     Some(inner.x + vp.world_to_cell_x(inner, x))
 }
 
-/// Terminal row for a world y (absolute; `None` when outside the viewport).
+/// Terminal row for a world y (absolute; `None` when outside the viewport;
+/// containment checked in plot space, like `label_col`).
 fn label_row(vp: &Viewport, inner: Rect, y: f64) -> Option<u16> {
-    if !(vp.y_min..=vp.y_max).contains(&y) {
+    let py = vp.world_to_plot_y(y);
+    if !(py.is_finite() && (vp.y_min..=vp.y_max).contains(&py)) {
         return None;
     }
     Some(inner.y + vp.world_to_cell_y(inner, y))
@@ -4585,20 +5738,38 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
     let mut labels: Vec<(u16, u16, String)> = Vec::new();
 
     // X-axis labels, pinned just below the x-axis (or the bottom edge when
-    // the axis is off-screen).
-    let step_x = grid_step(vp.x_span());
+    // the axis is off-screen). On a log x-axis the ticks are decades:
+    // labeled 10^k at integer exponents, and the zero-tick skip does not
+    // apply (exponent 0 is world 1, a perfectly ordinary tick).
+    let log_x = vp.log_x();
+    let step_x = if log_x {
+        log_grid_step(vp.x_span())
+    } else {
+        grid_step(vp.x_span())
+    };
     if f64::from(inner.width) * step_x / vp.x_span() >= 3.0 {
-        let axis_row = label_row(vp, inner, 0.0).unwrap_or(if vp.y_max < 0.0 {
-            inner.y
-        } else {
+        let axis_row = if vp.log_y() {
+            // No world y=0 axis on a log y-axis: pin labels to the bottom.
             inner.y + inner.height - 1
-        });
+        } else {
+            label_row(vp, inner, 0.0).unwrap_or(if vp.y_max < 0.0 {
+                inner.y
+            } else {
+                inner.y + inner.height - 1
+            })
+        };
         let label_at = (axis_row + 1).min(inner.y + inner.height - 1);
         let mut gx = (vp.x_min / step_x).ceil() * step_x;
         while gx <= vp.x_max {
-            if gx.abs() > step_x / 2.0 {
-                if let Some(col) = label_col(vp, inner, gx) {
-                    let text = fmt_num(gx);
+            if log_x || gx.abs() > step_x / 2.0 {
+                // gx is an exponent on a log axis; label_col takes world.
+                let world_x = if log_x { vp.plot_to_world_x(gx) } else { gx };
+                if let Some(col) = label_col(vp, inner, world_x) {
+                    let text = if log_x {
+                        log_tick_label(gx)
+                    } else {
+                        fmt_num(gx)
+                    };
                     // Skip labels that would overflow the plot edge.
                     if col + (text.len() as u16) <= inner.x + inner.width {
                         labels.push((col, label_at, text));
@@ -4610,8 +5781,15 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
     }
 
     // Y-axis labels, right-aligned left of the y-axis (or right of it when
-    // the axis hugs the left edge).
-    let step_y = grid_step(vp.y_span());
+    // the axis hugs the left edge). On a log y-axis the ticks are decades;
+    // on a log x-axis there is no world x=0 column, so `label_col` returns
+    // `None` and the existing edge fallback places the labels.
+    let log_y = vp.log_y();
+    let step_y = if log_y {
+        log_grid_step(vp.y_span())
+    } else {
+        grid_step(vp.y_span())
+    };
     if f64::from(inner.height) * step_y / vp.y_span() >= 2.0 {
         let axis_col = label_col(vp, inner, 0.0).unwrap_or(if vp.x_max < 0.0 {
             inner.x
@@ -4621,9 +5799,14 @@ fn draw_tick_labels(buf: &mut Buffer, inner: Rect, app: &App) {
         let on_left = axis_col > inner.x + 6;
         let mut gy = (vp.y_min / step_y).ceil() * step_y;
         while gy <= vp.y_max {
-            if gy.abs() > step_y / 2.0 {
-                if let Some(row) = label_row(vp, inner, gy) {
-                    let text = fmt_num(gy);
+            if log_y || gy.abs() > step_y / 2.0 {
+                let world_y = if log_y { vp.plot_to_world_y(gy) } else { gy };
+                if let Some(row) = label_row(vp, inner, world_y) {
+                    let text = if log_y {
+                        log_tick_label(gy)
+                    } else {
+                        fmt_num(gy)
+                    };
                     let col = if on_left {
                         axis_col.saturating_sub(text.len() as u16 + 1)
                     } else {
@@ -4691,7 +5874,14 @@ fn draw_dot_label(buf: &mut Buffer, inner: Rect, vp: &Viewport, m: &DotLabel<'_>
     } else {
         col.saturating_sub(tw + 1)
     };
-    let ly = row.saturating_sub(1);
+    // A dot on the top row gets its label below it (row 1) — there is no
+    // room above, and the old `saturating_sub(1)` collapsed onto row 0,
+    // overlapping the curve.
+    let ly = if row == 0 && inner.height > 1 {
+        1
+    } else {
+        row.saturating_sub(1)
+    };
     for (i, ch) in m.text.chars().enumerate() {
         let cx = lx + i as u16;
         if cx >= inner.width {
@@ -4732,6 +5922,38 @@ fn draw_trace(buf: &mut Buffer, inner: Rect, app: &App) {
     );
 }
 
+/// Draw the pinned coordinate callouts (Desmos-style click-to-pin on key
+/// points): the same dot + label treatment as the live trace, in each
+/// curve's color. Missing/hidden curves and off-screen points are skipped.
+fn draw_pinned(buf: &mut Buffer, inner: Rect, app: &App) {
+    for &(idx, x, y) in &app.pinned_points {
+        let Some(curve) = app.curves.get(idx).filter(|c| c.visible) else {
+            continue;
+        };
+        if !app.viewport.on_screen(x, y) {
+            continue;
+        }
+        let text = format!("({}, {})", fmt_num(x), fmt_num(y));
+        let marker = DotLabel {
+            x,
+            y,
+            dot: Style::default().fg(curve.color).bg(app.theme.canvas()),
+            text: &text,
+            label: Style::default()
+                .fg(TRACE_LABEL_COLOR)
+                .bg(app.theme.canvas())
+                .add_modifier(Modifier::BOLD),
+        };
+        draw_dot_label(
+            buf,
+            inner,
+            &app.viewport,
+            &marker,
+            marker_glyphs(app.markers_ascii)[2],
+        );
+    }
+}
+
 /// Compact number formatting for trace labels: up to 3 decimals with
 /// trailing zeros trimmed (Desmos-style).
 fn fmt_num(v: f64) -> String {
@@ -4758,23 +5980,63 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
         let buf = app.input_buffer.clone();
         let n = buf.chars().count();
         let caret = app.input_caret.min(n);
-        let mut spans = vec![
-            Span::styled(
-                " ❯ ",
-                Style::default()
-                    .fg(ACCENT_COLOR)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
+        // Part E: when the last commit failed to parse, highlight the
+        // offending character — or turn the caret itself red for
+        // end-of-input errors like "2+".
+        let chars: Vec<char> = buf.chars().collect();
+        let err_char = app.last_error_pos.map(|b| app.char_index(b));
+        let end_err = err_char.is_some_and(|c| c >= n);
+        let text_style = Style::default().fg(TEXT_COLOR);
+        let err_style = Style::default()
+            .fg(ERROR_COLOR)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        let caret_style = if end_err {
+            Style::default().fg(ERROR_COLOR)
+        } else {
+            Style::default().fg(ACCENT_COLOR)
+        };
+        let mut spans = vec![Span::styled(
+            " ❯ ",
+            Style::default()
+                .fg(ACCENT_COLOR)
+                .add_modifier(Modifier::BOLD),
+        )];
+        // Left of the caret: split out the error character when it sits
+        // before the caret.
+        match err_char {
+            Some(ec) if ec < caret => {
+                spans.push(Span::styled(display_chars(&buf, 0, ec), text_style));
+                spans.push(Span::styled(chars[ec].to_string(), err_style));
+                spans.push(Span::styled(
+                    display_chars(&buf, ec + 1, caret),
+                    text_style,
+                ));
+            }
+            _ => spans.push(Span::styled(
                 display_chars(&buf, 0, caret),
-                Style::default().fg(TEXT_COLOR),
-            ),
-            Span::styled("▏", Style::default().fg(ACCENT_COLOR)),
-            Span::styled(
+                text_style,
+            )),
+        }
+        spans.push(Span::styled("▏", caret_style));
+        // Right of the caret: split out the error character when it sits
+        // after the caret (and is not an end-of-input error).
+        match err_char {
+            Some(ec) if ec >= caret && ec < n => {
+                spans.push(Span::styled(
+                    display_chars(&buf, caret, ec),
+                    text_style,
+                ));
+                spans.push(Span::styled(chars[ec].to_string(), err_style));
+                spans.push(Span::styled(
+                    display_chars(&buf, ec + 1, n),
+                    text_style,
+                ));
+            }
+            _ => spans.push(Span::styled(
                 display_chars(&buf, caret, n),
-                Style::default().fg(TEXT_COLOR),
-            ),
-        ];
+                text_style,
+            )),
+        }
         match &app.last_error {
             Some(err) => spans.push(Span::styled(
                 format!("  ✕ {err}"),
@@ -4862,8 +6124,9 @@ fn table_cell(v: f64) -> String {
 }
 
 /// `t`: Desmos-style value table — an opaque right-anchored panel inside the
-/// plot area listing x and f(x) for the visible curves. Rows step x by 1
-/// starting at ceil(x_min), so panning/zooming re-frames the table for free.
+/// plot area listing x and f(x) for the visible curves. Rows step x by the
+/// grid step (1-2-5 sequence), so zoomed-in views still show rows instead of
+/// a single integer, and panning/zooming re-frames the table for free.
 /// Curves that are not functions of x (polar, parametric, implicit, ...)
 /// show "-" in their column.
 fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
@@ -4911,18 +6174,28 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
     }
     let mut lines = vec![Line::from(spans)];
 
-    // Rows: x steps by 1 from ceil(x_min).
+    // Rows: x steps by the grid step aligned to the grid, so zoomed-in
+    // views show fractional rows instead of a single integer; the loop is
+    // bounded by the panel height, so the table re-frames automatically
+    // when the viewport moves. Values within float noise of zero snap to 0.
     let vp = &app.viewport;
-    let mut x = vp.x_min.ceil();
+    let step = grid_step(vp.x_span());
+    let mut x = (vp.x_min / step).ceil() * step;
     for _ in 1..inner.height {
-        let mut row = vec![Span::raw(format!("{:>w$}", fmt_num(x), w = X_W as usize))];
+        // Snap values within float noise of zero.
+        let x_disp = if x.abs() < step * 1e-9 { 0.0 } else { x };
+        let mut row = vec![Span::raw(format!(
+            "{:>w$}",
+            fmt_num(x_disp),
+            w = X_W as usize
+        ))];
         for c in &cols {
             let cell = if c.constant_value().is_some() {
                 // Constants are not functions of x — same "-" as polar /
                 // parametric columns.
                 "-".to_string()
             } else {
-                match c.point_at(x) {
+                match c.point_at(x_disp) {
                     Some((_, y)) => table_cell(y),
                     None => "-".to_string(),
                 }
@@ -4930,7 +6203,7 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
             row.push(Span::raw(format!(" {:>w$}", cell, w = COL_W as usize)));
         }
         lines.push(Line::from(row));
-        x += 1.0;
+        x += step;
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -5005,7 +6278,9 @@ fn render_library(app: &App, frame: &mut Frame) {
     lines.push(Line::from(vec![
         Span::styled(
             " filter: ",
-            Style::default().fg(ACCENT_COLOR).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(ACCENT_COLOR)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             if app.library_query.is_empty() {
@@ -5030,11 +6305,16 @@ fn render_library(app: &App, frame: &mut Frame) {
         for (i, (cat, expr)) in matches[start..end].iter().enumerate() {
             let selected = start + i == app.library_sel;
             let style = if selected {
-                Style::default().fg(TEXT_COLOR).add_modifier(Modifier::REVERSED)
+                Style::default()
+                    .fg(TEXT_COLOR)
+                    .add_modifier(Modifier::REVERSED)
             } else {
                 Style::default().fg(TEXT_COLOR)
             };
-            lines.push(Line::from(Span::styled(format!("  {cat:<12} {expr}"), style)));
+            lines.push(Line::from(Span::styled(
+                format!("  {cat:<12} {expr}"),
+                style,
+            )));
         }
     }
     lines.push(Line::from(""));
@@ -5142,7 +6422,23 @@ fn render_help(app: &App, frame: &mut Frame) {
             Style::default().fg(DIM_TEXT),
         )),
     ];
-    frame.render_widget(Paragraph::new(text).block(block), card);
+    // Part B: on short terminals the body overflows — scroll it with
+    // Up/Down/k/j/PageUp/PageDown instead of clipping the tail.
+    let inner_h = card.height.saturating_sub(2) as usize;
+    let max_scroll = text.len().saturating_sub(inner_h) as u16;
+    let scroll = app.help_scroll.min(max_scroll);
+    let mut block = block;
+    if max_scroll > 0 {
+        block = block.title_bottom(
+            Line::from(" ↑↓ scroll · h/Esc close ")
+                .centered()
+                .style(Style::default().fg(DIM_TEXT).bg(PANEL_BG)),
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(text).block(block).scroll((scroll, 0)),
+        card,
+    );
 }
 
 /// Default session file: `$HOME/.local/share/graphrat/session.gr`, or
@@ -5242,6 +6538,9 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
                     x_max: nums[1],
                     y_min: nums[2],
                     y_max: nums[3],
+                    // Sessions store plain world bounds; restored views
+                    // are linear (scale is not persisted).
+                    scale: AxisScale::Linear,
                 });
             }
             "palette" => {
@@ -5375,6 +6674,7 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     app.selected = selected.min(app.curves.len().saturating_sub(1));
     app.param_idx = 0;
     app.trace = None;
+    app.pinned_points.clear();
     app.drag = None;
     app.input_mode = false;
     app.editing = None;
@@ -5383,25 +6683,20 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     app.history_idx = None;
     app.clear_template();
     app.last_error = None;
+    app.last_error_pos = None;
     Ok(())
 }
 
-/// Export the most recent visible data list as CSV (`x,y` rows, header
-/// included). Returns the number of points written; errors when no visible
-/// list exists.
+/// Export the most recent visible data list or point list as CSV (`x,y`
+/// rows, header included). Point lists export their actual coordinates;
+/// plain lists use x = 1..n. Returns the number of points written; errors
+/// when no visible dataset exists.
 pub fn export_csv(app: &App, path: &std::path::Path) -> Result<usize, String> {
-    let data = app
-        .curves
-        .iter()
-        .rev()
-        .find_map(|c| match &c.kind {
-            parser::Parsed::List(vals) if c.visible => Some(vals.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| "no visible data list to export".to_string())?;
+    let data =
+        latest_regression_data(app).ok_or_else(|| "no visible data list to export".to_string())?;
     let mut out = String::from("x,y\n");
-    for (i, y) in data.iter().enumerate() {
-        out.push_str(&format!("{},{}\n", i + 1, y));
+    for (x, y) in &data {
+        out.push_str(&format!("{x},{y}\n"));
     }
     std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(data.len())
@@ -5505,7 +6800,11 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
             parser::Parsed::Explicit(expr) => {
                 let pts: Vec<(f64, f64)> = (0..=x_samples)
                     .map(|i| {
-                        let x = vp.x_min + vp.x_span() * (i as f64) / (x_samples as f64);
+                        // Sample uniformly in plot space, then map to world
+                        // (matches the TUI's explicit sampling): on log axes
+                        // the viewport stores exponents, so x = 10^px.
+                        let px = vp.x_min + vp.x_span() * (i as f64) / (x_samples as f64);
+                        let x = vp.plot_to_world_x(px);
                         let y = parser::eval(expr, x);
                         match restriction {
                             Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
@@ -5580,25 +6879,19 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                 scene.dots.push((curve.color, dots));
             }
             parser::Parsed::Regression(model) => {
-                // Fit the most recent visible data list (same as plot_curves).
-                let Some(data) = app.curves.iter().rev().find_map(|c| {
-                    if !c.visible {
-                        return None;
-                    }
-                    match &c.kind {
-                        parser::Parsed::List(values) => Some(
-                            values
-                                .iter()
-                                .enumerate()
-                                .map(|(i, v)| (i as f64 + 1.0, *v))
-                                .collect::<Vec<_>>(),
-                        ),
-                        _ => None,
-                    }
-                }) else {
+                // Fit the most recent visible data list or point list
+                // (same as plot_curves). Reuse the per-curve fit cache when
+                // present so headless exports don't refit; fall back to
+                // fitting on demand when it is None (export without render).
+                let Some(data) = latest_regression_data(app) else {
                     continue;
                 };
-                let Some(fitted) = fit_regression(model, &data) else {
+                let fitted = curve
+                    .fit_cache
+                    .as_ref()
+                    .map(|(_, f)| f.expr.clone())
+                    .or_else(|| fit_regression(model, &data));
+                let Some(fitted) = fitted else {
                     continue;
                 };
                 let x_min = data.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
@@ -5619,6 +6912,19 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                     })
                     .collect();
                 scene.runs.push((curve.color, pts));
+                if app.show_residuals {
+                    // Residual overlay (Shift+E) — the same points the TUI
+                    // draws, so exports match the screen. They ride in
+                    // `dots`, which both exporters already render.
+                    let residuals: Vec<(f64, f64)> = data
+                        .iter()
+                        .map(|&(x, y)| (x, y - parser::eval(&fitted, x)))
+                        .filter(|&(x, r)| r.is_finite() && vp.on_screen(x, r))
+                        .collect();
+                    if !residuals.is_empty() {
+                        scene.dots.push((curve.color, residuals));
+                    }
+                }
             }
             parser::Parsed::Constrained(..) => {}
         }
@@ -5745,8 +7051,25 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
     let (w, h) = export_canvas(app);
     let vp = &app.viewport;
     let scene = build_scene(app, w, h);
-    let sx = |x: f64| (x - vp.x_min) / vp.x_span() * (w as f64 - 1.0);
-    let sy = |y: f64| (vp.y_max - y) / vp.y_span() * (h as f64 - 1.0);
+    // Map world -> plot space first (identity on linear axes, log10 on log
+    // axes); non-positive coordinates on a log axis map to NaN and are
+    // skipped below.
+    let sx = |x: f64| {
+        let x = vp.world_to_plot_x(x);
+        if x.is_finite() {
+            (x - vp.x_min) / vp.x_span() * (w as f64 - 1.0)
+        } else {
+            f64::NAN
+        }
+    };
+    let sy = |y: f64| {
+        let y = vp.world_to_plot_y(y);
+        if y.is_finite() {
+            (vp.y_max - y) / vp.y_span() * (h as f64 - 1.0)
+        } else {
+            f64::NAN
+        }
+    };
     // Keep far-offscreen coordinates bounded so the file stays sane.
     let lim = (h as f64) * 2.0;
     let clamp_x = |v: f64| v.clamp(-lim, w as f64 + lim);
@@ -5769,12 +7092,28 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
     let (ar, ag, ab) = color_hex(AXIS_COLOR);
     let (tr, tg, tb) = color_hex(Color::Reset);
     let text_hex = format!("{tr:02x}{tg:02x}{tb:02x}");
-    let step_x = grid_step(vp.x_span());
-    let step_y = grid_step(vp.y_span());
+    let log_x = vp.log_x();
+    let log_y = vp.log_y();
+    let step_x = if log_x {
+        log_grid_step(vp.x_span())
+    } else {
+        grid_step(vp.x_span())
+    };
+    let step_y = if log_y {
+        log_grid_step(vp.y_span())
+    } else {
+        grid_step(vp.y_span())
+    };
     let mut gx = (vp.x_min / step_x).ceil() * step_x;
     while gx <= vp.x_max + step_x * 1e-9 {
-        let cx = sx(gx);
-        let is_axis = gx.abs() < step_x * 1e-9;
+        // On a log axis gx is an exponent; map through 10^gx like the TUI.
+        let cx = if log_x {
+            (gx - vp.x_min) / vp.x_span() * (w as f64 - 1.0)
+        } else {
+            sx(gx)
+        };
+        // No zero line to highlight on a log axis.
+        let is_axis = !log_x && gx.abs() < step_x * 1e-9;
         let (hex, width) = if is_axis {
             (format!("{ar:02x}{ag:02x}{ab:02x}"), 1.5)
         } else {
@@ -5784,18 +7123,26 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
             "<line x1=\"{cx:.1}\" y1=\"0\" x2=\"{cx:.1}\" y2=\"{h}\" stroke=\"#{hex}\" stroke-width=\"{width}\"/>\n"
         ));
         if !is_axis {
-            let ty = (sy(0.0) + 16.0).clamp(14.0, h as f64 - 6.0);
+            let ty = if log_y {
+                h as f64 - 6.0
+            } else {
+                (sy(0.0) + 16.0).clamp(14.0, h as f64 - 6.0)
+            };
+            let text = if log_x { log_tick_label(gx) } else { fmt_num(gx) };
             out.push_str(&format!(
-                "<text x=\"{cx:.1}\" y=\"{ty:.1}\" fill=\"#{text_hex}\" font-size=\"12\" text-anchor=\"middle\">{}</text>\n",
-                fmt_num(gx)
+                "<text x=\"{cx:.1}\" y=\"{ty:.1}\" fill=\"#{text_hex}\" font-size=\"12\" text-anchor=\"middle\">{text}</text>\n"
             ));
         }
         gx += step_x;
     }
     let mut gy = (vp.y_min / step_y).ceil() * step_y;
     while gy <= vp.y_max + step_y * 1e-9 {
-        let cy = sy(gy);
-        let is_axis = gy.abs() < step_y * 1e-9;
+        let cy = if log_y {
+            (vp.y_max - gy) / vp.y_span() * (h as f64 - 1.0)
+        } else {
+            sy(gy)
+        };
+        let is_axis = !log_y && gy.abs() < step_y * 1e-9;
         let (hex, width) = if is_axis {
             (format!("{ar:02x}{ag:02x}{ab:02x}"), 1.5)
         } else {
@@ -5805,11 +7152,15 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
             "<line x1=\"0\" y1=\"{cy:.1}\" x2=\"{w}\" y2=\"{cy:.1}\" stroke=\"#{hex}\" stroke-width=\"{width}\"/>\n"
         ));
         if !is_axis {
-            let tx = (sx(0.0) - 6.0).clamp(34.0, w as f64 - 6.0);
+            let tx = if log_x {
+                30.0
+            } else {
+                (sx(0.0) - 6.0).clamp(34.0, w as f64 - 6.0)
+            };
+            let text = if log_y { log_tick_label(gy) } else { fmt_num(gy) };
             out.push_str(&format!(
-                "<text x=\"{tx:.1}\" y=\"{:.1}\" fill=\"#{text_hex}\" font-size=\"12\" text-anchor=\"end\">{}</text>\n",
-                cy + 4.0,
-                fmt_num(gy)
+                "<text x=\"{tx:.1}\" y=\"{:.1}\" fill=\"#{text_hex}\" font-size=\"12\" text-anchor=\"end\">{text}</text>\n",
+                cy + 4.0
             ));
         }
         gy += step_y;
@@ -5846,7 +7197,14 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
         for run in split_runs(pts, vp.y_span()) {
             let mut points = String::new();
             for &(x, y) in &run {
-                points.push_str(&format!("{:.1},{:.1} ", clamp_x(sx(x)), clamp_y(sy(y))));
+                let (cx, cy) = (sx(x), sy(y));
+                if !cx.is_finite() || !cy.is_finite() {
+                    continue; // e.g. non-positive coordinate on a log axis
+                }
+                points.push_str(&format!("{:.1},{:.1} ", clamp_x(cx), clamp_y(cy)));
+            }
+            if points.is_empty() {
+                continue;
             }
             out.push_str(&format!(
                 "<polyline points=\"{}\" fill=\"none\" stroke=\"#{hex}\" stroke-width=\"2\" stroke-linejoin=\"round\"/>\n",
@@ -5859,12 +7217,17 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
         let hex = hex_str(*color);
         let mut d = String::new();
         for seg in segs {
+            let (x0, y0) = (sx(seg[0].0), sy(seg[0].1));
+            let (x1, y1) = (sx(seg[1].0), sy(seg[1].1));
+            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+                continue;
+            }
             d.push_str(&format!(
                 "M{:.1} {:.1} L{:.1} {:.1} ",
-                clamp_x(sx(seg[0].0)),
-                clamp_y(sy(seg[0].1)),
-                clamp_x(sx(seg[1].0)),
-                clamp_y(sy(seg[1].1))
+                clamp_x(x0),
+                clamp_y(y0),
+                clamp_x(x1),
+                clamp_y(y1)
             ));
         }
         if !d.is_empty() {
@@ -5879,6 +7242,9 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
         let hex = hex_str(*color);
         for &(x, y) in dots {
             let (cx, cy) = (sx(x), sy(y));
+            if !cx.is_finite() || !cy.is_finite() {
+                continue;
+            }
             if cx < -4.0 || cx > w as f64 + 4.0 || cy < -4.0 || cy > h as f64 + 4.0 {
                 continue;
             }
@@ -5892,6 +7258,9 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
     // disc with coordinate label.
     for (x, y, kind, color) in &scene.markers {
         let (cx, cy) = (sx(*x), sy(*y));
+        if !cx.is_finite() || !cy.is_finite() {
+            continue;
+        }
         if cx < -10.0 || cx > w as f64 + 10.0 || cy < -10.0 || cy > h as f64 + 10.0 {
             continue;
         }
@@ -6050,18 +7419,52 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
         _ => (17, 17, 27), // crust
     };
     let mut img = RgbImage::from_pixel(w, h, Rgb([bg.0, bg.1, bg.2]));
-    let sx = |x: f64| (x - vp.x_min) / vp.x_span() * (w as f64 - 1.0);
-    let sy = |y: f64| (vp.y_max - y) / vp.y_span() * (h as f64 - 1.0);
+    // Map world -> plot space first (identity on linear axes, log10 on log
+    // axes); non-positive coordinates on a log axis map to NaN and are
+    // skipped below.
+    let sx = |x: f64| {
+        let x = vp.world_to_plot_x(x);
+        if x.is_finite() {
+            (x - vp.x_min) / vp.x_span() * (w as f64 - 1.0)
+        } else {
+            f64::NAN
+        }
+    };
+    let sy = |y: f64| {
+        let y = vp.world_to_plot_y(y);
+        if y.is_finite() {
+            (vp.y_max - y) / vp.y_span() * (h as f64 - 1.0)
+        } else {
+            f64::NAN
+        }
+    };
     // Grid + axes.
     let grid_rgb = color_hex(GRID_COLOR);
     let axis_rgb = color_hex(AXIS_COLOR);
-    let step_x = grid_step(vp.x_span());
-    let step_y = grid_step(vp.y_span());
+    let log_x = vp.log_x();
+    let log_y = vp.log_y();
+    let step_x = if log_x {
+        log_grid_step(vp.x_span())
+    } else {
+        grid_step(vp.x_span())
+    };
+    let step_y = if log_y {
+        log_grid_step(vp.y_span())
+    } else {
+        grid_step(vp.y_span())
+    };
     let mut gx = (vp.x_min / step_x).ceil() * step_x;
     while gx <= vp.x_max + step_x * 1e-9 {
-        let is_axis = gx.abs() < step_x * 1e-9;
+        // On a log axis gx is an exponent; map through 10^gx like the TUI.
+        let cx = if log_x {
+            (gx - vp.x_min) / vp.x_span() * (w as f64 - 1.0)
+        } else {
+            sx(gx)
+        };
+        // No zero line to highlight on a log axis.
+        let is_axis = !log_x && gx.abs() < step_x * 1e-9;
         let rgb = if is_axis { axis_rgb } else { grid_rgb };
-        let cx = sx(gx).round() as i64;
+        let cx = cx.round() as i64;
         for y in 0..h as i64 {
             png_set(&mut img, cx, y, rgb);
         }
@@ -6069,9 +7472,14 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
     }
     let mut gy = (vp.y_min / step_y).ceil() * step_y;
     while gy <= vp.y_max + step_y * 1e-9 {
-        let is_axis = gy.abs() < step_y * 1e-9;
+        let cy = if log_y {
+            (vp.y_max - gy) / vp.y_span() * (h as f64 - 1.0)
+        } else {
+            sy(gy)
+        };
+        let is_axis = !log_y && gy.abs() < step_y * 1e-9;
         let rgb = if is_axis { axis_rgb } else { grid_rgb };
-        let cy = sy(gy).round() as i64;
+        let cy = cy.round() as i64;
         for x in 0..w as i64 {
             png_set(&mut img, x, cy, rgb);
         }
@@ -6117,6 +7525,12 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
             let mut prev: Option<(f64, f64)> = None;
             for &(x, y) in &run {
                 let (px, py) = (sx(x), sy(y));
+                if !px.is_finite() || !py.is_finite() {
+                    // e.g. non-positive coordinate on a log axis: break
+                    // the run rather than draw a stray connector.
+                    prev = None;
+                    continue;
+                }
                 if let Some((qx, qy)) = prev {
                     png_line(
                         &mut img,
@@ -6136,28 +7550,33 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
     for (color, segs) in &scene.segments {
         let rgb = color_hex(*color);
         for seg in segs {
-            png_line(
-                &mut img,
-                sx(seg[0].0),
-                sy(seg[0].1),
-                sx(seg[1].0),
-                sy(seg[1].1),
-                rgb,
-                2,
-            );
+            let (x0, y0) = (sx(seg[0].0), sy(seg[0].1));
+            let (x1, y1) = (sx(seg[1].0), sy(seg[1].1));
+            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+                continue;
+            }
+            png_line(&mut img, x0, y0, x1, y1, rgb, 2);
         }
     }
     // Data dots.
     for (color, dots) in &scene.dots {
         let rgb = color_hex(*color);
         for &(x, y) in dots {
-            let (cx, cy) = (sx(x).round() as i64, sy(y).round() as i64);
+            let (cx, cy) = (sx(x), sy(y));
+            if !cx.is_finite() || !cy.is_finite() {
+                continue;
+            }
+            let (cx, cy) = (cx.round() as i64, cy.round() as i64);
             png_block(&mut img, cx - 1, cy - 1, 3, 3, rgb);
         }
     }
     // Analysis markers.
     for (x, y, kind, color) in &scene.markers {
-        let (cx, cy) = (sx(*x).round() as i64, sy(*y).round() as i64);
+        let (cx, cy) = (sx(*x), sy(*y));
+        if !cx.is_finite() || !cy.is_finite() {
+            continue;
+        }
+        let (cx, cy) = (cx.round() as i64, cy.round() as i64);
         let rgb = color_hex(*color);
         match kind {
             0 => png_diamond(&mut img, cx, cy, 5, rgb, true),
@@ -6187,6 +7606,51 @@ mod tests {
             ratatui::Terminal::new(TestBackend::new(width, height)).expect("test backend");
         terminal.draw(|frame| render(app, frame)).expect("draw");
         terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn plot_cache_reuses_static_layers() {
+        let mut app = App::empty();
+        app.add_expression("x^2 - 1").unwrap();
+        app.add_expression("sin(x)").unwrap();
+        // Cold frame builds the cache.
+        let buf1 = render_to_buffer(&mut app, 60, 20);
+        assert_eq!(app.plot_cache_rebuilds, 1);
+        assert_eq!(app.plot_cache_hits, 0);
+        // Identical warm frame blits the cache — same pixels, no rebuild.
+        let buf2 = render_to_buffer(&mut app, 60, 20);
+        assert_eq!(app.plot_cache_rebuilds, 1);
+        assert_eq!(app.plot_cache_hits, 1);
+        assert_eq!(buf1.content(), buf2.content());
+        // Hover-only state (trace + pinned callout) draws on top of the
+        // cache and must not trigger a rebuild.
+        app.trace = Some((0, 1.0, 0.0));
+        app.pinned_points.push((0, 1.0, 0.0));
+        let buf3 = render_to_buffer(&mut app, 60, 20);
+        assert_eq!(app.plot_cache_rebuilds, 1, "hover must not rebuild");
+        assert_eq!(app.plot_cache_hits, 2);
+        assert_ne!(buf2.content(), buf3.content(), "trace/pin layers drew");
+        // Selection and overlay visibility are not part of the key either.
+        app.selected = 1;
+        app.help_visible = true;
+        app.library_visible = true;
+        app.table_visible = true;
+        render_to_buffer(&mut app, 60, 20);
+        assert_eq!(
+            app.plot_cache_rebuilds, 1,
+            "selection/overlays must not rebuild"
+        );
+        // State the key does capture rebuilds: panning the viewport shifts
+        // every geometry.
+        app.viewport.x_min += 2.0;
+        app.viewport.x_max += 2.0;
+        let buf5 = render_to_buffer(&mut app, 60, 20);
+        assert_eq!(app.plot_cache_rebuilds, 2);
+        assert_ne!(buf3.content(), buf5.content());
+        // Adding a definition changes user_vars — rebuild.
+        app.add_expression("a = 2").unwrap();
+        render_to_buffer(&mut app, 60, 20);
+        assert_eq!(app.plot_cache_rebuilds, 3);
     }
 
     #[test]
@@ -6251,6 +7715,7 @@ mod tests {
             x_max: 1.0,
             y_min: -1.0,
             y_max: 1.0,
+            scale: AxisScale::Linear,
         };
         let parser::Parsed::Surface(expr) = parser::parse_curve("z = x^2 + y^2").unwrap() else {
             panic!("expected Surface")
@@ -6287,11 +7752,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.curves.len(), baseline + 1);
         let buf = render_to_buffer(&mut app, 100, 30);
-        let dots = buf
-            .content()
-            .iter()
-            .filter(|c| c.symbol() == "·")
-            .count();
+        let dots = buf.content().iter().filter(|c| c.symbol() == "·").count();
         assert!(dots > 0, "surface wireframe painted");
         // SVG export: the wireframe becomes world-space polylines.
         let scene = build_scene(&app, 800, 600);
@@ -6356,6 +7817,7 @@ mod tests {
             x_max: 15.0,
             y_min: -3.0,
             y_max: 9.0,
+            scale: AxisScale::Linear,
         };
         // Asymmetric anchor: 65% across x, 1/6 up y.
         let (ax, ay) = (8.0, -1.0);
@@ -6568,6 +8030,7 @@ mod tests {
             x_max: 0.5,
             y_min: -10.0,
             y_max: 10.0,
+            scale: AxisScale::Linear,
         };
         let curve_color = app.curves[0].color;
         let buf = render_to_buffer(&mut app, 100, 24);
@@ -6601,6 +8064,7 @@ mod tests {
             x_max: 10.0,
             y_min: -10.0,
             y_max: 10.0,
+            scale: AxisScale::Linear,
         };
         // Steep segment crossing the view vertically: clip at y bounds.
         let clipped = clip_segment(-1.0, -20.0, 1.0, 20.0, &vp).expect("segment crosses view");
@@ -6727,6 +8191,111 @@ mod tests {
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Continue);
         assert!(app.trace.is_none());
         // Second Esc quits.
+        assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
+    }
+
+    #[test]
+    fn m6_click_key_point_pins_callout() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("x^2 - 1").expect("parabola");
+        let _buf = render_to_buffer(&mut app, 100, 24); // sets last_area
+        let inner = compute_layout(Rect::new(0, 0, 100, 24)).plot_inner;
+        // Hover the root (1, 0): the trace snaps to the exact key point.
+        let col = inner.x + app.viewport.world_to_cell_x(inner, 1.0);
+        let row = inner.y + app.viewport.world_to_cell_y(inner, 0.0);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.trace_is_key, "hover snapped to a key point");
+        let (ti, tx, ty) = app.trace.expect("trace snapped to the root");
+        assert_eq!(ti, 0);
+        assert!(
+            (tx - 1.0).abs() < 1e-4 && ty.abs() < 1e-4,
+            "traced the root: ({tx}, {ty})"
+        );
+        // Click it: the callout pins.
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert_eq!(app.pinned_points.len(), 1, "root pinned");
+        let (idx, px, py) = app.pinned_points[0];
+        assert_eq!(idx, 0);
+        assert!(
+            (px - 1.0).abs() < 1e-4 && py.abs() < 1e-4,
+            "pinned at the root: ({px}, {py})"
+        );
+        // Move away: the trace clears, but the pin stays — and still renders.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: inner.x + 2,
+            row: inner.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.trace.is_none(), "trace cleared away from the curve");
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let found = (inner.y..inner.y + inner.height).any(|y| {
+            (inner.x..inner.x + inner.width)
+                .filter_map(|x| buf.cell((x, y)).map(|c| c.symbol()))
+                .collect::<String>()
+                .contains("(1, 0)")
+        });
+        assert!(found, "pinned callout still rendered");
+        // Click the root again: it unpins.
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert!(app.pinned_points.is_empty(), "second click unpins");
+        // Pin again, then Esc unwinds: trace first, then pins, then quit.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        assert_eq!(app.pinned_points.len(), 1, "re-pinned");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc)),
+            Action::Continue,
+            "Esc clears the trace"
+        );
+        assert!(app.trace.is_none());
+        assert_eq!(
+            app.handle_key(key(KeyCode::Esc)),
+            Action::Continue,
+            "Esc clears the pins"
+        );
+        assert!(app.pinned_points.is_empty());
         assert_eq!(app.handle_key(key(KeyCode::Esc)), Action::Quit);
     }
 
@@ -7128,6 +8697,59 @@ unknown = 42
     }
 
     #[test]
+    fn trace_snaps_to_key_point_root() {
+        // Desmos-style snapping: hovering near the root of x^2 - 1 snaps
+        // the trace to the exact root (x ≈ 1.0, y == 0.0) — not the general
+        // curve point under the cursor. Hover one cell off the root to
+        // prove the 1.5-cell radius.
+        let mut app = App::empty();
+        app.add_expression("x^2 - 1").expect("add");
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        let inner = compute_layout(Rect::new(0, 0, 100, 24)).plot_inner;
+        let col = inner.x + app.viewport.world_to_cell_x(inner, 1.0) + 1;
+        let row = inner.y + app.viewport.world_to_cell_y(inner, 0.0);
+        app.update_trace(col, row);
+        let (idx, x, y) = app.trace.expect("trace snapped to root");
+        assert_eq!(idx, 0);
+        assert!((x - 1.0).abs() < 1e-6, "x ≈ 1.0, got {x}");
+        assert_eq!(y, 0.0);
+    }
+
+    #[test]
+    fn trace_parametric_nearest_point() {
+        // (cos(t), sin(t)) traces its nearest sampled point: hovering at
+        // the cell of (1, 0) — the curve's t = 0 point — traces ~ (1, 0).
+        let mut app = App::empty();
+        app.add_expression("(cos(t), sin(t))").expect("add");
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        let inner = compute_layout(Rect::new(0, 0, 100, 24)).plot_inner;
+        let col = inner.x + app.viewport.world_to_cell_x(inner, 1.0);
+        let row = inner.y + app.viewport.world_to_cell_y(inner, 0.0);
+        app.update_trace(col, row);
+        let (idx, x, y) = app.trace.expect("trace on parametric curve");
+        assert_eq!(idx, 0);
+        assert!((x - 1.0).abs() < 0.05, "x ≈ 1.0, got {x}");
+        assert!(y.abs() < 0.05, "y ≈ 0.0, got {y}");
+    }
+
+    #[test]
+    fn trace_polar_nearest_point() {
+        // r = 1 is the unit circle; hovering at the cell of (1, 0) traces
+        // the circle's θ = 0 point ~ (1, 0).
+        let mut app = App::empty();
+        app.add_expression("r = 1").expect("add");
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        let inner = compute_layout(Rect::new(0, 0, 100, 24)).plot_inner;
+        let col = inner.x + app.viewport.world_to_cell_x(inner, 1.0);
+        let row = inner.y + app.viewport.world_to_cell_y(inner, 0.0);
+        app.update_trace(col, row);
+        let (idx, x, y) = app.trace.expect("trace on polar curve");
+        assert_eq!(idx, 0);
+        assert!((x - 1.0).abs() < 0.05, "x ≈ 1.0, got {x}");
+        assert!(y.abs() < 0.05, "y ≈ 0.0, got {y}");
+    }
+
+    #[test]
     fn display_symbols_pi_theta() {
         assert_eq!(display_expr("pi"), "π");
         assert_eq!(display_expr("theta"), "θ");
@@ -7341,15 +8963,8 @@ unknown = 42
             .iter()
             .filter(|r| r.contains("(x + 1)/(x − 1)"))
             .collect();
-        assert_eq!(
-            frac_rows.len(),
-            1,
-            "fraction on exactly one row: {joined}"
-        );
-        assert!(
-            !frac_rows[0].contains('─'),
-            "no fraction bar: {joined}"
-        );
+        assert_eq!(frac_rows.len(), 1, "fraction on exactly one row: {joined}");
+        assert!(!frac_rows[0].contains('─'), "no fraction bar: {joined}");
         // The definite integral shows its answer inline: "= 0.333".
         assert!(
             joined.contains("∫₀¹ x² dx = 0.333"),
@@ -7807,8 +9422,7 @@ unknown = 42
     #[test]
     fn m4_fit_exponential() {
         // Data on y = 2*3^x; the fit recovers a≈2, b≈3.
-        let data: Vec<(f64, f64)> =
-            (0..=6).map(|i| (i as f64, 2.0 * 3f64.powi(i))).collect();
+        let data: Vec<(f64, f64)> = (0..=6).map(|i| (i as f64, 2.0 * 3f64.powi(i))).collect();
         let model = regression_model("y~a*b^x");
         let fitted = fit_regression(&model, &data).expect("fit");
         for x in [0.0, 1.5, 3.0] {
@@ -8004,6 +9618,134 @@ unknown = 42
     }
 
     #[test]
+    fn m6_zoom_to_fit_frames_point_list() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[(100, 200), (150, 500)]").expect("add");
+        app.handle_key(key(KeyCode::Char('f')));
+        let vp = app.viewport;
+        // Both points sit inside the viewport, with 10% margins: the
+        // x extent 100..150 pads to 95..155, the y extent 200..500 to
+        // 170..530.
+        assert!(
+            vp.x_min < 100.0 && vp.x_max > 150.0,
+            "x frames points: {vp:?}"
+        );
+        assert!(
+            vp.y_min < 200.0 && vp.y_max > 500.0,
+            "y frames points: {vp:?}"
+        );
+        assert!((vp.x_min - 95.0).abs() < 1e-6, "x_min = {}", vp.x_min);
+        assert!((vp.x_max - 155.0).abs() < 1e-6, "x_max = {}", vp.x_max);
+        assert!((vp.y_min - 170.0).abs() < 1e-6, "y_min = {}", vp.y_min);
+        assert!((vp.y_max - 530.0).abs() < 1e-6, "y_max = {}", vp.y_max);
+        assert_eq!(app.status_note.as_deref(), Some("fit view to data"));
+    }
+
+    #[test]
+    fn m6_zoom_to_fit_without_data_sets_status_note() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("sin(x)").expect("add");
+        let before = app.viewport.clone();
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.viewport, before, "nothing to fit leaves the view alone");
+        assert_eq!(
+            app.status_note.as_deref(),
+            Some("no data points to fit"),
+            "function-only curves contribute no points"
+        );
+    }
+
+    #[test]
+    fn m6_value_table_adaptive_step_when_zoomed() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("sin(x)").expect("add");
+        app.viewport = Viewport {
+            x_min: -0.5,
+            x_max: 0.5,
+            y_min: -10.0,
+            y_max: 10.0,
+            scale: AxisScale::Linear,
+        };
+        app.table_visible = true;
+        let buf = render_to_buffer(&mut app, 80, 24);
+        // Locate the table's x-label field: the panel is right-anchored in
+        // the plot, one curve column wide, x column right-aligned in
+        // X_W = 9 cells at the panel's inner left edge.
+        let plot = app.layout().plot_inner;
+        let panel_w = 9 + 1 * (11 + 1) + 4;
+        let field_x = plot.x + plot.width - panel_w + 1;
+        let mut distinct: Vec<String> = Vec::new();
+        for row in 0..24 {
+            let token: String = (field_x..field_x + 9)
+                .map(|col| buf[(col, row)].symbol())
+                .collect();
+            let token = token.trim();
+            if let Ok(v) = token.parse::<f64>() {
+                if v != v.round() && !distinct.iter().any(|t| t == token) {
+                    distinct.push(token.to_string());
+                }
+            }
+        }
+        assert!(
+            distinct.len() >= 3,
+            "zoomed table needs multiple non-integer x rows, got {distinct:?}"
+        );
+    }
+
+    #[test]
+    fn m6_point_tuple_with_slider_and_user_function() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("f(x) = x^2").expect("define f");
+        app.add_expression("(a, f(a))").expect("add point");
+        assert_eq!(app.curves.len(), 1, "the definition added no curve");
+        assert_eq!(app.curves[0].params, vec!["a".to_string()]);
+        app.set_param("a", 3.0);
+        assert_eq!(
+            app.curves[0].as_point(),
+            Some((3.0, 9.0)),
+            "slider + user function resolve inside the point tuple"
+        );
+    }
+
+    #[test]
+    fn m6_residual_toggle_draws_markers() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[1, 3, 2, 5]").expect("data list");
+        app.add_expression("y~mx+b").expect("regression");
+        // Residuals off: no residual '×' markers in the plot area.
+        let buf = render_to_buffer(&mut app, 100, 30);
+        assert_eq!(
+            count_in_plot(&buf, 100, 30, |c| c.symbol() == "×"),
+            0,
+            "no residual markers while off"
+        );
+        // Shift+E toggles the overlay on and notes the state.
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
+        assert!(app.show_residuals);
+        assert_eq!(app.status_note.as_deref(), Some("residuals on"));
+        let buf = render_to_buffer(&mut app, 100, 30);
+        assert!(
+            count_in_plot(&buf, 100, 30, |c| c.symbol() == "×") >= 1,
+            "residual markers drawn while on"
+        );
+        // Toggling back off clears them.
+        app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
+        assert!(!app.show_residuals);
+        assert_eq!(app.status_note.as_deref(), Some("residuals off"));
+        let buf = render_to_buffer(&mut app, 100, 30);
+        assert_eq!(
+            count_in_plot(&buf, 100, 30, |c| c.symbol() == "×"),
+            0,
+            "no residual markers after toggling off"
+        );
+    }
+
+    #[test]
     fn m4_set_param_clears_trace() {
         let mut app = App::default();
         app.delete_last();
@@ -8068,6 +9810,189 @@ unknown = 42
         let color = app.curves[0].color;
         let cells = count_in_plot(&buf, 80, 24, |c| c.fg == color);
         assert_eq!(cells, 0);
+    }
+
+    #[test]
+    fn m4_regression_fits_point_list() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[(0, 1), (2, 5), (4, 9)]").expect("add");
+        app.add_expression("y~mx+b").expect("add");
+        // The regression must see the actual (x, y) pairs, not x = 1..n.
+        let data = latest_regression_data(&app).expect("point list data");
+        assert_eq!(data, vec![(0.0, 1.0), (2.0, 5.0), (4.0, 9.0)]);
+        // On these collinear points the fit is exactly y = 2x + 1.
+        let model = regression_model("y~mx+b");
+        let fitted = fit_regression(&model, &data).expect("fit");
+        for (x, expected) in [(0.0, 1.0), (1.0, 3.0), (5.0, 11.0)] {
+            let y = parser::eval(&fitted, x);
+            assert!(
+                (y - expected).abs() < 1e-6,
+                "fitted({x}) = {y}, want {expected}"
+            );
+        }
+        // Both renderers draw the fitted curve.
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let color = app.curves[1].color;
+        let line_cells = count_in_plot(&buf, 80, 24, |c| c.fg == color && c.symbol() != "●");
+        assert!(line_cells > 5, "fit line drew {line_cells} cells");
+        let scene = build_scene(&app, 800, 600);
+        let run_points: usize = scene
+            .runs
+            .iter()
+            .filter(|(c, _)| *c == color)
+            .map(|(_, pts)| pts.len())
+            .sum();
+        assert!(run_points > 0, "build_scene emitted the fitted polyline");
+    }
+
+    #[test]
+    fn m5_export_csv_writes_point_list_pairs() {
+        let tmp = TmpDir::new("csv_points");
+        let path = tmp.0.join("points.csv");
+        let mut app = App::empty();
+        app.add_expression("[(0, 1), (2, 5), (4, 9)]")
+            .expect("point list");
+        let n = export_csv(&app, &path).expect("export");
+        assert_eq!(n, 3);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "x,y\n0,1\n2,5\n4,9\n");
+    }
+
+    #[test]
+    fn m4_fit_details_linear_letters_not_swapped() {
+        // y~ax+b on exact data: a is the slope, b the intercept.
+        let data = [(0.0, 1.0), (1.0, 3.0), (2.0, 5.0)];
+        let model = regression_model("y~ax+b");
+        let fit = fit_regression_details(&model, &data).expect("fit");
+        let a = fit.params.iter().find(|(n, _)| n == "a").map(|(_, v)| *v);
+        let b = fit.params.iter().find(|(n, _)| n == "b").map(|(_, v)| *v);
+        assert!((a.expect("a") - 2.0).abs() < 1e-9, "a={a:?}");
+        assert!((b.expect("b") - 1.0).abs() < 1e-9, "b={b:?}");
+        assert!((fit.r2 - 1.0).abs() < 1e-9, "r2={}", fit.r2);
+    }
+
+    #[test]
+    fn m4_fit_details_quadratic_letters() {
+        // y~ax^2+bx+c on y = 2x^2 - 3x + 4: every letter lands on its own
+        // coefficient (the old free-polynomial path could not report them).
+        let data: Vec<(f64, f64)> = (-1..=3)
+            .map(|i| {
+                let x = i as f64;
+                (x, 2.0 * x * x - 3.0 * x + 4.0)
+            })
+            .collect();
+        let model = regression_model("y~ax^2+bx+c");
+        let fit = fit_regression_details(&model, &data).expect("fit");
+        let get = |n: &str| fit.params.iter().find(|(k, _)| k == n).map(|(_, v)| *v);
+        assert!(
+            (get("a").expect("a") - 2.0).abs() < 1e-8,
+            "a={:?}",
+            get("a")
+        );
+        assert!(
+            (get("b").expect("b") + 3.0).abs() < 1e-8,
+            "b={:?}",
+            get("b")
+        );
+        assert!(
+            (get("c").expect("c") - 4.0).abs() < 1e-8,
+            "c={:?}",
+            get("c")
+        );
+        assert!((fit.r2 - 1.0).abs() < 1e-8, "r2={}", fit.r2);
+    }
+
+    #[test]
+    fn m4_fit_details_numeric_factor_folds_into_scale() {
+        // y~2*a*x+b on y = 6x + 1: the 2 belongs to the basis column, so
+        // a = 3 (not 6).
+        let data = [(0.0, 1.0), (1.0, 7.0), (2.0, 13.0)];
+        let model = regression_model("y~2*a*x+b");
+        let fit = fit_regression_details(&model, &data).expect("fit");
+        let a = fit
+            .params
+            .iter()
+            .find(|(n, _)| n == "a")
+            .map(|(_, v)| *v)
+            .expect("a");
+        let b = fit
+            .params
+            .iter()
+            .find(|(n, _)| n == "b")
+            .map(|(_, v)| *v)
+            .expect("b");
+        assert!((a - 3.0).abs() < 1e-9, "a={a}");
+        assert!((b - 1.0).abs() < 1e-9, "b={b}");
+    }
+
+    #[test]
+    fn m4_fit_details_noisy_r2() {
+        // Near-miss data around y = x: R² lands strictly between 0 and 1.
+        let data = [(0.0, 0.2), (1.0, 0.9), (2.0, 2.2), (3.0, 2.9)];
+        let model = regression_model("y~mx+b");
+        let fit = fit_regression_details(&model, &data).expect("fit");
+        assert!(fit.r2.is_finite(), "r2={}", fit.r2);
+        assert!(fit.r2 > 0.0 && fit.r2 < 1.0, "r2={}", fit.r2);
+    }
+
+    #[test]
+    fn m4_regression_readout_in_sidebar() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[1, 3, 2, 5, 4]").expect("add");
+        app.add_expression("y~mx+b").expect("add");
+        let buf = render_to_buffer(&mut app, 80, 24);
+        // The sidebar shows the R² line in full (never truncated).
+        let rows: Vec<String> = (0..24)
+            .map(|row| (0..80).map(|col| buf[(col, row)].symbol()).collect())
+            .collect();
+        let has_r2 = rows.iter().any(|l| l.contains("R² = 0.64"));
+        assert!(
+            has_r2,
+            "sidebar shows the full untruncated R² readout: {rows:?}"
+        );
+        // The fit cache is populated for the regression curve.
+        let reg = app
+            .curves
+            .iter()
+            .find(|c| matches!(c.kind, parser::Parsed::Regression(_)));
+        assert!(
+            reg.and_then(|c| c.fit_cache.as_ref()).is_some(),
+            "regression fit cached after render"
+        );
+    }
+
+    #[test]
+    fn m4_regression_cache_reused_when_data_unchanged() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[1, 3, 2, 5, 4]").expect("add");
+        app.add_expression("y~mx+b").expect("add");
+        // First render populates the cache.
+        render_to_buffer(&mut app, 80, 24);
+        // Plant a sentinel: any refit would replace it.
+        let sentinel = FitResult {
+            expr: parser::Expr::Num(0.0),
+            params: vec![("sentinel".to_string(), 0.0)],
+            r2: f64::NAN,
+        };
+        let key = app.curves[1]
+            .fit_cache
+            .as_ref()
+            .map(|(k, _)| k.clone())
+            .expect("cache populated");
+        app.curves[1].fit_cache = Some((key, sentinel));
+        // Panning changes the viewport, not the data: cache survives.
+        app.viewport.x_min -= 1.0;
+        render_to_buffer(&mut app, 80, 24);
+        let (_, fit) = app.curves[1].fit_cache.as_ref().expect("cache kept");
+        assert_eq!(fit.params[0].0, "sentinel", "unchanged data must not refit");
+        // Editing the data invalidates the cache and refits.
+        app.replace_expression(0, "[2, 4, 6, 8, 10]").expect("edit");
+        render_to_buffer(&mut app, 80, 24);
+        let (_, fit) = app.curves[1].fit_cache.as_ref().expect("refit cached");
+        assert_ne!(fit.params[0].0, "sentinel", "changed data must refit");
     }
 
     #[test]
@@ -8235,7 +10160,10 @@ unknown = 42
         app.handle_key(nk(KeyCode::Char('r')));
         assert_eq!(app.curves.len(), baseline + 1);
         let recorded = app.macro_keys.len();
-        assert!(recorded >= 6, "i, x, ^, 2, Enter, Esc captured, got {recorded}");
+        assert!(
+            recorded >= 6,
+            "i, x, ^, 2, Enter, Esc captured, got {recorded}"
+        );
         app.handle_key(press(KeyCode::Char('R'), KeyModifiers::SHIFT));
         assert_eq!(app.curves.len(), baseline + 2, "replay re-adds the curve");
         assert_eq!(app.macro_keys.len(), recorded);
@@ -8534,6 +10462,44 @@ unknown = 42
     }
 
     #[test]
+    fn delete_key_removes_selected_curve() {
+        let mut app = App::empty();
+        app.add_expression("x").expect("add");
+        app.add_expression("x^2").expect("add");
+        app.add_expression("x^3").expect("add");
+        app.selected = 1;
+        // A stale trace / param index must not survive the deletion.
+        app.trace = Some((1, 2.0, 4.0));
+        app.param_idx = 1;
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.curves.len(), 2, "d removes the selected curve");
+        assert_eq!(app.curves[0].input, "x");
+        assert_eq!(app.curves[1].input, "x^3", "x^2 went, not the last curve");
+        assert!(app.trace.is_none(), "trace cleared with the deleted curve");
+        assert_eq!(app.param_idx, 0);
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.curves.len(), 3, "undo restores the deleted curve");
+        assert_eq!(app.curves[1].input, "x^2", "restored at its original index");
+
+        // Deleting the last item with `selected` at the end clamps safely.
+        app.selected = 2;
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.curves.len(), 2);
+        assert_eq!(app.selected, 1, "selected clamps to the new last index");
+        // Even a stale out-of-range selection just removes the last curve.
+        app.selected = 9;
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.curves.len(), 1);
+        assert_eq!(app.curves[0].input, "x");
+        assert!(app.selected < app.curves.len(), "selection stays in range");
+
+        // Empty app: no panic, no snapshot.
+        let mut empty = App::empty();
+        assert!(empty.delete_selected().is_none());
+        assert!(!empty.undo(), "the empty deletion pushed no undo entry");
+    }
+
+    #[test]
     fn undo_redo_visibility_and_params() {
         let mut app = App::empty();
         app.add_expression("a*sin(x)").expect("add");
@@ -8716,6 +10682,53 @@ unknown = 42
         } else {
             panic!("expected explicit curve");
         }
+    }
+
+    #[test]
+    fn list_variables_in_statistics() {
+        let mut app = App::empty();
+        // A single uppercase letter holds a list; statistical functions can
+        // reference it by name.
+        app.add_expression("L = [2, 4, 6]").expect("list var def");
+        assert!(app.curves.is_empty(), "definitions add no curves");
+        app.add_expression("mean(L)").expect("mean of list var");
+        assert_eq!(
+            app.curves.last().expect("curve").constant_value(),
+            Some(4.0)
+        );
+        app.add_expression("stdev(L)").expect("stdev of list var");
+        assert_eq!(
+            app.curves.last().expect("curve").constant_value(),
+            Some(2.0),
+            "sample stdev of [2, 4, 6]"
+        );
+        // Pairwise statistics take two list variables.
+        app.add_expression("X = [1, 2, 3]").expect("X def");
+        app.add_expression("Y = [2, 4, 6]").expect("Y def");
+        app.add_expression("corr(X, Y)").expect("corr of list vars");
+        let corr = app
+            .curves
+            .last()
+            .expect("curve")
+            .constant_value()
+            .expect("constant");
+        assert!(
+            (corr - 1.0).abs() < 1e-9,
+            "perfect linear correlation: {corr}"
+        );
+        // Redefining a list variable live-updates every curve using it.
+        app.add_expression("L = [10, 20, 30]").expect("redefine");
+        assert_eq!(
+            app.curves[0].constant_value(),
+            Some(20.0),
+            "mean(L) live-updated"
+        );
+        // Scalars and multi-letter unknowns still fail to parse.
+        assert!(app.add_expression("mean(5)").is_err(), "scalar rejected");
+        assert!(
+            app.add_expression("Foo").is_err(),
+            "multi-letter unknown rejected"
+        );
     }
 
     #[test]
@@ -8903,7 +10916,8 @@ unknown = 42
         // at the pole (markers span ~±5 px): the real 1/x is off-screen near
         // the center column (|y| > 10 for |x| < 0.1), so any curve-colored
         // pixel here would be the forbidden vertical connector across the pole.
-        let cx = ((0.0 - app.viewport.x_min) / app.viewport.x_span() * (w as f64 - 1.0)).round() as i64;
+        let cx =
+            ((0.0 - app.viewport.x_min) / app.viewport.x_span() * (w as f64 - 1.0)).round() as i64;
         let cy = (app.viewport.y_max / app.viewport.y_span() * (h as f64 - 1.0)).round() as i64;
         let mut connector = 0;
         for dy in (-20..=-11).chain(11..=20) {
@@ -8916,4 +10930,366 @@ unknown = 42
         assert_eq!(connector, 0, "no vertical connector across the 1/x pole");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    // -- Axis scales (Shift+L): Linear / SemiLogY / LogLog -----------------
+
+    /// Count plot-area cells painted with `color` (curve strokes).
+    fn count_color_cells(buf: &Buffer, width: u16, height: u16, color: Color) -> usize {
+        let layout = compute_layout(Rect::new(0, 0, width, height));
+        let inner = layout.plot_inner;
+        (inner.y..inner.y + inner.height)
+            .flat_map(|y| (inner.x..inner.x + inner.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                buf.content()[usize::from(y) * usize::from(width) + usize::from(x)].fg == color
+            })
+            .count()
+    }
+
+    #[test]
+    fn axis_scale_cycle_restores_linear_viewport() {
+        let mut app = App::default();
+        let original = app.viewport.clone();
+        assert_eq!(app.viewport.scale, AxisScale::Linear);
+        assert!(app.pre_log_viewport.is_none());
+        // Shift+L: Linear -> SemiLogY -> LogLog -> Linear.
+        for expected in [AxisScale::SemiLogY, AxisScale::LogLog, AxisScale::Linear] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT));
+            assert_eq!(app.viewport.scale, expected);
+        }
+        // Back to linear: the original viewport is restored and the saved
+        // copy consumed.
+        assert_eq!(app.viewport, original);
+        assert!(app.pre_log_viewport.is_none());
+    }
+
+    #[test]
+    fn semi_log_y_maps_decade_to_center_row() {
+        // y in [1, 100] means exponents [0, 2]; y = 10 is exponent 1, the
+        // exact vertical center.
+        let vp = Viewport {
+            x_min: -10.0,
+            x_max: 10.0,
+            y_min: 0.0,
+            y_max: 2.0,
+            scale: AxisScale::SemiLogY,
+        };
+        assert!(vp.log_y());
+        assert!(!vp.log_x());
+        assert!((vp.world_to_plot_y(10.0) - 1.0).abs() < 1e-12);
+        assert!((vp.plot_to_world_y(1.0) - 10.0).abs() < 1e-9);
+        assert!(vp.world_to_plot_y(-1.0).is_nan(), "non-positive clips away");
+        let area = Rect::new(0, 0, 40, 20);
+        assert_eq!(vp.world_to_cell_y(area, 10.0), area.height / 2);
+        // Left-edge convention boundaries: the top decade (100) sits at
+        // row 0, the bottom (1) at the last row (clamped).
+        assert_eq!(vp.world_to_cell_y(area, 100.0), 0);
+        assert_eq!(vp.world_to_cell_y(area, 1.0), area.height - 1);
+    }
+
+    #[test]
+    fn log_axes_render_curves_without_panicking() {
+        // SemiLogY: e^x sweeps through the log-y band [0.01, 100].
+        let mut app = App::default();
+        app.curves.clear();
+        app.add_expression("e^x").expect("valid");
+        app.cycle_axis_scale();
+        assert_eq!(app.viewport.scale, AxisScale::SemiLogY);
+        let curve_color = app.curves[0].color;
+        let buf = render_to_buffer(&mut app, 100, 24);
+        assert!(
+            count_color_cells(&buf, 100, 24, curve_color) > 0,
+            "e^x paints cells in semi-log y"
+        );
+        // LogLog: x^2 over x, y in [0.01, 100] (exponents [-2, 2]).
+        let mut app = App::default();
+        app.curves.clear();
+        app.add_expression("x^2").expect("valid");
+        app.cycle_axis_scale();
+        app.cycle_axis_scale();
+        assert_eq!(app.viewport.scale, AxisScale::LogLog);
+        assert_eq!(app.viewport.x_min, -2.0);
+        assert_eq!(app.viewport.y_min, -2.0);
+        let curve_color = app.curves[0].color;
+        let buf = render_to_buffer(&mut app, 100, 24);
+        assert!(
+            count_color_cells(&buf, 100, 24, curve_color) > 0,
+            "x^2 paints cells in log-log"
+        );
+    }
+
+    #[test]
+    fn fast_eval_flag_reset_after_render() {
+        // Part 16: rendering with an active drag enables fast evaluation
+        // inside plot_curves; after render() returns the thread-local flag
+        // must be back to false (no stale `true` leaking into later frames).
+        let mut app = App::empty();
+        app.add_expression("int(sin(t), t, 0, x)").expect("valid");
+        app.drag = Some(Drag {
+            last_col: 10,
+            last_row: 5,
+            moved: false,
+        });
+        assert!(!parser::fast_eval());
+        let buf = render_to_buffer(&mut app, 100, 24);
+        assert!(!parser::fast_eval(), "fast-eval flag cleared after render");
+        // The drag frame still painted the integral curve (1-cos x).
+        assert!(
+            count_color_cells(&buf, 100, 24, app.curves[0].color) > 0,
+            "drag frame paints the integral curve"
+        );
+        // And a normal (non-drag) frame also leaves the flag clear.
+        app.drag = None;
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        assert!(!parser::fast_eval());
+    }
+
+    /// Concatenated cell symbols of one buffer row, starting at column `x0`.
+    fn row_text(buf: &Buffer, y: u16, x0: u16, width: u16) -> String {
+        (0..width)
+            .map(|i| {
+                buf.cell((x0 + i, y))
+                    .map(|c| c.symbol().to_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn grid_crossings_upgrade_to_plus_junction() {
+        // Part A: horizontal grid lines must not punch gaps through vertical
+        // lines — crossings become '┼', and axis colour wins when either
+        // side is an axis.
+        let mut app = App::empty();
+        let buf = render_to_buffer(&mut app, 100, 30);
+        let inner = app.layout().plot_inner;
+        let vp = &app.viewport;
+        let col = inner.x + vp.world_to_cell_x(inner, 0.0);
+        let row = inner.y + vp.world_to_cell_y(inner, 0.0);
+        let cell = buf.cell((col, row)).expect("origin cell inside plot");
+        assert_eq!(cell.symbol(), "┼", "origin crossing upgrades ─ to ┼");
+        assert_eq!(cell.fg, AXIS_COLOR, "axis-on-both-sides crossing");
+        // Vertical grid lines survive intact away from crossings (grid
+        // step is 2 for a span-20 viewport, so x=6 is a grid line).
+        let gx_col = inner.x + vp.world_to_cell_x(inner, 6.0);
+        let mid = buf
+            .cell((gx_col, inner.y + vp.world_to_cell_y(inner, 7.0)))
+            .expect("cell on x=6 grid line");
+        assert_eq!(mid.symbol(), "│", "vertical grid line unbroken");
+    }
+
+    #[test]
+    fn top_row_point_label_moves_below_dot() {
+        // Part A: a point at y_max lands on the top plot row; its label
+        // must render on row 1 (below the dot) instead of overlapping it.
+        let mut app = App::empty();
+        app.add_expression("(0, 10)").expect("point parses");
+        let buf = render_to_buffer(&mut app, 100, 30);
+        let inner = app.layout().plot_inner;
+        let vp = &app.viewport;
+        let col = inner.x + vp.world_to_cell_x(inner, 0.0);
+        let top_row = inner.y + vp.world_to_cell_y(inner, 10.0);
+        assert_eq!(top_row, inner.y, "test sanity: y_max maps to row 0");
+        let row0 = row_text(&buf, inner.y, inner.x, inner.width);
+        let row1 = row_text(&buf, inner.y + 1, inner.x, inner.width);
+        assert!(
+            !row0.contains("(0, 10)"),
+            "no label overlapping the top row: {row0}"
+        );
+        assert!(
+            row1.contains("(0, 10)"),
+            "label moved to row 1 below the dot: {row1}"
+        );
+        // The dot glyph itself stays on the top row.
+        let dot = buf
+            .cell((col, inner.y))
+            .map(|c| c.symbol().to_string())
+            .unwrap_or_default();
+        assert_ne!(dot, "(0, 10)".to_string(), "dot cell is not label text");
+    }
+
+    #[test]
+    fn help_modal_scrolls_on_short_terminal() {
+        // Part B: on an 80×20 terminal the 44-line help body overflows;
+        // Down scrolls it so the tail ("Session", line 43 of 52) becomes
+        // visible.
+        let mut app = App::empty();
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(app.help_visible);
+        // Before scrolling, the Session section is clipped.
+        let buf0 = render_to_buffer(&mut app, 80, 20);
+        let clipped = (0..20)
+            .any(|y| row_text(&buf0, y, 0, 80).contains("Session"));
+        assert!(!clipped, "Session must be clipped without scrolling");
+        for _ in 0..30 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(app.help_scroll, 30);
+        let buf = render_to_buffer(&mut app, 80, 20);
+        let found = (0..20)
+            .any(|y| row_text(&buf, y, 0, 80).contains("Session"));
+        assert!(found, "Session section visible after scrolling down");
+        // Up scrolls back, and toggling help closes resets the offset.
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.help_scroll, 29);
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(!app.help_visible);
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    #[test]
+    fn header_shows_mode_badges() {
+        // Part B: REC and 1:1 badges live on the header's left chunk, so
+        // the viewport extents on the right never push them off-screen.
+        let mut app = App::default();
+        app.handle_key(key(KeyCode::Char('r'))); // start macro recording
+        app.handle_key(key(KeyCode::Char('='))); // equal aspect on
+        assert!(app.macro_recording);
+        assert!(app.equal_aspect);
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let header = row_text(&buf, 0, 0, 100);
+        assert!(header.contains("REC"), "header shows REC: {header}");
+        assert!(header.contains("1:1"), "header shows 1:1: {header}");
+    }
+
+    #[test]
+    fn sidebar_shows_inline_slider_bars() {
+        // Part C: a curve with a slider parameter gets a compact track
+        // line in the sidebar: " a=1 ────●────".
+        let mut app = App::empty();
+        app.add_expression("a*x").expect("parametric expr");
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let text: String = (0..24)
+            .map(|y| row_text(&buf, y, 0, 100) + "\n")
+            .collect();
+        assert!(text.contains("a=1"), "slider value shown:\n{text}");
+        assert!(text.contains('─'), "slider track drawn:\n{text}");
+        assert!(text.contains('●'), "slider thumb drawn:\n{text}");
+    }
+
+    #[test]
+    fn sidebar_scroll_indicators() {
+        // Part C: 25 curves overflow a 100×16 sidebar — ▼ marks rows below;
+        // after tabbing to the bottom curve the window slides down and ▲
+        // marks rows above.
+        let mut app = App::empty();
+        for i in 0..25 {
+            app.add_expression(&format!("x+{i}")).expect("expr");
+        }
+        let buf = render_to_buffer(&mut app, 100, 16);
+        let text: String = (0..16)
+            .map(|y| row_text(&buf, y, 0, 100) + "\n")
+            .collect();
+        assert!(text.contains('▼'), "▼ when list overflows below:\n{text}");
+        assert!(!text.contains('▲'), "no ▲ at the top of the list:\n{text}");
+        for _ in 0..24 {
+            app.handle_key(key(KeyCode::Tab));
+        }
+        let buf = render_to_buffer(&mut app, 100, 16);
+        let text: String = (0..16)
+            .map(|y| row_text(&buf, y, 0, 100) + "\n")
+            .collect();
+        assert!(text.contains('▲'), "▲ when rows hide above:\n{text}");
+    }
+
+    #[test]
+    fn sidebar_collapses_with_b() {
+        // Part D: `b` collapses the sidebar — the plot takes the full body
+        // width and everything still renders; Ctrl+B restores it.
+        let mut app = App::default();
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        assert!(app.sidebar_visible);
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(!app.sidebar_visible);
+        let lay = app.layout();
+        assert_eq!(lay.sidebar.width, 0, "sidebar collapses to zero width");
+        assert_eq!(lay.plot.width, 100, "plot spans the full body");
+        // Renders without panicking while collapsed.
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        // Ctrl+B toggles it back.
+        app.handle_key(KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(app.sidebar_visible);
+        assert!(app.layout().sidebar.width > 0);
+    }
+
+    #[test]
+    fn divider_highlights_while_dragging() {
+        // Part D: the divider column lights up in the accent color while
+        // it is being dragged.
+        let mut app = App::default();
+        let _buf = render_to_buffer(&mut app, 100, 24);
+        app.divider_drag = true;
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let layout = app.layout();
+        let col = layout.sidebar.x + layout.sidebar.width - 1;
+        let mut found = false;
+        for row in layout.sidebar.y + 1..layout.sidebar.y + layout.sidebar.height - 1
+        {
+            if let Some(cell) = buf.cell((col, row)) {
+                if cell.symbol() == "┃" && cell.fg == ACCENT_COLOR {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        assert!(found, "divider column highlighted during drag");
+    }
+
+    #[test]
+    fn parse_error_highlights_offending_char() {
+        // Part E: "x @ 2" fails at byte 2 — the status bar highlights the
+        // '@' cell in the error color; Backspace clears the highlight.
+        let mut app = App::empty();
+        app.handle_key(key(KeyCode::Char('i')));
+        for c in "x @ 2".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.last_error_pos, Some(2));
+        assert!(app.last_error.is_some());
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let status_y = 23;
+        let mut found = false;
+        for x in 0..80 {
+            if let Some(cell) = buf.cell((x, status_y)) {
+                if cell.symbol() == "@" && cell.fg == ERROR_COLOR {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        assert!(found, "'@' highlighted in the error color");
+        // Any buffer edit clears the error and its highlight position.
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(app.last_error_pos.is_none());
+        assert!(app.last_error.is_none());
+    }
+
+    #[test]
+    fn end_of_input_error_reds_caret() {
+        // Part E: "2+" fails at end of input — there is no offending
+        // character to highlight, so the caret itself renders red.
+        let mut app = App::empty();
+        app.handle_key(key(KeyCode::Char('i')));
+        for c in "2+".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.last_error_pos, Some(2));
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let status_y = 23;
+        let mut found = false;
+        for x in 0..80 {
+            if let Some(cell) = buf.cell((x, status_y)) {
+                if cell.symbol() == "▏" && cell.fg == ERROR_COLOR {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        assert!(found, "caret rendered in the error color");
+    }
+
 }
