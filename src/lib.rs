@@ -7949,12 +7949,13 @@ fn render_help(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let width = area.width.min(62);
-    // 55 rows: fits the M5 session/export keys, the M6 Calculus section,
-    // the Definitions section, the stretch undo/export keys, the M6 macro
-    // line, the M6 surface form, the curve-reorder keys, the surface
-    // rotation line and the tangent-overlay line without clipping
-    // (content is 55 rows).
-    let height = area.height.min(55);
+    // 65 rows = the 63 content rows plus the two border rows, so tall
+    // terminals show the whole body without scrolling: M5 session/export
+    // keys, the M6 Calculus section, Definitions, the stretch undo/export
+    // keys, the M6 macro line, the M6 surface form, curve-reorder keys,
+    // surface rotation, tangent overlay, the Part 4 key-point readout, and
+    // the Part 3/5 command + CLI-export lines. Shorter terminals scroll.
+    let height = area.height.min(65);
     let card = Rect::new(
         area.x + area.width.saturating_sub(width) / 2,
         area.y + area.height.saturating_sub(height) / 3,
@@ -8028,12 +8029,20 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  y=ax^2      single letters are sliders"),
         item("  [ ] nudge by step · a animate · , . switch param"),
         item("  t value table (right panel)"),
+        item("  0 resets table step to auto"),
         item("  ◇ root · ◆ intersection · ▴/▼ extrema (auto-marked)"),
+        Line::from(""),
+        section(" Commands"),
+        item("  : opens the command prompt (Esc cancels)"),
+        item("  :fit · :reset · :undo / :redo · :clear-pins"),
+        item("  :step 0.5 · :step auto · :scale linear|semilog|loglog"),
+        item("  :preset trig|unit|default · :set a 2.5"),
         Line::from(""),
         section(" Session"),
         item("  s save · o load (~/.local/share/graphrat/)"),
         item("  x export data list → graphrat.csv"),
         item("  p export view → graphrat.png · P → graphrat.svg"),
+        item("  CLI: --csv · --export-svg f.svg · --export-png f.png"),
         item("  u / Ctrl+Z undo · U / Ctrl+Y redo"),
         item("  c palette · = equal aspect · m rad/deg"),
         item("  r record macro · Shift+R replay"),
@@ -13942,8 +13951,8 @@ unknown = 42
 
     #[test]
     fn help_modal_scrolls_on_short_terminal() {
-        // Part B: on an 80×20 terminal the 53-line help body overflows;
-        // Down scrolls it so the tail ("Session", line 44 of 53) becomes
+        // Part B: on an 80×20 terminal the 63-line help body overflows;
+        // Down scrolls it so the tail ("Session", line 54 of 63) becomes
         // visible.
         let mut app = App::empty();
         app.handle_key(key(KeyCode::Char('h')));
@@ -13952,16 +13961,16 @@ unknown = 42
         let buf0 = render_to_buffer(&mut app, 80, 20);
         let clipped = (0..20).any(|y| row_text(&buf0, y, 0, 80).contains("Session"));
         assert!(!clipped, "Session must be clipped without scrolling");
-        for _ in 0..30 {
+        for _ in 0..40 {
             app.handle_key(key(KeyCode::Down));
         }
-        assert_eq!(app.help_scroll, 30);
+        assert_eq!(app.help_scroll, 40);
         let buf = render_to_buffer(&mut app, 80, 20);
         let found = (0..20).any(|y| row_text(&buf, y, 0, 80).contains("Session"));
         assert!(found, "Session section visible after scrolling down");
         // Up scrolls back, and toggling help closes resets the offset.
         app.handle_key(key(KeyCode::Up));
-        assert_eq!(app.help_scroll, 29);
+        assert_eq!(app.help_scroll, 39);
         app.handle_key(key(KeyCode::Char('h')));
         assert!(!app.help_visible);
         assert_eq!(app.help_scroll, 0);
@@ -14269,10 +14278,11 @@ unknown = 42
         let buf = render_to_buffer(&mut app, 80, 24);
         let mut colors: Vec<Color> = Vec::new();
         for c in buf.content() {
-            if matches!(c.symbol(), "∙" | "•" | "●") && c.fg != Color::Reset {
-                if !colors.contains(&c.fg) {
-                    colors.push(c.fg);
-                }
+            if matches!(c.symbol(), "∙" | "•" | "●")
+                && c.fg != Color::Reset
+                && !colors.contains(&c.fg)
+            {
+                colors.push(c.fg);
             }
         }
         assert!(
@@ -14464,5 +14474,40 @@ unknown = 42
         assert_ne!(cell.symbol(), "░", "marker must not be shaded over");
         // ... and the region around it is still shaded.
         assert!(buf.content().iter().any(|c| c.symbol() == "░"));
+    }
+
+    #[test]
+    fn help_modal_fits_without_clipping() {
+        // Part 6: on a tall terminal the whole help body renders — every
+        // section including the Part 3/5 additions — with nothing scrolled
+        // out of view.
+        let mut app = App::empty();
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(app.help_visible);
+        let buf = render_to_buffer(&mut app, 80, 70);
+        let rows: Vec<String> = (0..70)
+            .map(|y| {
+                (0..80)
+                    .map(|x| {
+                        buf.cell((x, y))
+                            .map(|c| c.symbol().to_string())
+                            .unwrap_or_default()
+                    })
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = rows.join("\n");
+        for needle in [
+            "Commands",
+            ":preset trig|unit|default",
+            ":set a 2.5",
+            "0 resets table step",
+            "--export-svg",
+            "--export-png",
+            "--csv",
+            "Press h or Esc to close",
+        ] {
+            assert!(joined.contains(needle), "help modal clipped: {needle}");
+        }
     }
 }
