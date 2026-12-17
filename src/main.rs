@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use ratatui::{
     crossterm::{
-        event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+        event::{self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind},
         execute,
     },
     DefaultTerminal,
@@ -116,22 +116,50 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut graphrat::App) -> Result<(), Box<dyn Error>> {
+    // Event-driven redraws: the screen only repaints when something that
+    // affects it changed (input, animation step, resize) — an idle app burns
+    // no CPU on repeated identical frames.
+    let mut dirty = true;
     loop {
-        terminal.draw(|frame| graphrat::render(app, frame))?;
+        if dirty {
+            terminal.draw(|frame| graphrat::render(app, frame))?;
+            dirty = false;
+        }
         // Slider animation (`a`): advance once per tick; poll faster while
         // animating (~20 fps) than the idle 250 ms heartbeat.
-        app.advance_animation();
+        if app.animation.is_some() {
+            app.advance_animation();
+            dirty = true;
+        }
         let tick_ms = if app.animation.is_some() { 50 } else { 250 };
         if event::poll(Duration::from_millis(tick_ms))? {
-            match event::read()? {
+            let mut ev = event::read()?;
+            // Coalesce bursts of mouse movement: drain immediately-queued
+            // Moved events so rapid cursor travel only renders the latest
+            // position. A non-Moved event stops the drain and is processed.
+            if matches!(&ev, Event::Mouse(m) if m.kind == MouseEventKind::Moved) {
+                while event::poll(Duration::ZERO)? {
+                    match event::read()? {
+                        Event::Mouse(m) if m.kind == MouseEventKind::Moved => ev = Event::Mouse(m),
+                        other => {
+                            ev = other;
+                            break;
+                        }
+                    }
+                }
+            }
+            match ev {
                 Event::Key(key) => {
                     if app.handle_key(key) == graphrat::Action::Quit {
                         break;
                     }
+                    dirty = true;
                 }
                 Event::Mouse(mouse) => {
                     app.handle_mouse(mouse);
+                    dirty = true;
                 }
+                Event::Resize(_, _) => dirty = true,
                 _ => {}
             }
         }

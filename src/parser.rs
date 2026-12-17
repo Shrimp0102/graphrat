@@ -2142,8 +2142,9 @@ fn eval_env<'a>(expr: &'a Expr, env: &mut Vec<(&'a str, f64)>) -> f64 {
 }
 
 /// Evaluate a multi-argument or list function (Desmos semantics).
-/// Single-argument built-ins fall through to [`FUNCTIONS`]; unknown names
-/// (user functions the editor has not defined yet) evaluate to NaN.
+/// Single-argument built-ins dispatch directly by name (see the `_` arm);
+/// unknown names (user functions the editor has not defined yet) evaluate
+/// to NaN. [`FUNCTIONS`] stays the source of truth for parser validation.
 fn eval_call<'a>(fname: &str, args: &'a [Expr], env: &mut Vec<(&'a str, f64)>) -> f64 {
     // A closure would hold a mutable capture of the binder stack for its
     // whole lifetime and block the eval_list calls below; the macro
@@ -2373,18 +2374,129 @@ fn eval_call<'a>(fname: &str, args: &'a [Expr], env: &mut Vec<(&'a str, f64)>) -
             }
         }
         _ => {
-            let v = eval_env(&args[0], env);
-            let Some((_, f)) = FUNCTIONS.iter().find(|(n, _)| *n == fname) else {
-                return f64::NAN;
-            };
+            // Single-argument built-ins dispatch directly by name — no
+            // linear scan over `FUNCTIONS`, no second ANGLE_MODE match.
+            // `FUNCTIONS` remains the source of truth for parser
+            // validation (`parse_call`, `is_known_ident`); the
+            // `eval_call_covers_every_builtin` test pins the two in sync.
             // Degrees mode: circular trig reads its argument in degrees,
             // circular inverse trig reports degrees; hyperbolics and
             // everything else are unitless.
+            let Some(arg) = args.first() else {
+                return f64::NAN;
+            };
+            let v = eval_env(arg, env);
             let deg = ANGLE_MODE.get() == AngleMode::Degrees;
             match fname {
-                "sin" | "cos" | "tan" | "sec" | "csc" | "cot" if deg => f(deg2rad(v)),
-                "asin" | "acos" | "atan" | "arcsec" | "arccsc" | "arccot" if deg => rad2deg(f(v)),
-                _ => f(v),
+                // Circular trig: argument read in the current angle mode.
+                "sin" => {
+                    let a = if deg { deg2rad(v) } else { v };
+                    a.sin()
+                }
+                "cos" => {
+                    let a = if deg { deg2rad(v) } else { v };
+                    a.cos()
+                }
+                "tan" => {
+                    let a = if deg { deg2rad(v) } else { v };
+                    a.tan()
+                }
+                "sec" => {
+                    let a = if deg { deg2rad(v) } else { v };
+                    1.0 / a.cos()
+                }
+                "csc" => {
+                    let a = if deg { deg2rad(v) } else { v };
+                    1.0 / a.sin()
+                }
+                "cot" => {
+                    let a = if deg { deg2rad(v) } else { v };
+                    a.cos() / a.sin()
+                }
+                // Circular inverse trig (plus Desmos aliases): result
+                // reported in the current angle mode.
+                "asin" | "arcsin" => {
+                    let r = v.asin();
+                    if deg {
+                        rad2deg(r)
+                    } else {
+                        r
+                    }
+                }
+                "acos" | "arccos" => {
+                    let r = v.acos();
+                    if deg {
+                        rad2deg(r)
+                    } else {
+                        r
+                    }
+                }
+                "atan" | "arctan" => {
+                    let r = v.atan();
+                    if deg {
+                        rad2deg(r)
+                    } else {
+                        r
+                    }
+                }
+                "arcsec" => {
+                    let r = (1.0 / v).acos();
+                    if deg {
+                        rad2deg(r)
+                    } else {
+                        r
+                    }
+                }
+                "arccsc" => {
+                    let r = (1.0 / v).asin();
+                    if deg {
+                        rad2deg(r)
+                    } else {
+                        r
+                    }
+                }
+                "arccot" => {
+                    let r = (1.0 / v).atan();
+                    let r = if v >= 0.0 {
+                        r
+                    } else {
+                        r + std::f64::consts::PI
+                    };
+                    if deg {
+                        rad2deg(r)
+                    } else {
+                        r
+                    }
+                }
+                // Unitless: hyperbolics and everything else never convert.
+                "sinh" => v.sinh(),
+                "cosh" => v.cosh(),
+                "tanh" => v.tanh(),
+                "csch" => 1.0 / v.sinh(),
+                "sech" => 1.0 / v.cosh(),
+                "coth" => v.cosh() / v.sinh(),
+                "asinh" => v.asinh(),
+                "acosh" => v.acosh(),
+                "atanh" => v.atanh(),
+                "exp" => v.exp(),
+                "ln" => v.ln(),
+                "sqrt" => v.sqrt(),
+                "cbrt" => v.cbrt(),
+                "abs" => v.abs(),
+                "floor" => v.floor(),
+                "ceil" => v.ceil(),
+                "sign" => {
+                    if v > 0.0 {
+                        1.0
+                    } else if v < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    }
+                }
+                // Unknown name (e.g. a user function the editor has not
+                // defined yet): NaN, as before.
+                _ => f64::NAN,
             }
         }
     }
@@ -4334,6 +4446,38 @@ mod tests {
         set_angle_mode(AngleMode::Radians);
         // Back to radians.
         assert!((eval(&parse_ok("sin(pi/2)"), 0.0) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn eval_call_covers_every_builtin() {
+        // Every name in FUNCTIONS must dispatch directly in eval_call and
+        // match the table in radians mode — pins the direct match against
+        // the validation table (parse_call / is_known_ident).
+        set_angle_mode(AngleMode::Radians);
+        for (name, f) in FUNCTIONS {
+            // acosh/arcsec/arccsc need |v| >= 1 for a real result.
+            let v = if matches!(name, "acosh" | "arcsec" | "arccsc") {
+                2.0
+            } else {
+                0.5
+            };
+            let got = eval(&parse_ok(&format!("{name}({v})")), 0.0);
+            let want = f(v);
+            assert!(got.is_finite(), "{name}({v}) not finite: {got}");
+            assert!(
+                (got - want).abs() < 1e-9,
+                "{name}({v}): expected {want}, got {got}"
+            );
+        }
+        // The Desmos aliases must convert in degrees mode too — the old
+        // FUNCTIONS-scan degrees check listed only asin/acos/atan/arcsec/
+        // arccsc/arccot, so arcsin/arccos/arctan silently slipped through
+        // unconverted.
+        set_angle_mode(AngleMode::Degrees);
+        assert!((eval(&parse_ok("arcsin(1)"), 0.0) - 90.0).abs() < 1e-9);
+        assert!((eval(&parse_ok("arccos(1)"), 0.0) - 0.0).abs() < 1e-9);
+        assert!((eval(&parse_ok("arctan(1)"), 0.0) - 45.0).abs() < 1e-9);
+        set_angle_mode(AngleMode::Radians);
     }
 
     #[test]

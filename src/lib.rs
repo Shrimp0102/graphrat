@@ -277,6 +277,11 @@ pub struct Curve {
     /// it instead of re-running the fit. `None` for non-regression
     /// curves; reset whenever `kind` changes.
     pub fit_cache: Option<(Vec<(u64, u64)>, FitResult)>,
+    /// Cached constant value (see [`Curve::constant_value`]): computed
+    /// once when the curve is constructed or its `kind` changes, so hot
+    /// render loops never re-evaluate heavy x-free expressions
+    /// (`sum(...)`, `int(...)`) per frame.
+    pub const_val: Option<f64>,
 }
 
 impl Curve {
@@ -346,17 +351,30 @@ impl Curve {
     /// to coincide, and bound variables of sum/prod/integral scope over
     /// their bodies. Slider curves qualify once their values are
     /// substituted into the expression. `None` for every other kind.
+    ///
+    /// Cached: the value is computed by [`eval_constant`] whenever the
+    /// curve is constructed or its `kind` changes, so callers in hot
+    /// render loops never re-evaluate the expression.
     pub fn constant_value(&self) -> Option<f64> {
-        let expr = match &self.kind {
-            parser::Parsed::Explicit(e) => e,
-            _ => return None,
-        };
-        if free_x(expr) {
-            return None;
-        }
-        let v = parser::eval(expr, 0.0);
-        v.is_finite().then_some(v)
+        self.const_val
     }
+}
+
+/// Evaluate `kind` as an x-free constant (the body formerly inlined in
+/// [`Curve::constant_value`]): only `Parsed::Explicit` forms qualify,
+/// [`free_x`] must report no free `x` (so `sin(pi*x)` is excluded even
+/// where samples coincide), and the value must be finite. Returns `None`
+/// for every other kind.
+fn eval_constant(kind: &parser::Parsed) -> Option<f64> {
+    let expr = match kind {
+        parser::Parsed::Explicit(e) => e,
+        _ => return None,
+    };
+    if free_x(expr) {
+        return None;
+    }
+    let v = parser::eval(expr, 0.0);
+    v.is_finite().then_some(v)
 }
 
 /// Whether `x` occurs free in `e` — that is, whether the expression's value
@@ -1210,6 +1228,7 @@ impl App {
         let kind = self.with_defaults(&kind);
         let pal = palette(self.palette_idx);
         let color = pal[self.curves.len() % pal.len()];
+        let const_val = eval_constant(&kind);
         self.curves.push(Curve {
             input: input.to_string(),
             kind,
@@ -1217,6 +1236,7 @@ impl App {
             visible: true,
             params,
             fit_cache: None,
+            const_val,
         });
         self.clear_error();
         Ok(())
@@ -1263,8 +1283,10 @@ impl App {
                 // definitions and sliders keep both.
                 curve.params = parser::param_names(&kind);
                 curve.kind = self.with_defaults(&kind);
-                // A new kind invalidates any cached regression fit.
+                // A new kind invalidates any cached regression fit and
+                // refreshes the constant-value cache.
                 curve.fit_cache = None;
+                curve.const_val = eval_constant(&curve.kind);
             }
         }
         self.curves = curves;
@@ -1294,8 +1316,10 @@ impl App {
                     .and_then(|k| parser::subst_defs_kind(&k, &defs_v, &defs_f))
                 {
                     curve.kind = parser::subst_params_kind(&kind, &self.params);
-                    // A re-substituted kind invalidates any cached fit.
+                    // A re-substituted kind invalidates any cached fit and
+                    // refreshes the constant-value cache.
                     curve.fit_cache = None;
+                    curve.const_val = eval_constant(&curve.kind);
                 }
             }
         }
@@ -1568,8 +1592,10 @@ impl App {
                 c.input = input.to_string();
                 c.kind = kind;
                 c.params = params;
-                // The replacement kind invalidates any cached regression fit.
+                // The replacement kind invalidates any cached regression fit
+                // and refreshes the constant-value cache.
                 c.fit_cache = None;
+                c.const_val = eval_constant(&c.kind);
                 // Pinned callouts may reference the replaced curve.
                 self.pinned_points.clear();
                 self.clear_error();
@@ -1638,6 +1664,7 @@ impl App {
                 // add_expression), which would erase the names.
                 let params = parser::param_names(&kind);
                 let kind = self.with_defaults(&kind);
+                let const_val = eval_constant(&kind);
                 curves.push(Curve {
                     input: input.clone(),
                     kind,
@@ -1645,6 +1672,7 @@ impl App {
                     visible: *visible,
                     params,
                     fit_cache: None,
+                    const_val,
                 });
             }
         }
@@ -1950,6 +1978,11 @@ impl App {
                     parser::AngleMode::Degrees => parser::AngleMode::Radians,
                 };
                 parser::set_angle_mode(self.angle_mode);
+                // Constant trig expressions (e.g. sin(90)) change value with
+                // the angle mode — refresh every curve's cached constant.
+                for c in &mut self.curves {
+                    c.const_val = eval_constant(&c.kind);
+                }
                 self.status_note = Some(match self.angle_mode {
                     parser::AngleMode::Radians => "angles: radians".to_string(),
                     parser::AngleMode::Degrees => "angles: degrees".to_string(),
@@ -3041,6 +3074,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
             .ok()
             .map(|kind| {
                 let kind = parser::subst_params_kind(&kind, &app.params);
+                let const_val = eval_constant(&kind);
                 Curve {
                     input: app.input_buffer.trim().to_string(),
                     kind,
@@ -3048,6 +3082,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
                     visible: true,
                     params: Vec::new(),
                     fit_cache: None,
+                    const_val,
                 }
             })
     } else {
@@ -8905,6 +8940,33 @@ unknown = 42
         // Non-explicit kinds are never constants.
         app.add_expression("(1, 2)").expect("point");
         assert_eq!(app.curves[6].constant_value(), None);
+    }
+
+    #[test]
+    fn const_val_cached_and_refreshed() {
+        // The constant cache must match live evaluation: set a known angle
+        // mode up front (tests share threads) and restore it after.
+        parser::set_angle_mode(parser::AngleMode::Radians);
+        let mut app = App::default();
+        app.delete_last();
+        // sin(90) is a constant: cached at construction in radians.
+        app.add_expression("sin(90)").expect("sin(90)");
+        let rad = app.curves[0].constant_value().expect("constant");
+        assert!((rad - 90f64.sin()).abs() < 1e-12, "radians: {rad}");
+        // Toggling angle mode refreshes every curve's cached constant.
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.angle_mode, parser::AngleMode::Degrees);
+        let deg = app.curves[0].constant_value().expect("constant");
+        assert!((deg - 1.0).abs() < 1e-9, "degrees sin(90): {deg}");
+        parser::set_angle_mode(parser::AngleMode::Radians);
+        // A numeric sum caches once, at construction.
+        app.add_expression("sum(k=1..10, k)").expect("sum");
+        assert_eq!(app.curves[1].constant_value(), Some(55.0));
+        // Slider-parameter curves refresh their cache through set_param.
+        app.add_expression("a + 1").expect("a+1");
+        assert_eq!(app.curves[2].constant_value(), Some(2.0)); // a defaults to 1.0
+        app.set_param("a", 4.0);
+        assert_eq!(app.curves[2].constant_value(), Some(5.0));
     }
 
     #[test]
