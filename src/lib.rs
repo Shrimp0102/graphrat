@@ -3873,6 +3873,27 @@ impl App {
         pts
     }
 
+    /// Part 4: compact key-point readout — the selected curve's roots,
+    /// extrema, and intersections (up to 4) as `(x, y)` pairs. `None` when
+    /// the selection has none (no curves, or nothing detectable in view).
+    fn format_key_points_summary(&mut self) -> Option<String> {
+        if self.curves.is_empty() {
+            return None;
+        }
+        let sel = self.selected;
+        let pts: Vec<String> = self
+            .key_points()
+            .into_iter()
+            .filter(|(i, _, _)| *i == sel)
+            .take(4)
+            .map(|(_, x, y)| format!("({}, {})", fmt_num(x), fmt_num(y)))
+            .collect();
+        if pts.is_empty() {
+            return None;
+        }
+        Some(format!("roots/ext/int: {}", pts.join(" ")))
+    }
+
     /// Stable fingerprint of everything [`App::key_points`] depends on.
     fn key_points_fingerprint(&self) -> String {
         let vp = &self.viewport;
@@ -4164,10 +4185,18 @@ fn draw_divider_hint(frame: &mut Frame, sidebar: Rect, dragging: bool) {
 
 /// Top bar: wordmark + version left, live viewport extents right (btop-style
 /// header on a raised bar background).
-fn render_header(app: &App, frame: &mut Frame, area: Rect) {
+fn render_header(app: &mut App, frame: &mut Frame, area: Rect) {
     if area.is_empty() {
         return;
     }
+    // Part 4: key-point readout for the selected curve, shown while
+    // neither the trace nor the cursor owns the readout slot. The right
+    // viewport-extents chunk stays untouched.
+    let key_pts = if app.trace.is_none() && app.cursor_cell.is_none() {
+        app.format_key_points_summary()
+    } else {
+        None
+    };
     let vp = &app.viewport;
     let angle_tag = match app.angle_mode {
         parser::AngleMode::Radians => "rad",
@@ -4225,6 +4254,14 @@ fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     }
     if app.show_residuals {
         left_spans.push(Span::styled(" res ", Style::default().fg(ACCENT_COLOR)));
+    }
+    // Part 4: the key-point readout trails the mode badges on the left
+    // chunk, so the viewport extents on the right are never affected.
+    if let Some(summary) = key_pts {
+        left_spans.push(Span::styled(
+            format!(" {summary} "),
+            Style::default().fg(DIM_TEXT),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(left_spans)).style(bar), chunks[0]);
     frame.render_widget(
@@ -6303,6 +6340,9 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
     // layering: fills are background, lines are foreground). Overlapping
     // fills stack in list order.
     shade_inequality_regions(buf, inner, app);
+    // Part 4: definite-integral area shading goes down with the inequality
+    // fills — same background layer, so strokes and markers draw on top.
+    shade_definite_integrals(buf, inner, app);
     let x_samples = if interactive {
         usize::from(inner.width) // 1 sample per column while dragging
     } else {
@@ -6992,6 +7032,77 @@ fn shade_inequality_regions(buf: &mut Buffer, inner: Rect, app: &App) {
             if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
                 cell.set_char(glyph);
                 paint_cell(cell, style);
+            }
+        }
+    }
+}
+
+/// Part 4: shade the region under definite integrals. Every visible
+/// explicit curve of the form `int(f, x, a, b)` whose bounds are x-free
+/// and evaluate to finite `a < b` gets the strip between y = 0 and
+/// y = f(wx) painted for wx in [a, b] — light '░' in the curve's color,
+/// dimmed. Variable-limit integrals (bounds with a free `x`) and
+/// non-finite or inverted bounds are skipped. Runs in [`plot_curves`]'
+/// fill pass, before strokes, so curves and markers draw on top.
+fn shade_definite_integrals(buf: &mut Buffer, inner: Rect, app: &App) {
+    let vp = &app.viewport;
+    // Collect the static regions first so the cell loop only pays for the
+    // coordinate math when at least one area exists.
+    let fills: Vec<(&parser::Expr, f64, f64, Color)> = app
+        .curves
+        .iter()
+        .filter(|c| c.visible)
+        .filter_map(|curve| {
+            let (kind, _restriction, _domain) = curve_parts(&curve.kind);
+            let parser::Parsed::Explicit(parser::Expr::Integral { body, from, to, .. }) = kind
+            else {
+                return None;
+            };
+            // Only static regions: bounds without a free x, finite, a < b.
+            if free_x_bound(from, &[]) || free_x_bound(to, &[]) {
+                return None;
+            }
+            let a = parser::eval(from, 0.0);
+            let b = parser::eval(to, 0.0);
+            if !a.is_finite() || !b.is_finite() || a >= b {
+                return None;
+            }
+            // Clip the strip to the visible x range so huge bounds stay cheap.
+            let lo = a.max(vp.x_min);
+            let hi = b.min(vp.x_max);
+            if lo >= hi {
+                return None;
+            }
+            Some((&**body, lo, hi, curve.color))
+        })
+        .collect();
+    if fills.is_empty() {
+        return;
+    }
+    for row in 0..inner.height {
+        for col in 0..inner.width {
+            let (wx, wy) = vp.cell_to_world(inner, col, row);
+            for (body, lo, hi, color) in &fills {
+                if wx < *lo || wx > *hi {
+                    continue;
+                }
+                let fy = parser::eval(body, wx);
+                if !fy.is_finite() {
+                    continue;
+                }
+                // The cell sits between y = 0 and f(wx), either sign.
+                let (y_lo, y_hi) = if fy >= 0.0 { (0.0, fy) } else { (fy, 0.0) };
+                if wy < y_lo || wy > y_hi {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut((inner.x + col, inner.y + row)) {
+                    cell.set_char('░');
+                    paint_cell(
+                        cell,
+                        Style::default().fg(*color).add_modifier(Modifier::DIM),
+                    );
+                }
+                break; // one fill per cell is enough
             }
         }
     }
@@ -14293,5 +14404,62 @@ unknown = 42
         app.handle_key(key(KeyCode::Char('b')));
         app.handle_key(key(KeyCode::Backspace));
         assert_eq!(app.command_buffer, "a");
+    }
+
+    // ---------------------------------------------------------------------
+    // Part 4: key-point readout + definite-integral area shading
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn key_points_summary_formats_selection() {
+        // x^2 - 1 has roots at ±1 and a minimum at (0, -1).
+        let mut app = App::empty();
+        app.add_expression("x^2 - 1").expect("add");
+        let summary = app.format_key_points_summary().expect("summary");
+        assert!(summary.starts_with("roots/ext/int: "), "{summary}");
+        assert!(summary.contains("(-1, 0)"), "{summary}");
+        assert!(summary.contains("(1, 0)"), "{summary}");
+        // No curves → no summary.
+        let mut empty = App::empty();
+        assert_eq!(empty.format_key_points_summary(), None);
+        // The summary only covers the selected curve.
+        let mut two = App::empty();
+        two.add_expression("x^2 - 1").expect("add");
+        two.add_expression("sin(x)").expect("add");
+        two.selected = 1;
+        let summary = two.format_key_points_summary().expect("summary");
+        assert!(!summary.contains("(-1, 0)"), "{summary}");
+    }
+
+    #[test]
+    fn integral_area_shading_renders_under_integrand() {
+        // A definite integral shades the region between y = 0 and the
+        // integrand over [a, b] — light '░' in the curve's color.
+        let mut app = App::empty();
+        app.add_expression("int(x^2, x, 0, 3)")
+            .expect("add integral");
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let shaded = buf.content().iter().filter(|c| c.symbol() == "░").count();
+        assert!(shaded > 0, "definite integral should shade its area");
+    }
+
+    #[test]
+    fn integral_shading_never_blocks_curve_strokes() {
+        // Pass-1 layering: shading is background — a point marker inside
+        // the shaded region keeps its glyph.
+        let mut app = App::empty();
+        app.add_expression("int(x^2, x, 0, 3)")
+            .expect("add integral");
+        app.add_expression("(2, 2)").expect("add point");
+        let layout = app.layout();
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let col = app.viewport.world_to_cell_x(layout.plot_inner, 2.0);
+        let row = app.viewport.world_to_cell_y(layout.plot_inner, 2.0);
+        let cell = buf
+            .cell((layout.plot_inner.x + col, layout.plot_inner.y + row))
+            .expect("cell in plot area");
+        assert_ne!(cell.symbol(), "░", "marker must not be shaded over");
+        // ... and the region around it is still shaded.
+        assert!(buf.content().iter().any(|c| c.symbol() == "░"));
     }
 }
