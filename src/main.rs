@@ -26,12 +26,16 @@ USAGE:
     graphrat                     start with the demo curve sin(x)
     graphrat <expr>...           start with your own expressions, e.g.
                                  graphrat \"x^2\" \"sin(x)\" \"1/x\"
+    graphrat --csv data.csv      start from a CSV file of (x, y) pairs
 
 OPTIONS:
     -o, --opaque                 paint the solid Catppuccin Mocha palette
                                  (backgrounds are transparent by default)
     -t, --transparent            force transparent (already the default)
         --config <path>          config file (default: ~/.config/graphrat/config.toml)
+        --csv <path>             import (x, y) pairs from a CSV file as a
+                                 point-list curve (repeatable; headers and
+                                 # comments skipped)
     -h, --help                   print this help and exit
     -V, --version                print version and exit
 
@@ -54,6 +58,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // None = follow the config file; built-in default is transparent.
     let mut force: Option<bool> = None;
     let mut config_path: Option<std::path::PathBuf> = None;
+    // Part 7: repeatable --csv imports, each becoming a point-list curve.
+    let mut csv_paths: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -71,6 +77,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Some(p) => config_path = Some(p.into()),
                 None => {
                     eprintln!("graphrat: --config needs a path argument");
+                    std::process::exit(1);
+                }
+            },
+            "--csv" => match args.next() {
+                Some(p) => csv_paths.push(p),
+                None => {
+                    eprintln!("graphrat: --csv needs a path argument");
                     std::process::exit(1);
                 }
             },
@@ -92,7 +105,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(f) => cfg.theme.with_transparent(f),
         None => cfg.theme,
     };
-    let mut app = if exprs.is_empty() {
+    let mut app = if exprs.is_empty() && csv_paths.is_empty() {
         graphrat::App::default().with_theme(theme)
     } else {
         let mut app = graphrat::App::empty().with_theme(theme);
@@ -102,8 +115,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 std::process::exit(1);
             }
         }
+        for path in &csv_paths {
+            if let Err(e) = app.add_csv_file(std::path::Path::new(path)) {
+                eprintln!("graphrat: {e}");
+                std::process::exit(1);
+            }
+        }
         app
     };
+    // Part 7: a CSV-only launch frames the imported data instead of the
+    // default [-10, 10] window.
+    if !csv_paths.is_empty() && exprs.is_empty() {
+        app.zoom_to_fit();
+    }
     app.markers_ascii = cfg.markers_ascii;
 
     let mut terminal = ratatui::init();

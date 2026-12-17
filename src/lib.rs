@@ -1069,6 +1069,58 @@ fn split_bounds_suffix(rhs: &str) -> (String, Option<(f64, f64, f64)>) {
     (base.trim().to_string(), Some((lo, hi, step)))
 }
 
+/// One CSV row → `(x, y)` when it is exactly two comma-separated finite
+/// floats. Extra columns, blank fields, and non-finite values reject.
+fn parse_csv_pair(s: &str) -> Option<(f64, f64)> {
+    let mut it = s.split(',');
+    let x = it.next()?.trim().parse::<f64>().ok()?;
+    let y = it.next()?.trim().parse::<f64>().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
+/// Part 7: parse a CSV file of `(x, y)` pairs into points.
+///
+/// Blank lines and `#` comments are skipped. If the first data line fails
+/// to parse as two finite floats it is treated as a header row and skipped;
+/// every remaining line must be a comma-separated pair of finite floats.
+/// Malformed or non-finite rows return a 1-based line-numbered error, and a
+/// file with no points is an error too.
+pub fn load_csv_points(path: &std::path::Path) -> Result<Vec<(f64, f64)>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut pts = Vec::new();
+    let mut first_data_seen = false;
+    for (i, line) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // First data row doubles as a possible header ("x,y").
+        if !first_data_seen {
+            first_data_seen = true;
+            if parse_csv_pair(trimmed).is_none() {
+                continue;
+            }
+        }
+        match parse_csv_pair(trimmed) {
+            Some(pt) => pts.push(pt),
+            None => {
+                return Err(format!(
+                    "{}:{line_no}: malformed row '{trimmed}' (expected x,y)",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if pts.is_empty() {
+        return Err(format!("{}: no points found", path.display()));
+    }
+    Ok(pts)
+}
+
 /// State of a running slider animation (`a` key): ping-pong direction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Animation {
@@ -1533,6 +1585,24 @@ impl App {
         // Re-parsed kinds invalidate pinned callouts (indices/kinds may
         // no longer match what was pinned).
         self.pinned_points.clear();
+    }
+
+    /// Part 7: import a CSV file of `(x, y)` pairs as a point-list curve.
+    ///
+    /// The points travel through the same [`add_expression`] pipeline as
+    /// typed input (`[(x1, y1), ...]`), so undo, regression fitting
+    /// (`latest_regression_data`), fit-to-data (`zoom_to_fit`), and data
+    /// export (`export_csv`) all treat the import like any other point
+    /// list. Returns the number of points imported.
+    pub fn add_csv_file(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let pts = load_csv_points(path)?;
+        let body = pts
+            .iter()
+            .map(|(x, y)| format!("({x}, {y})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.add_expression(&format!("[{body}]"))?;
+        Ok(pts.len())
     }
 
     /// M4: register default values (1.0) for any parameters in `kind` that
@@ -2613,6 +2683,13 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('-')) => {
                 self.viewport.zoom(ZOOM_STEP);
+                Action::Continue
+            }
+            // Part 7: with the value table open, 0 clears a custom table
+            // step back to the auto grid step.
+            (KeyModifiers::NONE, KeyCode::Char('0')) if self.table_visible => {
+                self.table_step = None;
+                self.status_note = Some("table step: auto".to_string());
                 Action::Continue
             }
             _ => Action::Continue,
@@ -13668,5 +13745,129 @@ unknown = 42
             }
         }
         assert!(found, "caret rendered in the error color");
+    }
+
+    // ---------------------------------------------------------------------
+    // Part 7: CSV data import + table-step reset
+    // ---------------------------------------------------------------------
+
+    /// Unique temp path per test so parallel runs never collide.
+    fn write_csv(tag: &str, content: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("graphrat_csv_{tag}_{}.csv", std::process::id()));
+        std::fs::write(&path, content).expect("write csv");
+        path
+    }
+
+    #[test]
+    fn csv_load_parses_header_comments_and_skips_blanks() {
+        let path = write_csv(
+            "basic",
+            "# sample data\n\nx,y\n1,2\n3,4\n# trailing comment\n\n5.5,-6\n",
+        );
+        let pts = load_csv_points(&path).expect("parse");
+        assert_eq!(pts, vec![(1.0, 2.0), (3.0, 4.0), (5.5, -6.0)]);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn csv_load_without_header_works() {
+        let path = write_csv("noheader", "0,0\n1,1\n");
+        let pts = load_csv_points(&path).expect("parse");
+        assert_eq!(pts, vec![(0.0, 0.0), (1.0, 1.0)]);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn csv_load_errors_on_malformed_and_empty() {
+        // Malformed data row: 1-based line number in the error.
+        let path = write_csv("bad", "x,y\n1,2\noops,3\n");
+        let err = load_csv_points(&path).unwrap_err();
+        assert!(err.contains(":3:"), "{err}");
+        std::fs::remove_file(&path).ok();
+
+        // Non-finite value in a data row.
+        let path = write_csv("nan", "x,y\n1,2\nnan,3\n");
+        assert!(load_csv_points(&path).is_err());
+        std::fs::remove_file(&path).ok();
+
+        // Only comments/blank lines: no points.
+        let path = write_csv("empty", "# nothing here\n\n");
+        let err = load_csv_points(&path).unwrap_err();
+        assert!(err.contains("no points"), "{err}");
+        std::fs::remove_file(&path).ok();
+
+        // Missing file errors cleanly.
+        let missing =
+            std::env::temp_dir().join(format!("graphrat_csv_missing_{}.csv", std::process::id()));
+        assert!(load_csv_points(&missing).is_err());
+    }
+
+    #[test]
+    fn csv_add_file_imports_pointlist_fits_and_exports() {
+        let path = write_csv("import", "x,y\n1,2\n2,4\n3,6\n4,8\n");
+        let mut app = App::empty();
+        let n = app.add_csv_file(&path).expect("import");
+        assert_eq!(n, 4);
+        // The import is a PointList curve.
+        let last = app.curves.last().expect("curve");
+        match &last.kind {
+            parser::Parsed::PointList(pts) => assert_eq!(pts.len(), 4),
+            other => panic!("expected PointList, got {other:?}"),
+        }
+        // The regression dataset sees the imported points.
+        let data = latest_regression_data(&app).expect("data");
+        assert_eq!(data, vec![(1.0, 2.0), (2.0, 4.0), (3.0, 6.0), (4.0, 8.0)]);
+        // Regression fits against the imported points (y = 2x exactly).
+        app.add_expression("y~mx+b").expect("regression");
+        update_regression_caches(&mut app);
+        let fitted = app
+            .curves
+            .iter()
+            .rev()
+            .find_map(|c| c.fit_cache.as_ref())
+            .expect("regression fit ran on imported data");
+        let m = fitted
+            .1
+            .params
+            .iter()
+            .find(|(k, _)| k == "m")
+            .map(|(_, v)| *v);
+        let b = fitted
+            .1
+            .params
+            .iter()
+            .find(|(k, _)| k == "b")
+            .map(|(_, v)| *v);
+        assert!((m.unwrap() - 2.0).abs() < 1e-6, "m = {m:?}");
+        assert!(b.unwrap().abs() < 1e-6, "b = {b:?}");
+        // Fit-to-data frames the imported points.
+        app.zoom_to_fit();
+        assert!(app.viewport.x_min < 1.0 && app.viewport.x_max > 4.0);
+        // Export path sees the imported data.
+        let out =
+            std::env::temp_dir().join(format!("graphrat_csv_export_{}.csv", std::process::id()));
+        let rows = export_csv(&app, &out).expect("export");
+        assert_eq!(rows, 4);
+        let text = std::fs::read_to_string(&out).expect("read export");
+        assert!(text.contains("2,4"), "{text}");
+        std::fs::remove_file(&out).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn table_step_reset_zero_key() {
+        let mut app = App::empty();
+        app.table_visible = true;
+        app.adjust_table_step(true); // sets Some(step) + status note
+        assert!(app.table_step.is_some());
+        app.handle_key(key(KeyCode::Char('0')));
+        assert_eq!(app.table_step, None);
+        assert_eq!(app.status_note.as_deref(), Some("table step: auto"));
+        // Without the table open, 0 is inert.
+        app.table_visible = false;
+        app.adjust_table_step(true);
+        app.handle_key(key(KeyCode::Char('0')));
+        assert!(app.table_step.is_some());
     }
 }
