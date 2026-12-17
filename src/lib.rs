@@ -6245,10 +6245,12 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                 // extreme z ranges still read clearly.
                 let su = (w as f64 - 1.0) / du;
                 let sv = (h as f64 - 1.0) / dv;
-                // Height-shaded strokes: each segment's color and glyph
-                // density follow its midpoint's normalized height, so
-                // elevation reads through the Mocha blue → red ramp even
-                // without depth cues.
+                // Height-shaded strokes: every cell takes the ramp color
+                // and glyph of its own interpolated position between the
+                // segment's endpoints (Part 2 polish), so elevation reads
+                // smoothly along the stroke through the Mocha blue → red
+                // ramp instead of stepping once per segment.
+                let canvas = app.theme.canvas();
                 for line in &lines {
                     for pair in line.windows(2) {
                         let [(u0, v0, t0), (u1, v1, t1)] = pair else {
@@ -6257,20 +6259,21 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                         if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite()) {
                             continue; // hole in the surface splits the run
                         }
-                        let tmid = (t0 + t1) / 2.0;
-                        let style = Style::default()
-                            .fg(surface_height_color(tmid))
-                            .bg(app.theme.canvas());
-                        let glyph = surface_glyph(tmid, app.markers_ascii);
                         let c0 = (u0 - umin) * su;
                         let r0 = (v0 - vmin) * sv;
                         let c1 = (u1 - umin) * su;
                         let r1 = (v1 - vmin) * sv;
                         let steps = (c1 - c0).abs().max((r1 - r0).abs()).ceil().max(1.0) as usize;
                         for step in 0..=steps {
-                            let t = step as f64 / steps as f64;
-                            let col = (c0 + (c1 - c0) * t).round() as i64;
-                            let row = (r0 + (r1 - r0) * t).round() as i64;
+                            let f = step as f64 / steps as f64;
+                            // Per-cell ramp value: linear interpolation of
+                            // the endpoint normalized heights.
+                            let t_cell = t0 + (t1 - t0) * f;
+                            let style =
+                                Style::default().fg(surface_height_color(t_cell)).bg(canvas);
+                            let glyph = surface_glyph(t_cell, app.markers_ascii);
+                            let col = (c0 + (c1 - c0) * f).round() as i64;
+                            let row = (r0 + (r1 - r0) * f).round() as i64;
                             if col < 0 || row < 0 || col >= w as i64 || row >= h as i64 {
                                 continue;
                             }
@@ -13869,5 +13872,29 @@ unknown = 42
         app.adjust_table_step(true);
         app.handle_key(key(KeyCode::Char('0')));
         assert!(app.table_step.is_some());
+    }
+
+    #[test]
+    fn surface_shading_gradients_along_strokes() {
+        // Part 2: per-cell ramp interpolation — a steep surface paints a
+        // smooth gradient, so the wireframe glyphs span several distinct
+        // ramp colors instead of one flat segment-average shade.
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("z = 8 * x").expect("add surface");
+        let buf = render_to_buffer(&mut app, 80, 24);
+        let mut colors: Vec<Color> = Vec::new();
+        for c in buf.content() {
+            if matches!(c.symbol(), "∙" | "•" | "●") && c.fg != Color::Reset {
+                if !colors.contains(&c.fg) {
+                    colors.push(c.fg);
+                }
+            }
+        }
+        assert!(
+            colors.len() >= 3,
+            "expected a ramp gradient along the strokes, got {} distinct colors",
+            colors.len()
+        );
     }
 }
