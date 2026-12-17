@@ -121,6 +121,10 @@ fn run(terminal: &mut DefaultTerminal, app: &mut graphrat::App) -> Result<(), Bo
     // no CPU on repeated identical frames.
     let mut dirty = true;
     loop {
+        // Decay the recent-input counter: the render triggered by an event
+        // (and the frames right after it) runs at coarse precision, so
+        // keyboard pans and hover frames stay fluid on integral-heavy plots.
+        app.input_hot = app.input_hot.saturating_sub(1);
         if dirty {
             terminal.draw(|frame| graphrat::render(app, frame))?;
             dirty = false;
@@ -153,13 +157,18 @@ fn run(terminal: &mut DefaultTerminal, app: &mut graphrat::App) -> Result<(), Bo
                     if app.handle_key(key) == graphrat::Action::Quit {
                         break;
                     }
+                    app.input_hot = 4;
                     dirty = true;
                 }
                 Event::Mouse(mouse) => {
                     app.handle_mouse(mouse);
+                    app.input_hot = 4;
                     dirty = true;
                 }
-                Event::Resize(_, _) => dirty = true,
+                Event::Resize(_, _) => {
+                    app.input_hot = 4;
+                    dirty = true;
+                }
                 _ => {}
             }
         }

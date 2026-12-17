@@ -637,6 +637,10 @@ pub enum SidebarHit {
     Add,
 }
 
+/// Cache entry for [`App::key_points`]: the scan fingerprint plus the
+/// scanned points.
+type KeyPtsCache = (String, Vec<(usize, f64, f64)>);
+
 /// Top-level application state.
 #[derive(Debug)]
 pub struct App {
@@ -760,6 +764,17 @@ pub struct App {
     /// Plot-cache telemetry: rebuilds (cache misses) and blits (hits).
     plot_cache_rebuilds: u64,
     plot_cache_hits: u64,
+    /// Recent-input counter: main refreshes it on every key/mouse/resize
+    /// event and it decays each frame. While > 0, renders use the fast
+    /// (coarse-precision) eval path, so keyboard pans and hover frames —
+    /// which carry no `drag` — stay fluid on `int(...)`-heavy plots.
+    pub input_hot: u8,
+    /// Cache of the last [`App::key_points`] scan, keyed by a fingerprint
+    /// of everything the scan depends on (curve visibility/input, slider
+    /// params, user definitions, angle mode, viewport). Hovering keeps all
+    /// of those fixed, so repeated mouse moves reuse the scan instead of
+    /// re-running hundreds of integral-heavy samples per event.
+    key_pts_cache: Option<KeyPtsCache>,
 }
 
 /// Stretch: undo snapshot of the document state — curve source text,
@@ -936,6 +951,8 @@ impl App {
             plot_cache: None,
             plot_cache_rebuilds: 0,
             plot_cache_hits: 0,
+            input_hot: 0,
+            key_pts_cache: None,
         }
     }
 
@@ -2911,7 +2928,79 @@ impl App {
     /// `(curve index, x, y)`. Mirrors `draw_analysis_markers` — same
     /// curve filter (visible, non-constant, explicit) and caps
     /// (`MAX_CURVES`, `MAX_MARKS`).
-    fn key_points(&self) -> Vec<(usize, f64, f64)> {
+    /// True while an interactive operation justifies coarse display
+    /// precision: an active plot drag, a running slider animation, or
+    /// recent input (the `input_hot` counter, refreshed on every
+    /// key/mouse/resize event). Covers keyboard pans and hover frames,
+    /// which carry no `drag`, so `int(...)`-heavy plots stay fluid.
+    pub fn interactive_precision(&self) -> bool {
+        self.drag.is_some() || self.animation.is_some() || self.input_hot > 0
+    }
+
+    fn key_points(&mut self) -> Vec<(usize, f64, f64)> {
+        // Fingerprint cache: the scan depends only on the visible explicit
+        // curves, slider params, user definitions, angle mode, and viewport
+        // — the same ingredients as `plot_cache_key`, minus theme/layout.
+        // Hovering keeps all of those fixed, so repeated mouse moves reuse
+        // the last scan; any pan or edit misses and rescans.
+        let fp = self.key_points_fingerprint();
+        if let Some((cached_fp, pts)) = &self.key_pts_cache {
+            if *cached_fp == fp {
+                return pts.clone();
+            }
+        }
+        // Interactive-precision guard: root/extremum/intersection scanning
+        // evaluates the expression hundreds of times per call, and with
+        // `int(...)` terms each sample costs a full Simpson solve. Use the
+        // coarse (display-accurate) integration path for the scan and
+        // restore the previous flag, so this nests safely inside
+        // `plot_curves`' own guard (which may have it set or clear).
+        let prev_fast = parser::fast_eval();
+        parser::set_fast_eval(true);
+        let pts = self.key_points_scan();
+        parser::set_fast_eval(prev_fast);
+        self.key_pts_cache = Some((fp, pts.clone()));
+        pts
+    }
+
+    /// Stable fingerprint of everything [`App::key_points`] depends on.
+    fn key_points_fingerprint(&self) -> String {
+        let vp = &self.viewport;
+        let deg = self.angle_mode == parser::AngleMode::Degrees;
+        let mut fp = format!(
+            "{deg}|{:#x}|{:#x}|{:#x}|{:#x}|",
+            vp.x_min.to_bits(),
+            vp.x_max.to_bits(),
+            vp.y_min.to_bits(),
+            vp.y_max.to_bits()
+        );
+        for c in &self.curves {
+            fp.push_str(&format!(
+                "{}|{}|{}|",
+                c.visible,
+                c.const_val.is_some(),
+                c.input
+            ));
+        }
+        let mut params: Vec<(&str, u64)> = self
+            .params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_bits()))
+            .collect();
+        params.sort_unstable();
+        for (k, b) in params {
+            fp.push_str(&format!("{k}:{b},"));
+        }
+        for (k, v) in &self.user_vars {
+            fp.push_str(&format!("{k}={v},"));
+        }
+        for (k, pf) in &self.user_funcs {
+            fp.push_str(&format!("{k}:{}{}|", pf.0, pf.1));
+        }
+        fp
+    }
+
+    fn key_points_scan(&self) -> Vec<(usize, f64, f64)> {
         const MAX_CURVES: usize = 8;
         const MAX_MARKS: usize = 8;
         let explicit: Vec<(usize, &parser::Expr)> = self
@@ -3577,6 +3666,10 @@ struct PlotCacheKey {
     markers_ascii: bool,
     angle_mode: parser::AngleMode,
     show_residuals: bool,
+    /// Fast (coarse) evaluation was active for the cached frame — a
+    /// precision flip must not blit coarse layers into idle frames or the
+    /// other way around.
+    fast_eval: bool,
     /// `(input, visible, color)` per curve. The input re-parses against the
     /// definitions and params below, so it fully determines the geometry.
     curves: Vec<(String, bool, Color)>,
@@ -3613,6 +3706,7 @@ fn plot_cache_key(app: &App, inner: Rect) -> PlotCacheKey {
         markers_ascii: app.markers_ascii,
         angle_mode: app.angle_mode,
         show_residuals: app.show_residuals,
+        fast_eval: app.interactive_precision(),
         curves: app
             .curves
             .iter()
@@ -4971,7 +5065,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
     // 1-sample-per-column x sampling so panning stays responsive on
     // `int(...)`-heavy and multi-curve plots. The flag is reset before
     // returning (see the end of this function).
-    let interactive = app.drag.is_some() || app.animation.is_some();
+    let interactive = app.interactive_precision();
     parser::set_fast_eval(interactive);
     // Pass 1: every inequality's shaded region goes down first, so fills
     // never block curves, boundaries, or markers drawn on top (Desmos
