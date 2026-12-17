@@ -374,7 +374,7 @@ fn inverse_trig_name(name: &str) -> Option<&'static str> {
 /// Map a Unicode Greek letter to its identifier name. Σ and Π are the
 /// sum/product operator keywords; φ and Φ are theta aliases (Desmos-style
 /// alternative). Returns `None` for anything not mapped.
-fn greek_ident(s: &str) -> Option<&'static str> {
+pub(crate) fn greek_ident(s: &str) -> Option<&'static str> {
     Some(match s {
         "α" => "alpha",
         "β" => "beta",

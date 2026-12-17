@@ -719,6 +719,10 @@ pub struct App {
     pub library_visible: bool,
     pub library_query: String,
     pub library_sel: usize,
+    /// Part 3: `:` command prompt — lightweight commands (scale/step/
+    /// preset/set/fit/reset/undo/...) typed on the status bar.
+    pub command_mode: bool,
+    pub command_buffer: String,
     /// Surface theme: backgrounds and transparency (see [`Theme`], [`config`]).
     pub theme: Theme,
     pub curves: Vec<Curve>,
@@ -1149,6 +1153,8 @@ impl App {
             library_visible: false,
             library_query: String::new(),
             library_sel: 0,
+            command_mode: false,
+            command_buffer: String::new(),
             curves: Vec::new(),
             selected: 0,
             editing: None,
@@ -2281,6 +2287,12 @@ impl App {
         if (key.modifiers, key.code) == (KeyModifiers::CONTROL, KeyCode::Char('c')) {
             return Action::Quit;
         }
+        // Part 3: the `:` command prompt owns every key while open —
+        // including 'r'/'R', which would otherwise toggle or replay a
+        // macro.
+        if self.command_mode {
+            return self.handle_command_key(key);
+        }
         // M6: macro record (`r`) / replay (`Shift+R`). Normal-mode only, so
         // typing those letters inside an expression still works; input-mode
         // keys are recorded too. The library overlay owns `r` while open
@@ -2685,6 +2697,14 @@ impl App {
                 self.viewport.zoom(ZOOM_STEP);
                 Action::Continue
             }
+            // Part 3: open the `:` command prompt. Input/library/help/
+            // command modes already returned above, so this binding only
+            // fires from the plain view.
+            (KeyModifiers::NONE, KeyCode::Char(':')) => {
+                self.command_mode = true;
+                self.command_buffer.clear();
+                Action::Continue
+            }
             // Part 7: with the value table open, 0 clears a custom table
             // step back to the auto grid step.
             (KeyModifiers::NONE, KeyCode::Char('0')) if self.table_visible => {
@@ -2694,6 +2714,214 @@ impl App {
             }
             _ => Action::Continue,
         }
+    }
+
+    /// Part 3: key handling while the `:` command prompt is open. The
+    /// prompt is a single-line buffer: characters append, Backspace pops,
+    /// Esc cancels, and Enter dispatches (see [`Self::run_command`]).
+    fn handle_command_key(&mut self, key: KeyEvent) -> Action {
+        match (key.modifiers, key.code) {
+            (KeyModifiers::NONE, KeyCode::Esc) => {
+                self.command_mode = false;
+                self.command_buffer.clear();
+            }
+            (KeyModifiers::NONE, KeyCode::Backspace) => {
+                self.command_buffer.pop();
+            }
+            (KeyModifiers::NONE, KeyCode::Char(c)) => {
+                self.command_buffer.push(c);
+            }
+            (KeyModifiers::NONE, KeyCode::Enter) => {
+                let cmd = self.command_buffer.trim().to_string();
+                self.command_mode = false;
+                self.command_buffer.clear();
+                self.run_command(&cmd);
+            }
+            _ => {}
+        }
+        Action::Continue
+    }
+
+    /// Part 3: dispatch one `:` command. Unknown commands and malformed
+    /// arguments set a status note — nothing here panics.
+    fn run_command(&mut self, cmd: &str) {
+        let mut words = cmd.split_whitespace();
+        let name = words.next().unwrap_or("");
+        let args: Vec<&str> = words.collect();
+        match name {
+            // Bare Enter: nothing to do.
+            "" => {}
+            "scale" => match args.first().copied() {
+                Some("linear") => self.set_axis_scale(AxisScale::Linear),
+                Some("semilog") => self.set_axis_scale(AxisScale::SemiLogY),
+                Some("loglog") => self.set_axis_scale(AxisScale::LogLog),
+                _ => self.status_note = Some("usage: scale linear | semilog | loglog".to_string()),
+            },
+            "step" => match args.first().copied() {
+                Some("auto") => {
+                    self.table_step = None;
+                    self.status_note = Some("table step: auto".to_string());
+                }
+                Some(v) => match v.parse::<f64>() {
+                    Ok(val) if val.is_finite() && val > 0.0 => {
+                        self.table_step = Some(val);
+                        self.status_note = Some(format!("table step: {}", fmt_num(val)));
+                    }
+                    _ => self.status_note = Some("usage: step <num> | step auto".to_string()),
+                },
+                None => self.status_note = Some("usage: step <num> | step auto".to_string()),
+            },
+            "preset" => match args.first().copied() {
+                Some(which) if matches!(which, "trig" | "unit" | "default") => {
+                    // Presets frame a linear window; leaving a log scale
+                    // stashes the current viewport first (mirrors
+                    // [`Self::cycle_axis_scale`]).
+                    if self.viewport.scale != AxisScale::Linear {
+                        self.pre_log_viewport = Some(self.viewport.clone());
+                    }
+                    match which {
+                        "trig" => {
+                            self.viewport = Viewport {
+                                x_min: -2.0 * std::f64::consts::PI,
+                                x_max: 2.0 * std::f64::consts::PI,
+                                y_min: -2.0,
+                                y_max: 2.0,
+                                scale: AxisScale::Linear,
+                            }
+                        }
+                        "unit" => {
+                            self.viewport = Viewport {
+                                x_min: -2.0,
+                                x_max: 2.0,
+                                y_min: -2.0,
+                                y_max: 2.0,
+                                scale: AxisScale::Linear,
+                            }
+                        }
+                        _ => self.viewport = Viewport::default(),
+                    }
+                    self.trace = None;
+                    self.status_note = Some(format!("preset: {which} window"));
+                }
+                _ => self.status_note = Some("usage: preset trig | unit | default".to_string()),
+            },
+            "set" if args.len() == 2 => {
+                let (pname, raw) = (args[0], args[1]);
+                match command_param_name(pname) {
+                    Some(name) => match raw.parse::<f64>() {
+                        Ok(val) if val.is_finite() => {
+                            self.set_param(name, val);
+                            self.status_note = Some(format!("{name} = {}", fmt_num(val)));
+                        }
+                        _ => {
+                            self.status_note = Some("usage: set <param> <num> (finite)".to_string())
+                        }
+                    },
+                    None => {
+                        self.status_note =
+                            Some("usage: set <param> <num> (single letter)".to_string())
+                    }
+                }
+            }
+            "set" => self.status_note = Some("usage: set <param> <num>".to_string()),
+            "fit" => {
+                let ok = self.zoom_to_fit();
+                self.status_note = Some(if ok {
+                    "fit view to data".to_string()
+                } else {
+                    "nothing to fit".to_string()
+                });
+            }
+            "reset" => {
+                self.viewport = Viewport::default();
+                self.surface_yaw = 0.0;
+                self.surface_pitch = 0.0;
+                self.pre_log_viewport = None;
+                self.trace = None;
+                self.status_note = Some("view reset".to_string());
+            }
+            "clear-pins" => {
+                let n = self.pinned_points.len();
+                self.pinned_points.clear();
+                self.status_note = Some(if n == 1 {
+                    "1 pin cleared".to_string()
+                } else {
+                    format!("{n} pins cleared")
+                });
+            }
+            "undo" => {
+                self.status_note = Some(if self.undo() {
+                    "undid".to_string()
+                } else {
+                    "nothing to undo".to_string()
+                });
+            }
+            "redo" => {
+                self.status_note = Some(if self.redo() {
+                    "redid".to_string()
+                } else {
+                    "nothing to redo".to_string()
+                });
+            }
+            other => {
+                let _ = other;
+                self.status_note = Some(format!("unknown command: {cmd}"));
+            }
+        }
+    }
+
+    /// Part 3: jump directly to a scale (the `:scale` command). Same
+    /// conversions as [`Self::cycle_axis_scale`]: entering a log scale
+    /// stashes the linear viewport and log10's the newly-logged axis
+    /// bounds (exponent fallback `[-2.0, 2.0]` for non-positive spans);
+    /// leaving log scales restores the stashed viewport.
+    fn set_axis_scale(&mut self, target: AxisScale) {
+        let cur = self.viewport.scale;
+        if cur == target {
+            self.status_note = Some(match target {
+                AxisScale::Linear => "linear axes".to_string(),
+                AxisScale::SemiLogY => "semi-log y axes".to_string(),
+                AxisScale::LogLog => "log-log axes".to_string(),
+            });
+            return;
+        }
+        match (cur, target) {
+            (AxisScale::Linear, t) => {
+                self.pre_log_viewport = Some(self.viewport.clone());
+                self.viewport.scale = t;
+                if t == AxisScale::LogLog {
+                    let (a, b) = log10_bounds(self.viewport.x_min, self.viewport.x_max);
+                    self.viewport.x_min = a;
+                    self.viewport.x_max = b;
+                }
+                let (a, b) = log10_bounds(self.viewport.y_min, self.viewport.y_max);
+                self.viewport.y_min = a;
+                self.viewport.y_max = b;
+            }
+            (AxisScale::SemiLogY, AxisScale::LogLog) => {
+                self.viewport.scale = AxisScale::LogLog;
+                let (a, b) = log10_bounds(self.viewport.x_min, self.viewport.x_max);
+                self.viewport.x_min = a;
+                self.viewport.x_max = b;
+            }
+            (AxisScale::LogLog, AxisScale::SemiLogY) => {
+                self.viewport.scale = AxisScale::SemiLogY;
+                self.viewport.x_min = 10.0f64.powf(self.viewport.x_min);
+                self.viewport.x_max = 10.0f64.powf(self.viewport.x_max);
+            }
+            // Leaving a log scale: restore the viewport stashed on entry,
+            // exactly like Shift+L's exit path.
+            (_, AxisScale::Linear) => {
+                if let Some(saved) = self.pre_log_viewport.take() {
+                    self.viewport = saved;
+                } else {
+                    self.viewport.scale = AxisScale::Linear;
+                }
+            }
+            // cur == target is handled by the early return above.
+            _ => {}
+        }
+        self.trace = None;
     }
 
     /// Key handling while typing an expression. Text inserts at the caret;
@@ -7182,6 +7410,32 @@ fn draw_pinned(buf: &mut Buffer, inner: Rect, app: &App) {
     }
 }
 
+/// Part 3: validate a `:set` parameter name — a single ASCII lowercase
+/// letter, or a single Greek letter mapped to its identifier name
+/// (α → "alpha"), matching what the parser accepts in expressions.
+fn command_param_name(name: &str) -> Option<&str> {
+    let mut chars = name.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if c.is_ascii_lowercase() {
+        return Some(name);
+    }
+    parser::greek_ident(name)
+}
+
+/// Part 3: log10 a viewport span for the log axes, falling back to the
+/// exponent range `[-2.0, 2.0]` when the span includes zero or negatives
+/// (mirrors [`App::cycle_axis_scale`]).
+fn log10_bounds(min: f64, max: f64) -> (f64, f64) {
+    if min > 0.0 && max > min {
+        (min.log10(), max.log10())
+    } else {
+        (-2.0, 2.0)
+    }
+}
+
 /// Compact number formatting for trace labels: up to 3 decimals with
 /// trailing zeros trimmed (Desmos-style).
 fn fmt_num(v: f64) -> String {
@@ -7263,6 +7517,22 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
             )),
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
+    } else if app.command_mode {
+        // Part 3: the `:` command line with its caret.
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    " : ",
+                    Style::default()
+                        .fg(ACCENT_COLOR)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(app.command_buffer.clone(), Style::default().fg(TEXT_COLOR)),
+                Span::styled("▏", Style::default().fg(ACCENT_COLOR)),
+            ]))
+            .style(bar),
+            area,
+        );
     } else {
         // M5: a transient status note (save/load/export feedback) replaces
         // the key hints when present.
@@ -13896,5 +14166,132 @@ unknown = 42
             "expected a ramp gradient along the strokes, got {} distinct colors",
             colors.len()
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Part 3: the `:` command prompt
+    // ---------------------------------------------------------------------
+
+    /// Type a `:` command into the app: open the prompt, push every
+    /// character, commit with Enter.
+    fn run_cmd(app: &mut App, cmd: &str) {
+        app.handle_key(key(KeyCode::Char(':')));
+        assert!(app.command_mode, "':' should open the command prompt");
+        for c in cmd.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.command_mode, "Enter should close the prompt");
+    }
+
+    #[test]
+    fn command_prompt_fit_step_and_presets() {
+        // :fit frames the data curves (list [1, 3] spans x 1..2, y 1..3).
+        let mut app = App::empty();
+        app.add_expression("[1, 3]").expect("add list");
+        run_cmd(&mut app, "fit");
+        assert!(app.viewport.x_min <= 1.0 && app.viewport.x_max >= 2.0);
+        assert!(app.viewport.y_min <= 1.0 && app.viewport.y_max >= 3.0);
+
+        // :step 0.5 sets a custom table step; :step auto clears it.
+        run_cmd(&mut app, "step 0.5");
+        assert_eq!(app.table_step, Some(0.5));
+        run_cmd(&mut app, "step auto");
+        assert_eq!(app.table_step, None);
+        assert_eq!(app.status_note.as_deref(), Some("table step: auto"));
+
+        // :preset trig frames two trig periods; :preset unit the unit box.
+        run_cmd(&mut app, "preset trig");
+        let pi = std::f64::consts::PI;
+        assert!((app.viewport.x_min + 2.0 * pi).abs() < 1e-9);
+        assert!((app.viewport.x_max - 2.0 * pi).abs() < 1e-9);
+        assert_eq!(app.viewport.y_min, -2.0);
+        assert_eq!(app.viewport.y_max, 2.0);
+        assert_eq!(app.viewport.scale, AxisScale::Linear);
+        run_cmd(&mut app, "preset unit");
+        assert_eq!(
+            (
+                app.viewport.x_min,
+                app.viewport.x_max,
+                app.viewport.y_min,
+                app.viewport.y_max
+            ),
+            (-2.0, 2.0, -2.0, 2.0)
+        );
+    }
+
+    #[test]
+    fn command_prompt_set_params() {
+        let mut app = App::empty();
+        app.add_expression("a*x^2").expect("add");
+        run_cmd(&mut app, "set a 2.5");
+        assert_eq!(app.params.get("a"), Some(&2.5));
+        assert_eq!(app.status_note.as_deref(), Some("a = 2.5"));
+        // Greek letters map to their identifier name (α → "alpha").
+        run_cmd(&mut app, "set α 1.5");
+        assert_eq!(app.params.get("alpha"), Some(&1.5));
+        // Invalid names and non-finite values are rejected with usage notes.
+        run_cmd(&mut app, "set AB 1");
+        assert!(app.status_note.as_deref().unwrap().starts_with("usage:"));
+        assert!(!app.params.contains_key("AB"));
+        run_cmd(&mut app, "set a nan");
+        assert!(app.status_note.as_deref().unwrap().starts_with("usage:"));
+        assert_eq!(app.params.get("a"), Some(&2.5));
+    }
+
+    #[test]
+    fn command_prompt_scale_roundtrip() {
+        let mut app = App::empty();
+        run_cmd(&mut app, "scale semilog");
+        assert_eq!(app.viewport.scale, AxisScale::SemiLogY);
+        // The default y span [-10, 10] includes negatives, so the log
+        // bounds fall back to exponents [-2, 2].
+        assert_eq!((app.viewport.y_min, app.viewport.y_max), (-2.0, 2.0));
+        assert!(app.pre_log_viewport.is_some());
+        run_cmd(&mut app, "scale linear");
+        assert_eq!(app.viewport.scale, AxisScale::Linear);
+        // Leaving log restores the viewport stashed on entry.
+        assert_eq!((app.viewport.x_min, app.viewport.x_max), (-10.0, 10.0));
+        assert!(app.pre_log_viewport.is_none());
+    }
+
+    #[test]
+    fn command_prompt_clear_pins_undo_redo() {
+        let mut app = App::empty();
+        app.add_expression("sin(x)").expect("add");
+        app.pinned_points.push((0, 1.0, 0.841));
+        run_cmd(&mut app, "clear-pins");
+        assert!(app.pinned_points.is_empty());
+        assert_eq!(app.status_note.as_deref(), Some("1 pin cleared"));
+        // :undo reverts the curve addition, :redo restores it.
+        run_cmd(&mut app, "undo");
+        assert!(app.curves.is_empty());
+        assert_eq!(app.status_note.as_deref(), Some("undid"));
+        run_cmd(&mut app, "redo");
+        assert_eq!(app.curves.len(), 1);
+        assert_eq!(app.status_note.as_deref(), Some("redid"));
+    }
+
+    #[test]
+    fn command_prompt_unknown_and_cancel() {
+        let mut app = App::empty();
+        // Unknown commands set a status note instead of panicking.
+        run_cmd(&mut app, "blah 123");
+        assert_eq!(
+            app.status_note.as_deref(),
+            Some("unknown command: blah 123")
+        );
+        // Esc cancels the prompt without running anything.
+        app.handle_key(key(KeyCode::Char(':')));
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.command_mode);
+        assert!(app.command_buffer.is_empty());
+        // Backspace pops characters from the buffer.
+        app.handle_key(key(KeyCode::Char(':')));
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(key(KeyCode::Char('b')));
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.command_buffer, "a");
     }
 }
