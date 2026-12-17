@@ -599,6 +599,19 @@ pub fn compact_curve(parsed: &Parsed, fallback: &str) -> Vec<String> {
     curve_lines_ops(parsed, fallback, false)
 }
 
+/// Compact rendering of a domain bound: six decimals, trailing zeros
+/// trimmed (`6.283185`, not `6.283185307179586`).
+fn fmt_bound(v: f64) -> String {
+    let s = format!("{:.6}", v);
+    let s = s.trim_end_matches('0');
+    let s = s.trim_end_matches('.');
+    if s.is_empty() || s == "-" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 fn curve_lines_ops(parsed: &Parsed, fallback: &str, stack_ops: bool) -> Vec<String> {
     match parsed {
         Parsed::Explicit(e) => expr_block_ops(e, stack_ops).lines,
@@ -641,6 +654,13 @@ fn curve_lines_ops(parsed: &Parsed, fallback: &str, stack_ops: bool) -> Vec<Stri
             }
             lines
         }
+        Parsed::Domain(inner, lo, hi) => {
+            let mut lines = curve_lines_ops(inner, fallback, stack_ops);
+            if let Some(last) = lines.last_mut() {
+                *last = format!("{last}  [{}, {}]", fmt_bound(*lo), fmt_bound(*hi));
+            }
+            lines
+        }
         Parsed::Implicit(_) | Parsed::List(_) | Parsed::Regression(_) => {
             vec![fallback.to_string()]
         }
@@ -666,6 +686,14 @@ pub fn inline_curve(parsed: &Parsed, fallback: &str) -> String {
                 .join(", ")
         ),
         Parsed::Parametric(x, y) => format!("({}, {})", inline(x), inline(y)),
+        Parsed::Domain(inner, lo, hi) => {
+            format!(
+                "{} [{}, {}]",
+                inline_curve(inner, fallback),
+                fmt_bound(*lo),
+                fmt_bound(*hi)
+            )
+        }
         Parsed::Inequality(l, op, r) => {
             format!("{} {} {}", inline(l), cmp_sym(*op), inline(r))
         }

@@ -120,6 +120,11 @@ pub enum Parsed {
     /// Any form with a trailing `{...}` restriction, e.g. `x^2 {x >= 0}`
     /// or the piecewise `x^2 {-1 <= x <= 1}`.
     Constrained(Box<Parsed>, Constraint),
+    /// Polar/parametric curve with an explicit parameter domain, e.g.
+    /// `(cos(t), sin(t)) [0, 2pi]`: samples the parameter over
+    /// [min, max] instead of the default [-4pi, 4pi]. Bounds are constant
+    /// expressions (`pi`/`e` allowed), evaluated at parse time.
+    Domain(Box<Parsed>, f64, f64),
 }
 
 /// Comparison operators for inequalities and `{...}` restrictions.
@@ -1312,7 +1317,9 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
             position: 0,
         });
     }
-    let parsed = parse_form(&expr_tokens, input.len())?;
+    // Trailing `[min, max]` parameter domain (polar/parametric only).
+    let (body_tokens, domain) = extract_domain(expr_tokens, input.len())?;
+    let parsed = parse_form(&body_tokens, input.len())?;
     if restriction.is_some() && matches!(parsed, Parsed::List(_) | Parsed::PointList(_)) {
         return Err(ParseError {
             message: "lists don't take restrictions".into(),
@@ -1325,10 +1332,115 @@ pub fn parse_curve(input: &str) -> Result<Parsed, ParseError> {
             position: 0,
         });
     }
+    let parsed = match domain {
+        Some((lo, hi)) => {
+            if !matches!(parsed, Parsed::Polar(_) | Parsed::Parametric(_, _)) {
+                return Err(ParseError {
+                    message: "domain bounds [min, max] apply to polar and parametric curves only"
+                        .into(),
+                    position: 0,
+                });
+            }
+            if lo > hi {
+                return Err(ParseError {
+                    message: "domain min must be <= max".into(),
+                    position: 0,
+                });
+            }
+            Parsed::Domain(Box::new(parsed), lo, hi)
+        }
+        None => parsed,
+    };
     Ok(match restriction {
         Some(c) => Parsed::Constrained(Box::new(parsed), c),
         None => parsed,
     })
+}
+
+/// Result of splitting a trailing parameter domain off a token stream.
+type DomainSplit = Result<(Vec<Token>, Option<(f64, f64)>), ParseError>;
+
+/// Split a trailing depth-0 `[min, max]` parameter domain off the token
+/// stream: the `]` must be the last token and the brackets must hold
+/// exactly one top-level comma. Both bounds must be constant expressions
+/// (`pi`/`e` allowed); they become the parameter sampling range for polar
+/// and parametric curves.
+fn extract_domain(tokens: Vec<Token>, input_len: usize) -> DomainSplit {
+    if tokens.last().map(|t| &t.kind) != Some(&TokenKind::RBracket) {
+        return Ok((tokens, None));
+    }
+    // Walk backwards to the `[` matching the final `]`.
+    let mut depth = 0i32;
+    let mut open = None;
+    for (i, t) in tokens.iter().enumerate().rev() {
+        match t.kind {
+            TokenKind::RBracket => depth += 1,
+            TokenKind::LBracket => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return Ok((tokens, None));
+    };
+    if open == 0 {
+        // A leading `[...]` is the list form, not a domain suffix.
+        return Ok((tokens, None));
+    }
+    let inner = &tokens[open + 1..tokens.len() - 1];
+    // Split on top-level commas: exactly two bounds.
+    let mut parts: Vec<Vec<Token>> = Vec::new();
+    let mut cur: Vec<Token> = Vec::new();
+    let mut depth = 0i32;
+    for t in inner {
+        match t.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
+            TokenKind::Comma if depth == 0 => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(t.clone());
+    }
+    parts.push(cur);
+    if parts.len() != 2 {
+        return Err(ParseError {
+            message: "domain suffix must be [min, max]".into(),
+            position: tokens[open].pos,
+        });
+    }
+    let mut bounds = [0.0f64; 2];
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            return Err(ParseError {
+                message: "empty domain bound".into(),
+                position: tokens[open].pos,
+            });
+        }
+        let expr = parse_with(part.clone(), &[], input_len)?;
+        let mut vars = Vec::new();
+        collect_vars(&expr, &mut vars);
+        let bad: Vec<&str> = vars
+            .iter()
+            .map(String::as_str)
+            .filter(|v| !matches!(*v, "pi" | "e"))
+            .collect();
+        if !bad.is_empty() {
+            return Err(ParseError {
+                message: format!("domain bounds must be constants (found {bad:?})"),
+                position: tokens[open].pos,
+            });
+        }
+        bounds[i] = eval(&expr, 0.0);
+    }
+    Ok((tokens[..open].to_vec(), Some((bounds[0], bounds[1]))))
 }
 
 /// Split a trailing depth-0 `{...}` restriction off the token stream. The
@@ -2697,6 +2809,7 @@ pub fn param_names(kind: &Parsed) -> Vec<String> {
         Parsed::Inequality(a, _, b) => vec![a, b],
         Parsed::Point(a, b) | Parsed::Parametric(a, b) => vec![a, b],
         Parsed::Constrained(inner, _) => return param_names(inner),
+        Parsed::Domain(inner, _, _) => return param_names(inner),
         _ => Vec::new(),
     };
     let mut vars = Vec::new();
@@ -2928,6 +3041,9 @@ pub fn subst_params_kind(kind: &Parsed, params: &std::collections::HashMap<Strin
         Parsed::Parametric(x, y) => {
             Parsed::Parametric(subst_params(x, params), subst_params(y, params))
         }
+        Parsed::Domain(inner, lo, hi) => {
+            Parsed::Domain(Box::new(subst_params_kind(inner, params)), *lo, *hi)
+        }
         other => other.clone(),
     }
 }
@@ -2991,6 +3107,9 @@ pub fn subst_defs_kind(
             sd(x, vars, funcs, &empty, 0)?,
             sd(y, vars, funcs, &empty, 0)?,
         ),
+        Parsed::Domain(inner, lo, hi) => {
+            Parsed::Domain(Box::new(subst_defs_kind(inner, vars, funcs)?), *lo, *hi)
+        }
         Parsed::Implicit(e) => Parsed::Implicit(sd(e, vars, funcs, &empty, 0)?),
         Parsed::Inequality(l, op, r) => Parsed::Inequality(
             sd(l, vars, funcs, &empty, 0)?,
@@ -3954,6 +4073,58 @@ mod tests {
         assert!(err.contains("restrictions"), "{err}");
         // Trailing garbage.
         assert!(parse_curve("[1, 2] x").is_err());
+    }
+
+    #[test]
+    fn m7_domain_bounds_parse() {
+        // Parametric with a [min, max] parameter domain.
+        let p = parse_curve("(cos(t), sin(t)) [0, 2pi]").unwrap();
+        let Parsed::Domain(inner, lo, hi) = &p else {
+            panic!("expected Domain, got {p:?}");
+        };
+        assert!(matches!(inner.as_ref(), Parsed::Parametric(_, _)));
+        assert_eq!(*lo, 0.0);
+        assert!((*hi - std::f64::consts::TAU).abs() < 1e-12, "{hi}");
+        // Polar with a domain.
+        let p = parse_curve("r = 1 + cos(theta) [0, pi]").unwrap();
+        let Parsed::Domain(inner, lo, hi) = &p else {
+            panic!("expected Domain, got {p:?}");
+        };
+        assert!(matches!(inner.as_ref(), Parsed::Polar(_)));
+        assert_eq!(*lo, 0.0);
+        assert!((*hi - std::f64::consts::PI).abs() < 1e-12, "{hi}");
+        // Domain + restriction compose: Constrained wraps Domain.
+        let p = parse_curve("(cos(t), sin(t)) [0, 2pi] {y >= 0}").unwrap();
+        let Parsed::Constrained(inner, _) = &p else {
+            panic!("expected Constrained, got {p:?}");
+        };
+        assert!(matches!(inner.as_ref(), Parsed::Domain(_, _, _)));
+    }
+
+    #[test]
+    fn m7_domain_bounds_errors() {
+        // Only polar/parametric take domains.
+        let err = parse_curve("x^2 [0, 1]").unwrap_err().message;
+        assert!(err.contains("polar and parametric"), "{err}");
+        // Bounds must be constant expressions.
+        let err = parse_curve("(cos(t), sin(t)) [0, x]").unwrap_err().message;
+        assert!(err.contains("constants"), "{err}");
+        // min <= max.
+        let err = parse_curve("(cos(t), sin(t)) [2pi, 0]")
+            .unwrap_err()
+            .message;
+        assert!(err.contains("min must be <= max"), "{err}");
+        // Wrong arity.
+        let err = parse_curve("(cos(t), sin(t)) [0, pi, 2]")
+            .unwrap_err()
+            .message;
+        assert!(err.contains("[min, max]"), "{err}");
+        // Empty bound.
+        assert!(parse_curve("(cos(t), sin(t)) [0, ]").is_err());
+        // Unbalanced bracket falls through to the list path and errors.
+        assert!(parse_curve("(cos(t), sin(t)) [0, 2pi").is_err());
+        // Plain lists are unaffected by the suffix detection.
+        assert!(matches!(parse_curve("[1, 2]").unwrap(), Parsed::List(_)));
     }
 
     #[test]

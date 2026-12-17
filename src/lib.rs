@@ -323,10 +323,27 @@ impl Curve {
                     | parser::Parsed::List(_)
                     | parser::Parsed::Regression(_)
                     | parser::Parsed::Surface(_)
-                    | parser::Parsed::Constrained(..) => return None,
+                    | parser::Parsed::Constrained(..)
+                    | parser::Parsed::Domain(..) => return None,
                 };
                 (point.0.is_finite() && point.1.is_finite() && restriction.holds(point.0, point.1))
                     .then_some(point)
+            }
+            // Explicit parameter domain: point_at evaluates at one fixed
+            // parameter value, so the bounds only affect sampling runs.
+            parser::Parsed::Domain(inner, _, _) => {
+                let point = match inner.as_ref() {
+                    parser::Parsed::Explicit(expr) => (v, parser::eval(expr, v)),
+                    parser::Parsed::Polar(expr) => {
+                        let r = parser::eval_var(expr, "theta", v);
+                        (r * v.cos(), r * v.sin())
+                    }
+                    parser::Parsed::Parametric(xe, ye) => {
+                        (parser::eval_var(xe, "t", v), parser::eval_var(ye, "t", v))
+                    }
+                    _ => return None,
+                };
+                (point.0.is_finite() && point.1.is_finite()).then_some(point)
             }
         }
     }
@@ -370,10 +387,16 @@ fn eval_constant(kind: &parser::Parsed) -> Option<f64> {
         parser::Parsed::Explicit(e) => e,
         _ => return None,
     };
-    if free_x(expr) {
+    expr_constant(expr)
+}
+
+/// Constant value of a parsed expression: None when `x` occurs free or
+/// the value is not finite.
+fn expr_constant(e: &parser::Expr) -> Option<f64> {
+    if free_x(e) {
         return None;
     }
-    let v = parser::eval(expr, 0.0);
+    let v = parser::eval(e, 0.0);
     v.is_finite().then_some(v)
 }
 
@@ -635,6 +658,8 @@ pub enum SidebarHit {
     Swatch(usize),
     /// "+ Add Expression" affordance.
     Add,
+    /// Definition row (index into the def list): focus it for `d`/`e`.
+    Def(usize),
 }
 
 /// Cache entry for [`App::key_points`]: the scan fingerprint plus the
@@ -737,14 +762,34 @@ pub struct App {
     /// curves or parameters change, Esc clears them, or another click on
     /// the same point unpins it.
     pub pinned_points: Vec<(usize, f64, f64)>,
+    /// Last hovered plot cell (screen coords), for the live (x, y)
+    /// readout in the plot corner. None when the cursor is outside the
+    /// plot area; world coords are computed at render time so pans and
+    /// zooms keep the readout truthful without a mouse event.
+    pub cursor_cell: Option<(u16, u16)>,
+    /// Focused definition row (index into the sidebar's def list: user
+    /// vars sorted by name, then user funcs). j/k move the focus, `d`
+    /// removes the definition, `e` loads it into the input bar. None when
+    /// no definition is focused.
+    pub def_sel: Option<usize>,
     /// Angle unit for circular trig functions (`m` toggles, Desmos parity).
     /// Mirrored into the parser's thread-local mode on every change.
     pub angle_mode: parser::AngleMode,
     /// `t`: Desmos-style value table overlay (right-anchored panel in the
     /// plot area listing x and f(x) for the visible curves).
     pub table_visible: bool,
+    /// Table x-step override (None = the auto grid step). `[`/`]` resize
+    /// it while the table overlay is open.
+    pub table_step: Option<f64>,
+    /// Active table column (0 = x, 1.. = curve columns); Tab cycles it
+    /// while the table overlay is open.
+    pub table_col: usize,
     /// User-defined variables: name → rhs source (`a = 3`).
     pub user_vars: BTreeMap<String, String>,
+    /// Custom slider ranges (min, max, step) per parameter name, set via
+    /// `a = <value> [min, max, step]`. Params without an entry use the
+    /// default range [-10, 10] and 0.1 nudge step.
+    pub param_bounds: BTreeMap<String, (f64, f64, f64)>,
     /// User-defined functions: name → (parameter, body source) (`g(x) = x^2`).
     pub user_funcs: BTreeMap<String, (String, String)>,
     /// Stretch: undo history — document snapshots, oldest first.
@@ -790,6 +835,8 @@ struct UndoSnapshot {
     /// User definitions (name → rhs source; name → (param, body source)).
     user_vars: BTreeMap<String, String>,
     user_funcs: BTreeMap<String, (String, String)>,
+    /// Custom slider ranges per parameter name (see [`App::param_bounds`]).
+    param_bounds: BTreeMap<String, (f64, f64, f64)>,
 }
 
 /// A user definition detected in the input: a variable (`a = 3`) or a
@@ -799,6 +846,11 @@ enum Definition {
     Var {
         name: String,
         rhs: String,
+        /// Custom slider range `(min, max, step)` from a trailing
+        /// `[min, max, step]` suffix. A Var with bounds becomes a bounded
+        /// slider parameter (seeded with `rhs`) instead of a constant
+        /// definition.
+        bounds: Option<(f64, f64, f64)>,
     },
     Func {
         name: String,
@@ -873,11 +925,95 @@ fn detect_definition(input: &str) -> Option<Definition> {
             param,
             rhs: rhs.to_string(),
         },
-        None => Definition::Var {
-            name,
-            rhs: rhs.to_string(),
-        },
+        None => {
+            let (rhs, bounds) = split_bounds_suffix(rhs);
+            if rhs.is_empty() {
+                // `a = [0, 10, 0.5]` — bounds with no value: not a
+                // definition; the body will fail to parse as an expression.
+                return None;
+            }
+            Definition::Var { name, rhs, bounds }
+        }
     })
+}
+
+/// Split a trailing `[min, max, step]` suffix off a definition body.
+///
+/// The suffix must sit at bracket depth 0 and hold exactly three constant
+/// expressions with `min <= max` and `step > 0`. Anything else — wrong
+/// arity, non-constant parts, a body that is itself a list — is left
+/// untouched and surfaces as a parse error on the body.
+fn split_bounds_suffix(rhs: &str) -> (String, Option<(f64, f64, f64)>) {
+    let chars: Vec<char> = rhs.chars().collect();
+    if chars.last() != Some(&']') {
+        return (rhs.to_string(), None);
+    }
+    // Walk back to the matching `[` at depth 0.
+    let mut depth = 0i32;
+    let mut open = None;
+    for (i, &c) in chars.iter().enumerate().rev() {
+        match c {
+            ']' | ')' | '}' => depth += 1,
+            '[' | '(' | '{' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return (rhs.to_string(), None);
+    };
+    if open == 0 {
+        // The whole body is a bracketed form (a list) — not a suffix.
+        return (rhs.to_string(), None);
+    }
+    // Split the inside on top-level commas.
+    let inner: String = chars[open + 1..chars.len() - 1].iter().collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for c in inner.chars() {
+        match c {
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                parts.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur.trim().to_string());
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return (rhs.to_string(), None);
+    }
+    // Every part must evaluate to a constant.
+    let mut vals = [0f64; 3];
+    for (k, p) in parts.iter().enumerate() {
+        match parser::parse_expression(p)
+            .ok()
+            .and_then(|e| expr_constant(&e))
+        {
+            Some(v) => vals[k] = v,
+            None => return (rhs.to_string(), None),
+        }
+    }
+    let (lo, hi, step) = (vals[0], vals[1], vals[2]);
+    if lo.is_nan() || hi.is_nan() || step.is_nan() || lo > hi || step <= 0.0 {
+        return (rhs.to_string(), None);
+    }
+    let base: String = chars[..open].iter().collect();
+    (base.trim().to_string(), Some((lo, hi, step)))
 }
 
 /// State of a running slider animation (`a` key): ping-pong direction.
@@ -941,9 +1077,14 @@ impl App {
             show_residuals: false,
             trace_is_key: false,
             pinned_points: Vec::new(),
+            cursor_cell: None,
+            def_sel: None,
             angle_mode: parser::AngleMode::Radians,
             table_visible: false,
+            table_step: None,
+            table_col: 0,
             user_vars: BTreeMap::new(),
+            param_bounds: BTreeMap::new(),
             user_funcs: BTreeMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1203,10 +1344,10 @@ impl App {
         if let Some(def) = detect_definition(input) {
             // Validate the rhs before touching anything, so a bad definition
             // never reaches the undo stack.
-            let (name, param, rhs) = match &def {
-                Definition::Var { name, rhs } => (name.clone(), None, rhs.clone()),
+            let (name, param, rhs, bounds) = match &def {
+                Definition::Var { name, rhs, bounds } => (name.clone(), None, rhs.clone(), *bounds),
                 Definition::Func { name, param, rhs } => {
-                    (name.clone(), Some(param.clone()), rhs.clone())
+                    (name.clone(), Some(param.clone()), rhs.clone(), None)
                 }
             };
             if let Err(e) = parser::parse_expression(&rhs) {
@@ -1215,14 +1356,40 @@ impl App {
                 self.last_error_pos = Some(e.position);
                 return Err(e.to_string());
             }
+            // A bounded var seeds a slider parameter, so its body must be a
+            // constant — validated here, before the undo stack is touched.
+            let seed = match (param.is_none(), bounds) {
+                (true, Some(_)) => {
+                    match parser::parse_expression(&rhs)
+                        .ok()
+                        .and_then(|e| expr_constant(&e))
+                    {
+                        Some(v) => Some(v),
+                        None => return Err("slider initial value must be constant".to_string()),
+                    }
+                }
+                _ => None,
+            };
             self.push_undo();
-            match param {
-                None => {
+            match (param, bounds, seed) {
+                (None, None, _) => {
+                    // A plain definition clears any slider bounds the name
+                    // carried before.
+                    self.param_bounds.remove(&name);
                     self.user_vars.insert(name, rhs);
                 }
-                Some(param) => {
+                (None, Some(bounds), Some(value)) => {
+                    // Bounded slider: `a = 2 [0, 6.283, 0.1]` keeps `a` a
+                    // free parameter (not a constant definition), seeded
+                    // with `value` and swept within the custom range.
+                    self.user_vars.remove(&name);
+                    self.params.insert(name.clone(), value);
+                    self.param_bounds.insert(name, bounds);
+                }
+                (Some(param), None, _) => {
                     self.user_funcs.insert(name, (param, rhs));
                 }
+                _ => unreachable!("validated above"),
             }
             self.refresh_curves();
             self.clear_error();
@@ -1361,12 +1528,27 @@ impl App {
     }
 
     /// M4: adjust the active parameter of the selected curve by `delta`
-    /// (kept to one decimal place so repeated presses stay clean).
+    /// (snapped to the parameter's step grid — its configured step when
+    /// one is set, else 0.1 — and clamped to its bounds).
     pub fn nudge_param(&mut self, delta: f64) {
         if let Some((name, value)) = self.active_param().map(|(n, v)| (n.to_string(), v)) {
-            let value = ((value + delta) * 10.0).round() / 10.0;
+            let (lo, hi, step) = self
+                .param_bounds
+                .get(&name)
+                .copied()
+                .unwrap_or((-10.0, 10.0, 0.1));
+            let snapped = ((value + delta) / step).round() * step;
+            let value = (snapped.clamp(lo, hi) * 1e10).round() / 1e10;
             self.set_param(&name, value);
         }
+    }
+
+    /// The nudge step for the active parameter: its configured step when
+    /// one is set, else 0.1.
+    pub fn active_step(&self) -> f64 {
+        self.active_param()
+            .and_then(|(n, _)| self.param_bounds.get(n).map(|b| b.2))
+            .unwrap_or(0.1)
     }
 
     /// `a`: start/stop the slider animation. The animation ping-pongs the
@@ -1401,19 +1583,24 @@ impl App {
             Some(a) => a.dir,
             None => return,
         };
-        let mut next = value + dir * 0.1;
-        if next >= 10.0 {
-            next = 10.0;
+        let (lo, hi, step) = self
+            .param_bounds
+            .get(&name)
+            .copied()
+            .unwrap_or((-10.0, 10.0, 0.1));
+        let mut next = value + dir * step;
+        if next >= hi {
+            next = hi;
             if let Some(a) = self.animation.as_mut() {
                 a.dir = -1.0;
             }
-        } else if next <= -10.0 {
-            next = -10.0;
+        } else if next <= lo {
+            next = lo;
             if let Some(a) = self.animation.as_mut() {
                 a.dir = 1.0;
             }
         }
-        self.set_param(&name, (next * 10.0).round() / 10.0);
+        self.set_param(&name, (next * 1e10).round() / 1e10);
     }
 
     /// M4: cycle the active parameter index (wraps; no-op without params).
@@ -1645,6 +1832,142 @@ impl App {
         true
     }
 
+    /// Duplicate the selected curve: an identical copy inserted directly
+    /// after it, on a palette color distinct from the original (family
+    /// iteration — sin(x), sin(2x), sin(3x) — without retyping). Undoable;
+    /// the selection follows the copy. Returns false when there are no
+    /// curves to copy.
+    pub fn duplicate_selected(&mut self) -> bool {
+        if self.curves.is_empty() {
+            return false;
+        }
+        let idx = self.selected.min(self.curves.len() - 1);
+        self.push_undo();
+        let mut copy = self.curves[idx].clone();
+        // Fresh palette color: the first slot that differs from the source.
+        let pal = palette(self.palette_idx);
+        copy.color = pal
+            .iter()
+            .copied()
+            .find(|c| *c != self.curves[idx].color)
+            .unwrap_or(copy.color);
+        self.curves.insert(idx + 1, copy);
+        self.selected = idx + 1;
+        self.trace = None;
+        self.pinned_points.clear();
+        self.status_note = Some("duplicated curve".to_string());
+        true
+    }
+
+    /// Number of user definitions — vars first, then funcs (the sidebar's
+    /// def-row order).
+    fn def_count(&self) -> usize {
+        self.user_vars.len() + self.user_funcs.len()
+    }
+
+    /// Cycle the definition-row focus (j down / k up, wrapping). No-op
+    /// when there are no definitions.
+    fn def_cycle(&mut self, forward: bool) {
+        let n = self.def_count();
+        if n == 0 {
+            return;
+        }
+        self.def_sel = Some(match self.def_sel {
+            None => {
+                if forward {
+                    0
+                } else {
+                    n - 1
+                }
+            }
+            Some(i) => {
+                if forward {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                }
+            }
+        });
+    }
+
+    /// Remove the focused definition (j/k focus, `d` deletes). Undoable.
+    /// Curves that referenced the name fall back to slider parameters on
+    /// refresh — an undefined name becomes a free variable, Desmos parity.
+    pub fn delete_definition(&mut self, d: usize) -> bool {
+        let n_vars = self.user_vars.len();
+        let removed = if d < n_vars {
+            self.user_vars.keys().nth(d).cloned()
+        } else {
+            self.user_funcs.keys().nth(d - n_vars).cloned()
+        };
+        let Some(name) = removed else {
+            return false;
+        };
+        self.push_undo();
+        if d < n_vars {
+            self.user_vars.remove(&name);
+        } else {
+            self.user_funcs.remove(&name);
+        }
+        self.def_sel = None;
+        self.refresh_curves();
+        self.clear_error();
+        self.status_note = Some(format!("removed definition {name}"));
+        true
+    }
+
+    /// Load the focused definition into the input bar for editing. Enter
+    /// re-submits it through the normal definition path, so redefining the
+    /// name replaces the old definition and refreshes dependent curves.
+    pub fn edit_definition(&mut self, d: usize) -> bool {
+        let n_vars = self.user_vars.len();
+        let source = if d < n_vars {
+            self.user_vars.keys().nth(d).and_then(|name| {
+                self.user_vars
+                    .get(name)
+                    .map(|rhs| format!("{name} = {rhs}"))
+            })
+        } else {
+            self.user_funcs.keys().nth(d - n_vars).and_then(|name| {
+                self.user_funcs
+                    .get(name)
+                    .map(|(param, rhs)| format!("{name}({param}) = {rhs}"))
+            })
+        };
+        let Some(source) = source else {
+            return false;
+        };
+        self.input_mode = true;
+        self.input_buffer = source;
+        self.input_caret = self.input_buffer.chars().count();
+        self.history_idx = None;
+        self.clear_template();
+        self.clear_error();
+        self.def_sel = None;
+        true
+    }
+
+    /// Number of table columns: x plus one per visible curve. The render
+    /// caps columns by panel width; Tab cycles this uncapped count and
+    /// the render clamps the highlight.
+    fn table_visible_columns(&self) -> usize {
+        1 + self.curves.iter().filter(|c| c.visible).count()
+    }
+
+    /// Resize the table's x step (`]` doubles, `[` halves; the first press
+    /// seeds from the current auto grid step). Clamped to a sane range
+    /// relative to the viewport span.
+    pub fn adjust_table_step(&mut self, increase: bool) {
+        let span = self.viewport.x_span();
+        let cur = self.table_step.unwrap_or_else(|| grid_step(span));
+        let next = if increase { cur * 2.0 } else { cur / 2.0 };
+        self.table_step = Some(next.clamp(1e-9, span));
+        self.status_note = Some(format!(
+            "table step: {}",
+            fmt_num(self.table_step.unwrap_or(cur))
+        ));
+    }
+
     /// Replace the expression of the curve at `idx` (keeps color and slot).
     pub fn replace_expression(&mut self, idx: usize, input: &str) -> Result<(), String> {
         // Same pipeline as add_expression: resolve user definitions first,
@@ -1708,6 +2031,7 @@ impl App {
             param_idx: self.param_idx,
             selected: self.selected,
             user_vars: self.user_vars.clone(),
+            param_bounds: self.param_bounds.clone(),
             user_funcs: self.user_funcs.clone(),
         }
     }
@@ -1733,6 +2057,7 @@ impl App {
         let pal = palette(self.palette_idx);
         self.user_vars = snap.user_vars.clone();
         self.user_funcs = snap.user_funcs.clone();
+        self.param_bounds = snap.param_bounds.clone();
         let (defs_v, defs_f) = self.compiled_defs();
         let mut curves = Vec::with_capacity(snap.curves.len());
         for (input, visible, color_idx) in &snap.curves {
@@ -1892,6 +2217,8 @@ impl App {
                 } else if !self.pinned_points.is_empty() {
                     self.pinned_points.clear();
                     Action::Continue
+                } else if self.def_sel.take().is_some() {
+                    Action::Continue
                 } else if self.help_visible {
                     self.help_visible = false;
                     self.help_scroll = 0;
@@ -1905,15 +2232,34 @@ impl App {
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('e')) => {
-                if let Some(idx) = self.selected_idx() {
+                // Edit the focused definition, else the selected curve.
+                if let Some(d) = self.def_sel {
+                    self.edit_definition(d);
+                } else if let Some(idx) = self.selected_idx() {
                     self.edit_curve(idx);
-                    Action::Continue
-                } else {
-                    Action::Continue
                 }
+                Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('d')) => {
-                self.delete_selected();
+                // Delete the focused definition, else the selected curve.
+                match self.def_sel {
+                    Some(d) => {
+                        self.delete_definition(d);
+                    }
+                    None => {
+                        self.delete_selected();
+                    }
+                }
+                Action::Continue
+            }
+            // Definition-row focus: j/k cycle the def rows (vars then
+            // funcs); `d` removes the focused def, `e` edits it.
+            (KeyModifiers::NONE, KeyCode::Char('j')) => {
+                self.def_cycle(true);
+                Action::Continue
+            }
+            (KeyModifiers::NONE, KeyCode::Char('k')) => {
+                self.def_cycle(false);
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('v')) => {
@@ -1966,7 +2312,16 @@ impl App {
                 Action::Continue
             }
             (_, KeyCode::Tab) | (_, KeyCode::BackTab) => {
-                if !self.curves.is_empty() {
+                // With the table open, Tab cycles the active table column
+                // (x, then each curve column) instead of curve selection.
+                if self.table_visible {
+                    let n = self.table_visible_columns();
+                    self.table_col = if matches!(key.code, KeyCode::Tab) {
+                        (self.table_col + 1) % n
+                    } else {
+                        (self.table_col + n - 1) % n
+                    };
+                } else if !self.curves.is_empty() {
                     let len = self.curves.len();
                     let cur = self.selected.min(len - 1);
                     self.selected = if matches!(key.code, KeyCode::Tab) {
@@ -1987,6 +2342,12 @@ impl App {
             }
             (_, KeyCode::Char('K')) => {
                 self.move_selected(false);
+                Action::Continue
+            }
+            // Duplicate the selected curve right after it (Shift+D), on a
+            // fresh palette color — fast family iteration.
+            (_, KeyCode::Char('D')) => {
+                self.duplicate_selected();
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('h')) => {
@@ -2086,13 +2447,25 @@ impl App {
                 Action::Continue
             }
             // M4 slider parameters: [ / ] nudge the active parameter of the
-            // selected curve, , / . switch to the previous/next one.
+            // selected curve, , / . switch to the previous/next one. With
+            // the table overlay open, [ / ] resize the table's x step
+            // instead (Desmos-style step control).
             (KeyModifiers::NONE, KeyCode::Char('[')) => {
-                self.nudge_param(-0.1);
+                if self.table_visible {
+                    self.adjust_table_step(false);
+                } else {
+                    let d = self.active_step();
+                    self.nudge_param(-d);
+                }
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char(']')) => {
-                self.nudge_param(0.1);
+                if self.table_visible {
+                    self.adjust_table_step(true);
+                } else {
+                    let d = self.active_step();
+                    self.nudge_param(d);
+                }
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char(',')) => {
@@ -2481,6 +2854,10 @@ impl App {
                         self.begin_add();
                         self.drag = None;
                     }
+                    Some(SidebarHit::Def(d)) => {
+                        self.def_sel = Some(d);
+                        self.drag = None;
+                    }
                     None => {
                         self.drag = Some(Drag {
                             last_col: m.column,
@@ -2562,9 +2939,10 @@ impl App {
 
     /// What a click inside the sidebar landed on, mirroring the windowed
     /// list windowing in [`render_sidebar`] (both share
-    /// [`sidebar_window`]). `None` outside the panel. Definitions and the
-    /// placeholder are not interactive; curve rows occupy a single terminal
-    /// row (expressions render inline), and the swatch column (first cell
+    /// [`sidebar_window`]). `None` outside the panel. Definition rows
+    /// focus (`SidebarHit::Def`) for the `d`/`e` actions; the placeholder
+    /// row stays inert; curve rows occupy a single terminal row
+    /// (expressions render inline), and the swatch column (first cell
     /// past the indent, on the curve's first row) toggles visibility.
     fn sidebar_hit(&self, col: u16, row: u16) -> Option<SidebarHit> {
         let area = self.layout().sidebar;
@@ -2596,7 +2974,9 @@ impl App {
             let h = row.lines.len().max(1);
             if r < line + h {
                 if row.curve == usize::MAX {
-                    return None; // definition / placeholder rows are inert
+                    // Definition rows focus (j/k parity); the placeholder
+                    // row stays inert.
+                    return row.def_idx.map(SidebarHit::Def);
                 }
                 // Swatch column: the dot/marker one cell past the indent,
                 // on the curve's first row only.
@@ -2837,8 +3217,12 @@ impl App {
             || row < inner.y
             || row >= inner.y + inner.height
         {
-            return; // outside the plot: keep the last trace point
+            // Outside the plot: keep the last trace point, but the cursor
+            // readout belongs to the plot area only — hide it.
+            self.cursor_cell = None;
+            return;
         }
+        self.cursor_cell = Some((col, row));
         let cx = f64::from(col - inner.x);
         let cy = f64::from(row - inner.y);
 
@@ -2913,7 +3297,7 @@ impl App {
                     }
                 }
                 parser::Parsed::Polar(expr) => {
-                    if let Some((d, point)) = self.trace_param_series(inner, cx, cy, |th| {
+                    if let Some((d, point)) = self.trace_param_series(inner, cx, cy, None, |th| {
                         let r = parser::eval_var(expr, "theta", th);
                         (r * th.cos(), r * th.sin())
                     }) {
@@ -2923,7 +3307,7 @@ impl App {
                     }
                 }
                 parser::Parsed::Parametric(xe, ye) => {
-                    if let Some((d, point)) = self.trace_param_series(inner, cx, cy, |t| {
+                    if let Some((d, point)) = self.trace_param_series(inner, cx, cy, None, |t| {
                         (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t))
                     }) {
                         if best.is_none_or(|(_, bd, _)| d < bd) {
@@ -2952,30 +3336,36 @@ impl App {
                             }
                         }
                         parser::Parsed::Polar(expr) => {
-                            if let Some((d, point)) = self.trace_param_series(inner, cx, cy, |th| {
-                                let r = parser::eval_var(expr, "theta", th);
-                                let (x, y) = (r * th.cos(), r * th.sin());
-                                if restriction.holds(x, y) {
-                                    (x, y)
-                                } else {
-                                    (f64::NAN, f64::NAN)
-                                }
-                            }) {
+                            if let Some((d, point)) =
+                                self.trace_param_series(inner, cx, cy, None, |th| {
+                                    let r = parser::eval_var(expr, "theta", th);
+                                    let (x, y) = (r * th.cos(), r * th.sin());
+                                    if restriction.holds(x, y) {
+                                        (x, y)
+                                    } else {
+                                        (f64::NAN, f64::NAN)
+                                    }
+                                })
+                            {
                                 if best.is_none_or(|(_, bd, _)| d < bd) {
                                     best = Some((i, d, point));
                                 }
                             }
                         }
                         parser::Parsed::Parametric(xe, ye) => {
-                            if let Some((d, point)) = self.trace_param_series(inner, cx, cy, |t| {
-                                let (x, y) =
-                                    (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
-                                if restriction.holds(x, y) {
-                                    (x, y)
-                                } else {
-                                    (f64::NAN, f64::NAN)
-                                }
-                            }) {
+                            if let Some((d, point)) =
+                                self.trace_param_series(inner, cx, cy, None, |t| {
+                                    let (x, y) = (
+                                        parser::eval_var(xe, "t", t),
+                                        parser::eval_var(ye, "t", t),
+                                    );
+                                    if restriction.holds(x, y) {
+                                        (x, y)
+                                    } else {
+                                        (f64::NAN, f64::NAN)
+                                    }
+                                })
+                            {
                                 if best.is_none_or(|(_, bd, _)| d < bd) {
                                     best = Some((i, d, point));
                                 }
@@ -2984,6 +3374,32 @@ impl App {
                         _ => {}
                     }
                 }
+                parser::Parsed::Domain(inner_kind, lo, hi) => match inner_kind.as_ref() {
+                    parser::Parsed::Polar(expr) => {
+                        if let Some((d, point)) =
+                            self.trace_param_series(inner, cx, cy, Some((*lo, *hi)), |th| {
+                                let r = parser::eval_var(expr, "theta", th);
+                                (r * th.cos(), r * th.sin())
+                            })
+                        {
+                            if best.is_none_or(|(_, bd, _)| d < bd) {
+                                best = Some((i, d, point));
+                            }
+                        }
+                    }
+                    parser::Parsed::Parametric(xe, ye) => {
+                        if let Some((d, point)) =
+                            self.trace_param_series(inner, cx, cy, Some((*lo, *hi)), |t| {
+                                (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t))
+                            })
+                        {
+                            if best.is_none_or(|(_, bd, _)| d < bd) {
+                                best = Some((i, d, point));
+                            }
+                        }
+                    }
+                    _ => {}
+                },
             }
         }
         match best {
@@ -3142,12 +3558,14 @@ impl App {
         inner: Rect,
         cx: f64,
         cy: f64,
+        range: Option<(f64, f64)>,
         mut point_at: impl FnMut(f64) -> (f64, f64),
     ) -> Option<(f64, (f64, f64))> {
         const TRACE_SAMPLES: usize = 240;
+        let (t_min, t_max) = range.unwrap_or((-PARAM_RANGE, PARAM_RANGE));
         let mut best: Option<(f64, (f64, f64))> = None;
         for s in 0..TRACE_SAMPLES {
-            let t = -PARAM_RANGE + 2.0 * PARAM_RANGE * (s as f64) / (TRACE_SAMPLES as f64);
+            let t = t_min + (t_max - t_min) * (s as f64) / (TRACE_SAMPLES as f64);
             let (px, py) = point_at(t);
             if !(px.is_finite() && py.is_finite()) || !self.viewport.on_screen(px, py) {
                 continue;
@@ -3260,6 +3678,7 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     if pushed {
         app.curves.pop();
     }
+    draw_cursor_readout(app, frame, layout.plot_inner);
     if app.table_visible {
         render_table(app, frame, layout.plot_inner);
     }
@@ -3270,6 +3689,38 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     if app.library_visible {
         render_library(app, frame);
     }
+}
+
+/// Live cursor readout: the world (x, y) under the mouse, bottom-right of
+/// the plot area, dim so it never competes with the curves. Shown even when
+/// the cursor is nowhere near a curve (the trace callout stays hidden) —
+/// instant coordinate feedback across the whole canvas.
+fn draw_cursor_readout(app: &App, frame: &mut Frame, inner: Rect) {
+    let Some((col, row)) = app.cursor_cell else {
+        return;
+    };
+    if col < inner.x
+        || col >= inner.x + inner.width
+        || row < inner.y
+        || row >= inner.y + inner.height
+    {
+        return;
+    }
+    let (wx, wy) = app
+        .viewport
+        .cell_to_world(inner, col - inner.x, row - inner.y);
+    let text = format!("({wx:.3}, {wy:.3})");
+    let width = text.chars().count() as u16;
+    let area = Rect::new(
+        inner.x + inner.width.saturating_sub(width + 1),
+        inner.y + inner.height.saturating_sub(1),
+        width,
+        1,
+    );
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().fg(DIM_TEXT)),
+        area,
+    );
 }
 
 /// Draw the resize-handle hint on the divider: the sidebar's right border
@@ -3386,6 +3837,10 @@ struct SidebarRow {
     /// Definition swatch: '\0' for curve rows, 'ƒ' for function defs,
     /// '=' for variable defs.
     defsw: char,
+    /// Definition rows carry their index into the def list (vars first,
+    /// then funcs — the iteration order of `sidebar_window`); curve rows
+    /// and the placeholder carry None.
+    def_idx: Option<usize>,
 }
 
 /// Build the sidebar rows and choose the first visible row so the selected
@@ -3404,6 +3859,7 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
             curve: usize::MAX,
             lines: vec![format!("{name} = {}", display_expr(rhs))],
             defsw: '=',
+            def_idx: Some(def_rows - 1),
         });
     }
     for (name, (param, rhs)) in app.user_funcs.iter() {
@@ -3412,6 +3868,7 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
             curve: usize::MAX,
             lines: vec![format!("{name}({param}) = {}", display_expr(rhs))],
             defsw: 'ƒ',
+            def_idx: Some(def_rows - 1),
         });
     }
     if n == 0 && def_rows == 0 {
@@ -3419,6 +3876,7 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
             curve: usize::MAX,
             lines: vec![" (no expressions yet)".to_string()],
             defsw: '\0',
+            def_idx: None,
         });
     }
     for (i, curve) in app.curves.iter().enumerate() {
@@ -3452,10 +3910,17 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
             }
         }
         // Part C: inline slider bars — one compact 9-char track per curve
-        // parameter over [-10, 10], so values read at a glance.
+        // parameter over its configured range (default [-10, 10]), so
+        // values read at a glance.
         for name in &curve.params {
             let val = *app.params.get(name).unwrap_or(&1.0);
-            let frac = ((val + 10.0) / 20.0).clamp(0.0, 1.0);
+            let (lo, hi, _) = app
+                .param_bounds
+                .get(name)
+                .copied()
+                .unwrap_or((-10.0, 10.0, 0.1));
+            let span = if hi > lo { hi - lo } else { 1.0 };
+            let frac = ((val - lo) / span).clamp(0.0, 1.0);
             let pos = (frac * 8.0).round() as usize;
             let track: String = (0..9).map(|k| if k == pos { '●' } else { '─' }).collect();
             let active = app.animation.is_some()
@@ -3468,6 +3933,7 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
             curve: i,
             lines,
             defsw: '\0',
+            def_idx: None,
         });
     }
     // Window in line space: show everything when it fits; otherwise keep the
@@ -3496,6 +3962,38 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
     (rows, start)
 }
 
+/// Live input line spans for inline sidebar editing: "❯ " prompt + text
+/// with a reverse-video caret cell (a filled block at end-of-line). Used
+/// by the edited curve's row and the "+ Add Expression" row so typing
+/// focus stays in the sidebar (Desmos-style) instead of jumping to the
+/// status input bar.
+fn inline_input_spans(
+    buffer: &str,
+    caret: usize,
+    avail: usize,
+    style: Style,
+) -> Vec<Span<'static>> {
+    let chars: Vec<char> = buffer.chars().collect();
+    let caret = caret.min(chars.len());
+    let head: String = chars[..caret].iter().collect();
+    let (at, rest): (String, String) = if caret < chars.len() {
+        (
+            chars[caret].to_string(),
+            chars[caret + 1..].iter().collect(),
+        )
+    } else {
+        (" ".to_string(), String::new())
+    };
+    let head_t = truncate_chars(&head, avail);
+    let head_len = head_t.chars().count();
+    let rest_t = truncate_chars(&rest, avail.saturating_sub(head_len + 1));
+    vec![
+        Span::styled(head_t, style),
+        Span::styled(at, style.add_modifier(Modifier::REVERSED)),
+        Span::styled(rest_t, style),
+    ]
+}
+
 /// Expressions panel (Desmos-style): rounded box with a titled border. Each
 /// expression is shown the way it would look on paper — fractions inline
 /// with parenthesized grouping, superscripts, ∑ ∏ ∫ symbols — colored with
@@ -3509,6 +4007,15 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     }
     let n = app.curves.len();
     let selected = app.selected.min(n.saturating_sub(1));
+    // Title counts definitions when the curve list is empty — "Expressions
+    // · 0" beside a stack of definitions looks broken, "Definitions · N"
+    // says exactly what the panel is showing.
+    let def_count = app.user_vars.len() + app.user_funcs.len();
+    let title = if n == 0 && def_count > 0 {
+        format!(" Definitions · {def_count} ")
+    } else {
+        format!(" Expressions · {n} ")
+    };
     // Inner geometry first: titles never change the bordered inner rect,
     // so the scroll indicators can be computed before the block renders.
     let inner = Block::bordered()
@@ -3521,7 +4028,7 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
                 .border_style(Style::default().fg(BORDER_COLOR))
                 .style(Style::default().bg(app.theme.sidebar()))
                 .title_top(
-                    Line::from(format!(" Expressions · {n} ")).style(
+                    Line::from(title.clone()).style(
                         Style::default()
                             .fg(LABEL_COLOR)
                             .add_modifier(Modifier::BOLD),
@@ -3554,7 +4061,7 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         .border_style(Style::default().fg(BORDER_COLOR))
         .style(Style::default().bg(app.theme.sidebar()))
         .title_top(
-            Line::from(format!(" Expressions · {n} ")).style(
+            Line::from(title).style(
                 Style::default()
                     .fg(LABEL_COLOR)
                     .add_modifier(Modifier::BOLD),
@@ -3582,6 +4089,9 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             break;
         }
         let is_sel = row.curve != usize::MAX && row.curve == selected;
+        // Definition rows carry their own focus (j/k) — same highlight.
+        let def_focused = row.def_idx.is_some() && row.def_idx == app.def_sel;
+        let is_sel = is_sel || def_focused;
         // Selection highlight: full-row bg when opaque; in transparent mode
         // select() is None and bold text carries the selection instead.
         let sel_bg = app.theme.select().unwrap_or(Color::Reset);
@@ -3617,7 +4127,17 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         if is_sel {
             text_style = text_style.add_modifier(Modifier::BOLD);
         }
-        for (li, text) in row.lines.iter().enumerate() {
+        // Inline editing: the edited curve's row shows the live input line
+        // with the caret instead of the committed expression, so typing
+        // focus stays in the sidebar (Desmos-style).
+        let inline_edit =
+            app.input_mode && app.editing == Some(row.curve) && row.curve != usize::MAX;
+        let lines_src: Vec<String> = if inline_edit {
+            vec![app.input_buffer.clone()]
+        } else {
+            row.lines.clone()
+        };
+        for (li, text) in lines_src.iter().enumerate() {
             if budget == 0 {
                 break;
             }
@@ -3648,6 +4168,20 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             } else {
                 text_style
             };
+            if li == 0 && inline_edit {
+                // Live input line: prompt + text with a reverse-video
+                // caret cell (focus stays in the sidebar).
+                let avail = max_w.saturating_sub(2);
+                let mut spans = vec![Span::styled(format!(" {swatch} "), swatch_style)];
+                spans.push(Span::styled("❯ ", text_style));
+                spans.extend(inline_input_spans(text, app.input_caret, avail, text_style));
+                if is_sel {
+                    let pad = inner.width.saturating_sub(5 + text.chars().count() as u16);
+                    spans.push(Span::styled(" ".repeat(pad as usize), base));
+                }
+                lines.push(Line::from(spans));
+                continue;
+            }
             let expr = truncate_chars(text, max_w);
             let expr_len = expr.chars().count() as u16;
             let mut spans = vec![
@@ -3662,15 +4196,31 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             lines.push(Line::from(spans));
         }
     }
-    let hint = if inner.width >= 22 {
-        " + Add Expression "
+    if app.input_mode && app.editing.is_none() {
+        // Inline add: the add row becomes the live input line, so new
+        // expressions get the same in-sidebar editing treatment.
+        let avail = usize::from(inner.width).saturating_sub(3);
+        let style = Style::default().fg(ACCENT_COLOR);
+        let mut spans = vec![Span::styled("   ", Style::default())];
+        spans.push(Span::styled("❯ ", style));
+        spans.extend(inline_input_spans(
+            &app.input_buffer,
+            app.input_caret,
+            avail,
+            style,
+        ));
+        lines.push(Line::from(spans));
     } else {
-        " + Add "
-    };
-    lines.push(Line::from(Span::styled(
-        truncate_chars(hint, usize::from(inner.width)),
-        Style::default().fg(DIM_TEXT),
-    )));
+        let hint = if inner.width >= 22 {
+            " + Add Expression "
+        } else {
+            " + Add "
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_chars(hint, usize::from(inner.width)),
+            Style::default().fg(DIM_TEXT),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -5164,7 +5714,7 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
         if curve.constant_value().is_some() {
             continue;
         }
-        let (kind, restriction) = curve_parts(&curve.kind);
+        let (kind, restriction, domain) = curve_parts(&curve.kind);
         match kind {
             parser::Parsed::Point(..) => {
                 if let Some((x, y)) = curve.as_point() {
@@ -5359,25 +5909,30 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                             _ => (x, y),
                         }
                     })),
-                    parser::Parsed::Polar(expr) => Box::new((0..=param_samples).map(|i| {
-                        let th =
-                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (param_samples as f64);
-                        let r = parser::eval_var(expr, "theta", th);
-                        let (x, y) = (r * th.cos(), r * th.sin());
-                        match restriction {
-                            Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
-                            _ => (x, y),
-                        }
-                    })),
-                    parser::Parsed::Parametric(xe, ye) => Box::new((0..=param_samples).map(|i| {
-                        let t =
-                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (param_samples as f64);
-                        let (x, y) = (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
-                        match restriction {
-                            Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
-                            _ => (x, y),
-                        }
-                    })),
+                    parser::Parsed::Polar(expr) => {
+                        let (t_min, t_max) = domain.unwrap_or((-PARAM_RANGE, PARAM_RANGE));
+                        Box::new((0..=param_samples).map(move |i| {
+                            let th = t_min + (t_max - t_min) * (i as f64) / (param_samples as f64);
+                            let r = parser::eval_var(expr, "theta", th);
+                            let (x, y) = (r * th.cos(), r * th.sin());
+                            match restriction {
+                                Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
+                                _ => (x, y),
+                            }
+                        }))
+                    }
+                    parser::Parsed::Parametric(xe, ye) => {
+                        let (t_min, t_max) = domain.unwrap_or((-PARAM_RANGE, PARAM_RANGE));
+                        Box::new((0..=param_samples).map(move |i| {
+                            let t = t_min + (t_max - t_min) * (i as f64) / (param_samples as f64);
+                            let (x, y) =
+                                (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
+                            match restriction {
+                                Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
+                                _ => (x, y),
+                            }
+                        }))
+                    }
                     parser::Parsed::Point(..)
                     | parser::Parsed::PointList(..)
                     | parser::Parsed::Implicit(..)
@@ -5385,7 +5940,9 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
                     | parser::Parsed::List(..)
                     | parser::Parsed::Regression(..)
                     | parser::Parsed::Surface(..) => unreachable!("handled above"),
-                    parser::Parsed::Constrained(..) => unreachable!("unwrapped by curve_parts"),
+                    parser::Parsed::Constrained(..) | parser::Parsed::Domain(..) => {
+                        unreachable!("unwrapped by curve_parts")
+                    }
                 };
                 rasterize_series(buf, inner, vp, curve.color, points);
                 // `x != c` restrictions mark removable holes with an open
@@ -5436,10 +5993,23 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
 }
 
 /// Split a [`parser::Parsed`] into its inner form and trailing restriction.
-fn curve_parts(kind: &parser::Parsed) -> (&parser::Parsed, Option<&parser::Constraint>) {
+fn curve_parts(
+    kind: &parser::Parsed,
+) -> (
+    &parser::Parsed,
+    Option<&parser::Constraint>,
+    Option<(f64, f64)>,
+) {
     match kind {
-        parser::Parsed::Constrained(inner, restriction) => (inner.as_ref(), Some(restriction)),
-        other => (other, None),
+        parser::Parsed::Constrained(inner, restriction) => {
+            let (k, _, d) = curve_parts(inner);
+            (k, Some(restriction), d)
+        }
+        parser::Parsed::Domain(inner, lo, hi) => {
+            let (k, r, _) = curve_parts(inner);
+            (k, r, Some((*lo, *hi)))
+        }
+        other => (other, None, None),
     }
 }
 
@@ -5750,7 +6320,7 @@ fn shade_inequality_regions(buf: &mut Buffer, inner: Rect, app: &App) {
         .iter()
         .filter(|c| c.visible)
         .filter_map(|curve| {
-            let (kind, restriction) = curve_parts(&curve.kind);
+            let (kind, restriction, _domain) = curve_parts(&curve.kind);
             match kind {
                 parser::Parsed::Inequality(lhs, op, rhs) if !matches!(op, parser::CmpOp::Ne) => {
                     Some((lhs, *op, rhs, curve.color, restriction))
@@ -6340,26 +6910,37 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
         return;
     }
 
-    // Header: x + one colored column per curve.
+    // Header: x + one colored column per curve. The active column (Tab
+    // cycles it) renders bold.
+    let active_col = app.table_col % (cols.len() + 1);
     let mut spans = vec![Span::styled(
         format!("{:>w$}", "x", w = X_W as usize),
-        Style::default().fg(DIM_TEXT),
+        if active_col == 0 {
+            Style::default().fg(DIM_TEXT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DIM_TEXT)
+        },
     )];
-    for c in &cols {
+    for (ci, c) in cols.iter().enumerate() {
         let label = truncate_chars(&display_expr(&c.input), COL_W as usize);
+        let mut style = Style::default().fg(c.color);
+        if active_col == ci + 1 {
+            style = style.add_modifier(Modifier::BOLD);
+        }
         spans.push(Span::styled(
             format!(" {:>w$}", label, w = COL_W as usize),
-            Style::default().fg(c.color),
+            style,
         ));
     }
     let mut lines = vec![Line::from(spans)];
 
-    // Rows: x steps by the grid step aligned to the grid, so zoomed-in
-    // views show fractional rows instead of a single integer; the loop is
-    // bounded by the panel height, so the table re-frames automatically
-    // when the viewport moves. Values within float noise of zero snap to 0.
+    // Rows: x steps by the custom step when set, else the grid step
+    // aligned to the grid, so zoomed-in views show fractional rows instead
+    // of a single integer; the loop is bounded by the panel height, so the
+    // table re-frames automatically when the viewport moves. Values within
+    // float noise of zero snap to 0.
     let vp = &app.viewport;
-    let step = grid_step(vp.x_span());
+    let step = app.table_step.unwrap_or_else(|| grid_step(vp.x_span()));
     let mut x = (vp.x_min / step).ceil() * step;
     for _ in 1..inner.height {
         // Snap values within float noise of zero.
@@ -6369,7 +6950,7 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
             fmt_num(x_disp),
             w = X_W as usize
         ))];
-        for c in &cols {
+        for (ci, c) in cols.iter().enumerate() {
             let cell = if c.constant_value().is_some() {
                 // Constants are not functions of x — same "-" as polar /
                 // parametric columns.
@@ -6380,7 +6961,14 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
                     None => "-".to_string(),
                 }
             };
-            row.push(Span::raw(format!(" {:>w$}", cell, w = COL_W as usize)));
+            let mut cell_style = Style::default();
+            if active_col == ci + 1 {
+                cell_style = cell_style.add_modifier(Modifier::BOLD);
+            }
+            row.push(Span::styled(
+                format!(" {:>w$}", cell, w = COL_W as usize),
+                cell_style,
+            ));
         }
         lines.push(Line::from(row));
         x += step;
@@ -6424,6 +7012,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ("calculus", "sum(k=1..10, k^2)"),
     ("sliders", "y=ax^2"),
     ("sliders", "a*sin(b*x)"),
+    ("sliders", "a = 2 [0, 6.283, 0.1]"),
     ("definitions", "f(x) = x^2"),
     ("definitions", "alpha = pi/2"),
 ];
@@ -6565,7 +7154,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  y = f(x):  x^2, sin(x), 1/(x-2)"),
         item("  point (a, b):  (2, 3), (pi, e)"),
         item("  polar r = f(theta):  r=cos(2theta)"),
-        item("  parametric:  (cos(t), sin(t))"),
+        item("  parametric:  (cos(t), sin(t)) · [0, 2pi] sets domain"),
         item("  surface z = f(x, y):  z=x^2+y^2 → isometric wireframe"),
         item("  implicit:  x^2+y^2=1  ·  y>x^2 shades"),
         item("  restrict:  x^2 {x>=0}  ·  piecewise {x<0:-x, x}"),
@@ -6575,8 +7164,8 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  2^3^2 = 2^(3^2)  (^ right-assoc)"),
         Line::from(""),
         section(" Definitions"),
-        item("  a = 3  ·  g(x) = x^2  — reusable everywhere"),
-        item("  curves re-resolve live when a definition changes"),
+        item("  a = 3 · g(x) = x^2 · re-resolves live on change"),
+        item("  a = 2 [0, 10, .5] → bounded slider (step nudge)"),
         Line::from(""),
         section(" Calculus"),
         item("  sum(k=1..100, k)  int(sin(x), x, 0, pi)"),
@@ -6587,7 +7176,7 @@ fn render_help(app: &App, frame: &mut Frame) {
         section(" Analysis"),
         item("  [1, 2, 7]   data list · y~<model> fits the list"),
         item("  y=ax^2      single letters are sliders"),
-        item("  [ ] adjust ±0.1 · a animate · , . switch parameter"),
+        item("  [ ] nudge by step · a animate · , . switch param"),
         item("  t value table (right panel)"),
         item("  ◇ root · ◆ intersection · ▴/▼ extrema (auto-marked)"),
         Line::from(""),
@@ -6642,7 +7231,7 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
     }
     let pal = palette(app.palette_idx);
     let mut out = String::new();
-    out.push_str("graphrat-session 2\n");
+    out.push_str("graphrat-session 3\n");
     out.push_str(&format!(
         "viewport {} {} {} {}\n",
         app.viewport.x_min, app.viewport.x_max, app.viewport.y_min, app.viewport.y_max
@@ -6653,6 +7242,12 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
     params.sort_by_key(|(name, _)| *name);
     for (name, value) in params {
         out.push_str(&format!("param {name} {value}\n"));
+    }
+    // Custom slider ranges (v3).
+    let mut bounds: Vec<_> = app.param_bounds.iter().collect();
+    bounds.sort_by_key(|(name, _)| *name);
+    for (name, (lo, hi, step)) in bounds {
+        out.push_str(&format!("pbound {name} {lo} {hi} {step}\n"));
     }
     // User definitions (v2): variables first, then functions, name-sorted.
     let mut var_defs: Vec<_> = app.user_vars.iter().collect();
@@ -6687,6 +7282,7 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     let mut palette_idx = 0usize;
     let mut equal_aspect = false;
     let mut params: Vec<(String, f64)> = Vec::new();
+    let mut param_bounds: Vec<(String, (f64, f64, f64))> = Vec::new();
     let mut curves: Vec<(bool, usize, String)> = Vec::new();
     let mut user_vars: Vec<(String, String)> = Vec::new();
     let mut user_funcs: Vec<(String, (String, String))> = Vec::new();
@@ -6701,8 +7297,9 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
         match f.next().unwrap_or_default() {
             "graphrat-session" => {
                 // v1: no user definitions. v2: adds `def` directives.
+                // v3: adds `pbound` (custom slider ranges).
                 let v = f.next().unwrap_or_default();
-                if v != "1" && v != "2" {
+                if v != "1" && v != "2" && v != "3" {
                     return Err(bad("unsupported session version"));
                 }
             }
@@ -6744,6 +7341,15 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
                     .and_then(|v| v.parse().ok())
                     .ok_or_else(|| bad("param value"))?;
                 params.push((name, value));
+            }
+            "pbound" => {
+                let name = f.next().ok_or_else(|| bad("pbound name"))?.to_string();
+                let nums: Result<Vec<f64>, _> = f.by_ref().take(3).map(str::parse).collect();
+                let nums = nums.map_err(|e| bad(&format!("pbound: {e}")))?;
+                if nums.len() < 3 {
+                    return Err(bad("pbound needs 3 numbers"));
+                }
+                param_bounds.push((name, (nums[0], nums[1], nums[2])));
             }
             "def" => {
                 // "def v <name> <rhs...>" or "def f <name> <param> <rhs...>"
@@ -6827,8 +7433,12 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     app.params.clear();
     app.user_vars.clear();
     app.user_funcs.clear();
+    app.param_bounds.clear();
     for (name, value) in params {
         app.params.insert(name, value);
+    }
+    for (name, b) in param_bounds {
+        app.param_bounds.insert(name, b);
     }
     for (name, rhs) in user_vars {
         app.user_vars.insert(name, rhs);
@@ -6934,7 +7544,7 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
         if curve.constant_value().is_some() {
             continue;
         }
-        let (kind, restriction) = curve_parts(&curve.kind);
+        let (kind, restriction, domain) = curve_parts(&curve.kind);
         match kind {
             parser::Parsed::Point(..) => {
                 if let Some((x, y)) = curve.as_point() {
@@ -6997,10 +7607,10 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                 scene.runs.push((curve.color, pts));
             }
             parser::Parsed::Polar(expr) => {
+                let (t_min, t_max) = domain.unwrap_or((-PARAM_RANGE, PARAM_RANGE));
                 let pts: Vec<(f64, f64)> = (0..=PARAM_SAMPLES)
                     .map(|i| {
-                        let th =
-                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                        let th = t_min + (t_max - t_min) * (i as f64) / (PARAM_SAMPLES as f64);
                         let r = parser::eval_var(expr, "theta", th);
                         let (x, y) = (r * th.cos(), r * th.sin());
                         match restriction {
@@ -7012,10 +7622,10 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                 scene.runs.push((curve.color, pts));
             }
             parser::Parsed::Parametric(xe, ye) => {
+                let (t_min, t_max) = domain.unwrap_or((-PARAM_RANGE, PARAM_RANGE));
                 let pts: Vec<(f64, f64)> = (0..=PARAM_SAMPLES)
                     .map(|i| {
-                        let t =
-                            -PARAM_RANGE + 2.0 * PARAM_RANGE * (i as f64) / (PARAM_SAMPLES as f64);
+                        let t = t_min + (t_max - t_min) * (i as f64) / (PARAM_SAMPLES as f64);
                         let (x, y) = (parser::eval_var(xe, "t", t), parser::eval_var(ye, "t", t));
                         match restriction {
                             Some(c) if !c.holds(x, y) => (f64::NAN, f64::NAN),
@@ -7109,7 +7719,7 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                     }
                 }
             }
-            parser::Parsed::Constrained(..) => {}
+            parser::Parsed::Constrained(..) | parser::Parsed::Domain(..) => {}
         }
     }
     // Analysis markers — same rules as draw_analysis_markers (explicit curves
@@ -7515,10 +8125,24 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
             }
         }
     }
-    // Legend: curve swatches with input text, top right.
+    // Legend: curve swatches with input text, top right. Each entry rides
+    // an opaque background pill so curves and tick labels underneath never
+    // bleed through, and entries that would overflow a short canvas are
+    // dropped instead of running off the bottom edge.
+    let bg_hex = format!("#{:02x}{:02x}{:02x}", bg.0, bg.1, bg.2);
+    let max_entries = (((h as f64 - 16.0) / 18.0).floor() as usize).max(1);
     let mut ly = 24.0;
-    for curve in app.curves.iter().filter(|c| c.visible) {
+    for curve in app.curves.iter().filter(|c| c.visible).take(max_entries) {
         let hex = hex_str(curve.color);
+        // Pill: 4 px left pad before the swatch, 6 px right pad past the
+        // text (monospace 13 px ≈ 7.2 px/char).
+        let text_w = curve.input.chars().count() as f64 * 7.2 + 8.0;
+        out.push_str(&format!(
+            "<rect x=\"{:.0}\" y=\"{:.0}\" width=\"{:.0}\" height=\"17\" rx=\"4\" fill=\"{bg_hex}\"/>\n",
+            w as f64 - 254.0,
+            ly - 12.5,
+            42.0 + text_w
+        ));
         out.push_str(&format!(
             "<line x1=\"{}\" y1=\"{ly:.0}\" x2=\"{}\" y2=\"{ly:.0}\" stroke=\"#{hex}\" stroke-width=\"3\"/>\n",
             w as f64 - 250.0,
@@ -7699,7 +8323,10 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
         }
         gy += step_y;
     }
-    // Shaded regions: 2 px cells blended 25% toward the curve color.
+    // Shaded regions: 4 px cells blended 25% toward the curve color. The
+    // 4 px sampling step quarters the eval2 count (~60k samples per
+    // inequality on a 1200×800 canvas instead of ~240k) while the 25%
+    // blend keeps the blocky shading visually clean.
     let shade = |c: (u8, u8, u8)| -> (u8, u8, u8) {
         (
             ((u16::from(bg.0) * 3 + u16::from(c.0)) / 4) as u8,
@@ -7717,20 +8344,21 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
         while py < h as i64 {
             let mut px = 0i64;
             while px < w as i64 {
-                // Pixel -> plot space -> world (see export_svg): on log
-                // axes the inequality is tested against the world value.
-                let px_plot = vp.x_min + (px as f64 + 1.0) / (w as f64) * vp.x_span();
-                let py_plot = vp.y_max - (py as f64 + 1.0) / (h as f64) * vp.y_span();
+                // Cell-center sample: pixel -> plot space -> world (see
+                // export_svg): on log axes the inequality is tested against
+                // the world value.
+                let px_plot = vp.x_min + (px as f64 + 2.0) / (w as f64) * vp.x_span();
+                let py_plot = vp.y_max - (py as f64 + 2.0) / (h as f64) * vp.y_span();
                 let wx = vp.plot_to_world_x(px_plot);
                 let wy = vp.plot_to_world_y(py_plot);
                 if op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy))
                     && restriction.as_ref().is_none_or(|c| c.holds(wx, wy))
                 {
-                    png_block(&mut img, px, py, 2, 2, rgb);
+                    png_block(&mut img, px, py, 4, 4, rgb);
                 }
-                px += 2;
+                px += 4;
             }
-            py += 2;
+            py += 4;
         }
     }
     // Curve runs: split into finite runs first (non-finite samples and
@@ -10809,6 +11437,396 @@ unknown = 42
         assert!(!none.move_selected(true));
     }
 
+    /// The live cursor readout tracks the hovered plot cell and shows the
+    /// world (x, y) in the plot corner — even far from any curve — and
+    /// hides when the cursor leaves the plot area.
+    #[test]
+    fn cursor_readout_tracks_mouse_in_plot() {
+        let mut app = App::default(); // sin(x)
+        let _buf = render_to_buffer(&mut app, 100, 24); // sets last_area
+        let inner = compute_layout(Rect::new(0, 0, 100, 24)).plot_inner;
+        // Hover a point away from the curve: x = 5 is far from sin(x)'s
+        // trace snap range for most y values.
+        let col = inner.x + app.viewport.world_to_cell_x(inner, 5.0);
+        let row = inner.y + inner.height / 4;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.cursor_cell, Some((col, row)), "hover sets the cell");
+        let (wx, wy) = app
+            .viewport
+            .cell_to_world(inner, col - inner.x, row - inner.y);
+        let expected = format!("({wx:.3}, {wy:.3})");
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(
+            text.contains(&expected),
+            "readout shows the hovered world coords, want {expected}"
+        );
+        // Leaving the plot area (sidebar) hides the readout.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 1,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.cursor_cell, None, "outside the plot clears the cell");
+        let buf = render_to_buffer(&mut app, 100, 24);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(!text.contains(&expected), "readout gone off-plot");
+    }
+
+    #[test]
+    fn sidebar_shows_inline_edit_line_with_caret() {
+        let mut app = App::default(); // sin(x) in slot 0
+        app.handle_key(key(KeyCode::Char('e'))); // edit the selected curve
+        assert_eq!(app.editing, Some(0));
+        app.input_caret = 3; // mid-buffer caret
+        let buf = render_to_buffer(&mut app, 100, 24);
+        // Scan the sidebar only — the status bar also shows the buffer.
+        let sidebar = compute_layout(Rect::new(0, 0, 100, 24)).sidebar;
+        let mut found_prompt = false;
+        let mut caret_ok = false;
+        for row in sidebar.y..sidebar.y + sidebar.height {
+            for col in sidebar.x..sidebar.x + sidebar.width {
+                if buf[(col, row)].symbol() == "❯" {
+                    found_prompt = true;
+                    // Layout: "❯ " + head(3 chars) + caret cell.
+                    let caret_cell = &buf[(col + 5, row)];
+                    caret_ok = caret_cell.symbol() == "("
+                        && caret_cell.modifier.contains(Modifier::REVERSED);
+                }
+            }
+        }
+        assert!(found_prompt, "inline prompt renders in the sidebar");
+        assert!(
+            caret_ok,
+            "caret cell is the reverse-video char under the caret"
+        );
+
+        // Adding (editing == None): the add row becomes the live line and
+        // the static hint disappears.
+        let mut app2 = App::empty();
+        app2.input_mode = true;
+        app2.input_buffer = "x^2".to_string();
+        app2.input_caret = 1;
+        let buf2 = render_to_buffer(&mut app2, 100, 24);
+        let sidebar2 = compute_layout(Rect::new(0, 0, 100, 24)).sidebar;
+        let mut text2 = String::new();
+        for row in sidebar2.y..sidebar2.y + sidebar2.height {
+            for col in sidebar2.x..sidebar2.x + sidebar2.width {
+                text2.push_str(buf2[(col, row)].symbol());
+            }
+        }
+        assert!(text2.contains('❯'), "add row shows the live prompt");
+        assert!(
+            !text2.contains("Add Expression"),
+            "static hint replaced by the live line"
+        );
+    }
+
+    #[test]
+    fn table_step_and_column_cycle() {
+        let mut app = App::default(); // sin(x)
+        app.add_expression("x^2").expect("add");
+        app.table_visible = true;
+
+        // [ / ] resize the table step while the table is open (instead of
+        // nudging sliders).
+        app.adjust_table_step(true);
+        let doubled = app.table_step.expect("step set");
+        app.handle_key(key(KeyCode::Char(']')));
+        let quadrupled = app.table_step.expect("step");
+        assert!(quadrupled > doubled, "] doubles the step");
+        app.handle_key(key(KeyCode::Char('[')));
+        assert!(
+            (app.table_step.expect("step") - doubled).abs() < 1e-12,
+            "[ halves it back to the seeded step"
+        );
+        assert!(
+            app.status_note
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("table step"),
+            "status confirms the step"
+        );
+
+        // Tab cycles the active column: x, curve 1, curve 2, wrap.
+        let n = app.table_visible_columns();
+        assert_eq!(n, 3);
+        app.table_col = 0;
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.table_col, 1);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.table_col, 2);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.table_col, 0, "wraps to the x column");
+
+        // With the table closed, Tab selects curves again (unchanged).
+        app.table_visible = false;
+        let before = app.selected;
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.selected, (before + 1) % app.curves.len());
+    }
+
+    #[test]
+    fn table_step_override_shapes_rows() {
+        // sin(x) is the default curve set.
+        let mut app = App {
+            table_visible: true,
+            ..App::default()
+        };
+        app.table_step = Some(2.5);
+        let buf = render_to_buffer(&mut app, 100, 24);
+        // The x-label field: panel right-anchored in the plot, x column
+        // right-aligned in X_W = 9 cells at the panel's inner left edge.
+        let plot = app.layout().plot_inner;
+        let panel_w = 9 + (11 + 1) + 4;
+        let field_x = plot.x + plot.width - panel_w + 1;
+        let mut xs: Vec<f64> = Vec::new();
+        for row in 0..24 {
+            let token: String = (field_x..field_x + 9)
+                .map(|col| buf[(col, row)].symbol())
+                .collect();
+            if let Ok(v) = token.trim().parse::<f64>() {
+                xs.push(v);
+            }
+        }
+        assert!(xs.len() >= 4, "table rows rendered: {xs:?}");
+        // Consecutive rows differ by exactly the custom step.
+        for pair in xs.windows(2) {
+            let d = (pair[1] - pair[0]).abs();
+            assert!((d - 2.5).abs() < 1e-9, "row step is 2.5, got {d}");
+        }
+    }
+
+    #[test]
+    fn definition_rows_focus_delete_and_edit() {
+        let mut app = App::empty();
+        app.add_expression("a = 3").expect("var def");
+        app.add_expression("g(x) = x^2").expect("func def");
+        assert_eq!(app.def_sel, None);
+
+        // j focuses the first def (a), j again the second (g), k wraps.
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.def_sel, Some(0));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.def_sel, Some(1));
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.def_sel, Some(0));
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.def_sel, Some(1), "k wraps to the last def");
+
+        // d removes the focused definition (g), undoable.
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(!app.user_funcs.contains_key("g"));
+        assert_eq!(app.user_vars.len(), 1, "the other def stays");
+        assert_eq!(app.def_sel, None, "focus clears after removal");
+        assert_eq!(
+            app.status_note.as_deref(),
+            Some("removed definition g"),
+            "status confirms the removal"
+        );
+        app.handle_key(key(KeyCode::Char('u')));
+        assert!(app.user_funcs.contains_key("g"), "undo restores the def");
+
+        // e loads the focused def into the input bar for editing.
+        app.handle_key(key(KeyCode::Char('j'))); // focus a
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.input_mode, "input bar opens");
+        assert_eq!(app.input_buffer, "a = 3");
+        assert_eq!(app.def_sel, None, "focus leaves with the editor");
+        // Redefining through the input bar replaces the definition.
+        app.input_buffer = "a = 7".to_string();
+        app.input_caret = app.input_buffer.chars().count();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.user_vars.get("a").map(String::as_str), Some("7"));
+
+        // Leave input mode (Enter keeps it open for rapid entry), then
+        // Esc clears the def focus before quitting.
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.def_sel, Some(0));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.def_sel, None);
+    }
+
+    #[test]
+    fn definition_delete_falls_back_to_slider() {
+        let mut app = App::empty();
+        app.add_expression("a = 2").expect("def");
+        app.add_expression("y = a*x").expect("curve");
+        // The curve references a; removing the def turns `a` into a slider
+        // parameter on refresh — an undefined name becomes free, Desmos
+        // parity — instead of breaking the curve.
+        assert!(app.delete_definition(0));
+        assert!(app.user_vars.is_empty());
+        assert!(
+            app.curves[0].params.contains(&"a".to_string()),
+            "referenced name falls back to a slider parameter"
+        );
+    }
+
+    #[test]
+    fn sidebar_click_focuses_definition_row() {
+        let mut app = App::empty();
+        app.add_expression("a = 3").expect("def");
+        app.add_expression("x").expect("curve");
+        let _buf = render_to_buffer(&mut app, 100, 24); // sets last_area
+        let sidebar = compute_layout(Rect::new(0, 0, 100, 24)).sidebar;
+        // First inner row is the def row; the placeholder/curve rows below.
+        let hit = app.sidebar_hit(sidebar.x + 3, sidebar.y + 1);
+        assert!(
+            matches!(hit, Some(SidebarHit::Def(0))),
+            "def row click focuses it, got {hit:?}"
+        );
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sidebar.x + 3,
+            row: sidebar.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.def_sel, Some(0), "click sets the focus");
+    }
+
+    #[test]
+    fn domain_curve_parses_and_traces() {
+        let mut app = App::empty();
+        app.add_expression("(cos(t), sin(t)) [0, 2pi]")
+            .expect("add");
+        // The parsed kind carries the explicit domain bounds.
+        let parser::Parsed::Domain(inner, lo, hi) = &app.curves[0].kind else {
+            panic!("expected Domain kind, got {:?}", app.curves[0].kind);
+        };
+        assert!(matches!(inner.as_ref(), parser::Parsed::Parametric(_, _)));
+        assert_eq!(*lo, 0.0);
+        assert!((*hi - std::f64::consts::TAU).abs() < 1e-12, "{hi}");
+        // point_at evaluates the inner form at a parameter value.
+        let (x, y) = app.curves[0].point_at(0.0).expect("point at t=0");
+        assert!((x - 1.0).abs() < 1e-12 && y.abs() < 1e-12, "({x}, {y})");
+        let (x, y) = app.curves[0]
+            .point_at(std::f64::consts::FRAC_PI_2)
+            .expect("point at t=pi/2");
+        assert!(x.abs() < 1e-12 && (y - 1.0).abs() < 1e-12, "({x}, {y})");
+    }
+
+    #[test]
+    fn bounded_slider_param_definition() {
+        let mut app = App::empty();
+        // `a = 2 [0, 6.283, 0.1]` seeds a bounded slider, not a constant
+        // definition: the name stays a free parameter.
+        let input = format!("a = 2 [0, {}, 0.1]", std::f64::consts::TAU);
+        app.add_expression(&input).expect("add");
+        assert_eq!(app.params.get("a"), Some(&2.0));
+        assert_eq!(
+            app.param_bounds.get("a"),
+            Some(&(0.0, std::f64::consts::TAU, 0.1))
+        );
+        assert!(!app.user_vars.contains_key("a"));
+        // A curve using `a` keeps it as a slider parameter.
+        app.add_expression("sin(a x)").expect("add");
+        assert!(app.curves[0].params.contains(&"a".to_string()));
+        // `]`-style nudges move by the configured step.
+        let d = app.active_step();
+        assert_eq!(d, 0.1);
+        app.nudge_param(d);
+        assert_eq!(app.params.get("a"), Some(&2.1));
+    }
+
+    #[test]
+    fn bounded_slider_step_and_clamp() {
+        let mut app = App::empty();
+        app.add_expression("a = 1 [0, 2, 0.5]").expect("add");
+        app.add_expression("a x").expect("add");
+        assert_eq!(app.active_step(), 0.5);
+        app.nudge_param(app.active_step());
+        assert_eq!(app.params.get("a"), Some(&1.5));
+        app.nudge_param(app.active_step());
+        assert_eq!(app.params.get("a"), Some(&2.0));
+        // Clamped at the max — repeated nudges stay put.
+        app.nudge_param(app.active_step());
+        assert_eq!(app.params.get("a"), Some(&2.0));
+        // The animation ping-pongs within the custom bounds.
+        app.toggle_animation();
+        for _ in 0..40 {
+            app.advance_animation();
+            let v = *app.params.get("a").unwrap();
+            assert!((0.0..=2.0).contains(&v), "{v} out of bounds");
+        }
+    }
+
+    #[test]
+    fn bounded_slider_errors_and_transitions() {
+        let mut app = App::empty();
+        // Non-constant seed.
+        let err = app.add_expression("a = x [0, 10, 0.1]").unwrap_err();
+        assert!(err.contains("constant"), "{err}");
+        // min > max and non-positive step: suffix unrecognized, so the
+        // body fails to parse as an expression.
+        assert!(app.add_expression("a = 2 [10, 0, 0.1]").is_err());
+        assert!(app.add_expression("a = 2 [0, 10, 0]").is_err());
+        // A plain definition after a bounded one clears the bounds.
+        app.add_expression("a = 2 [0, 10, 0.5]").expect("add");
+        app.add_expression("a = 5").expect("add");
+        assert!(!app.param_bounds.contains_key("a"));
+        assert_eq!(app.user_vars.get("a"), Some(&"5".to_string()));
+        // Undo of the plain definition restores the bounded slider.
+        app.undo();
+        assert_eq!(app.param_bounds.get("a"), Some(&(0.0, 10.0, 0.5)));
+        assert!(!app.user_vars.contains_key("a"));
+    }
+
+    #[test]
+    fn session_roundtrip_param_bounds() {
+        let dir = TmpDir::new("pbound");
+        let path = dir.0.join("session.gr");
+        let mut app = App::empty();
+        let input = format!("a = 2 [0, {}, 0.1]", std::f64::consts::TAU);
+        app.add_expression(&input).expect("add");
+        app.add_expression("sin(a x)").expect("add");
+        save_session(&app, &path).unwrap();
+        let mut app2 = App::empty();
+        load_session(&mut app2, &path).unwrap();
+        assert_eq!(
+            app2.param_bounds.get("a"),
+            Some(&(0.0, std::f64::consts::TAU, 0.1))
+        );
+        assert_eq!(app2.params.get("a"), Some(&2.0));
+        assert!(app2.curves[0].params.contains(&"a".to_string()));
+    }
+
+    #[test]
+    fn shift_d_duplicates_selected_curve() {
+        let mut app = App::empty();
+        app.add_expression("sin(x)").expect("add");
+        app.add_expression("x^2").expect("add");
+        app.selected = 0;
+
+        // Shift+D clones the selected curve into the slot right after it.
+        app.handle_key(key(KeyCode::Char('D')));
+        assert_eq!(app.curves.len(), 3);
+        assert_eq!(app.curves[1].input, "sin(x)");
+        assert_ne!(
+            app.curves[1].color, app.curves[0].color,
+            "copy gets a fresh palette color"
+        );
+        assert_eq!(app.selected, 1, "selection follows the copy");
+        assert_eq!(app.status_note.as_deref(), Some("duplicated curve"));
+        assert_eq!(app.curves[2].input, "x^2", "rest of the list shifts down");
+
+        // Undo removes the copy and restores the selection.
+        app.handle_key(key(KeyCode::Char('u')));
+        assert_eq!(app.curves.len(), 2);
+        assert_eq!(app.curves[1].input, "x^2");
+
+        // Empty list: nothing to duplicate, no panic.
+        let mut none = App::empty();
+        assert!(!none.duplicate_selected());
+    }
+
     #[test]
     fn delete_key_removes_selected_curve() {
         let mut app = App::empty();
@@ -11001,6 +12019,78 @@ unknown = 42
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Every legend entry rides an opaque background pill (canvas color)
+    /// drawn under the swatch and text, so curves and tick labels below
+    /// never bleed through the legend.
+    #[test]
+    fn export_svg_legend_uses_background_pill() {
+        let dir = std::env::temp_dir().join(format!("graphrat-legend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("legend.svg");
+        let mut app = App::empty();
+        app.add_expression("x^2").expect("add");
+        app.add_expression("sin(x)").expect("add");
+        export_svg(&app, &path).expect("svg export");
+        let svg = std::fs::read_to_string(&path).expect("read svg");
+        // rx="4" appears only on legend pills (background/curve rects are
+        // square): one pill per legend entry.
+        assert_eq!(svg.matches("rx=\"4\"").count(), 2, "one pill per entry");
+        // The first pill is immediately followed by its swatch line —
+        // opaque underlay, ink on top. (Axis lines elsewhere in the SVG
+        // also use <line, so only look after the pill.)
+        let pill_at = svg.find("rx=\"4\"").expect("pill rect");
+        let after_pill = &svg[pill_at..];
+        let swatch = after_pill.find("<line ").expect("swatch line");
+        assert!(swatch < 300, "swatch follows its pill");
+        // Pill fill is the theme canvas color.
+        let (br, bgc, bb) = match app.theme.canvas() {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => (17, 17, 27),
+        };
+        let pill = svg[pill_at..].find("/>").expect("pill end");
+        let pill_tag = &svg[pill_at..pill_at + pill + 2];
+        assert!(
+            pill_tag.contains(&format!("{br:02x}{bgc:02x}{bb:02x}")),
+            "pill uses the canvas background color"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Inequality shading samples on a 4 px grid: the shaded region stays
+    /// substantial (the 25% blend hides the coarser step) while eval2 runs
+    /// a quarter as often as the old 2 px step.
+    #[test]
+    fn export_png_shading_uses_4px_cells() {
+        let dir = std::env::temp_dir().join(format!("graphrat-pngshade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("shade.png");
+        let mut app = App::empty();
+        app.add_expression("y < x").expect("add");
+        app.last_area = Rect::new(0, 0, 1200, 800);
+        let (w, h) = export_png(&app, &path).expect("png export");
+        let img = image::open(&path).expect("decode png").to_rgb8();
+        // The 25%-blended curve color over the canvas bg: count exact hits.
+        let pal = palette(app.palette_idx);
+        let (cr, cg, cb) = color_hex(pal[0]);
+        let bgc = match app.theme.canvas() {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => (17, 17, 27),
+        };
+        let target = image::Rgb([
+            ((u16::from(bgc.0) * 3 + u16::from(cr)) / 4) as u8,
+            ((u16::from(bgc.1) * 3 + u16::from(cg)) / 4) as u8,
+            ((u16::from(bgc.2) * 3 + u16::from(cb)) / 4) as u8,
+        ]);
+        let hits = img.pixels().filter(|p| **p == target).count() as u64;
+        // y < x shades roughly half the canvas; the 4 px cells keep every
+        // shaded pixel on-grid, so hits stay near half — never near zero,
+        // never swallowing the whole canvas.
+        let half = (u64::from(w) * u64::from(h)) / 2;
+        assert!(hits > half / 4, "shaded region rasterized, got {hits}");
+        assert!(hits < half, "shading does not swallow the whole canvas");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// On a log axis the viewport's y bounds are exponents, so the shaded
     /// inequality must be tested against world values: `y > 10` over
     /// exponents [0, 2] (world [1, 100]) shades only the top half of the
@@ -11063,7 +12153,7 @@ unknown = 42
     #[test]
     fn detect_definition_forms() {
         match detect_definition("a = 3") {
-            Some(Definition::Var { name, rhs }) => {
+            Some(Definition::Var { name, rhs, .. }) => {
                 assert_eq!(name, "a");
                 assert_eq!(rhs, "3");
             }
@@ -11198,13 +12288,15 @@ unknown = 42
         let path = dir.join("session.txt");
         let mut app = App::empty();
         app.add_expression("a = 3").unwrap();
+        app.add_expression("b = 1 [0, 4, 0.5]").unwrap();
         app.add_expression("g(x) = x^2").unwrap();
         app.add_expression("y = a*g(x)").unwrap();
         save_session(&app, &path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("graphrat-session 2"));
+        assert!(text.contains("graphrat-session 3"));
         assert!(text.contains("def v a 3"));
         assert!(text.contains("def f g x x^2"));
+        assert!(text.contains("pbound b 0 4 0.5"));
         let mut app2 = App::empty();
         load_session(&mut app2, &path).unwrap();
         assert_eq!(app2.user_vars.get("a").map(String::as_str), Some("3"));
@@ -11592,6 +12684,27 @@ unknown = 42
         app.handle_key(key(KeyCode::Char('h')));
         assert!(!app.help_visible);
         assert_eq!(app.help_scroll, 0);
+    }
+
+    /// With no curves but active definitions, the sidebar title says
+    /// "Definitions · N" instead of the odd "Expressions · 0".
+    #[test]
+    fn sidebar_title_switches_to_definitions() {
+        let mut app = App::empty();
+        app.add_expression("a = 3").expect("var def");
+        app.add_expression("g(x) = x^2").expect("func def");
+        assert!(app.curves.is_empty(), "definitions are not curves");
+        let buf = render_to_buffer(&mut app, 100, 30);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("Definitions · 2"), "title counts definitions");
+        assert!(!text.contains("Expressions · 0"), "odd zero title is gone");
+        app.add_expression("x").expect("curve");
+        let buf = render_to_buffer(&mut app, 100, 30);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(
+            text.contains("Expressions · 1"),
+            "title returns with curves"
+        );
     }
 
     #[test]

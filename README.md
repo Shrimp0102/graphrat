@@ -80,6 +80,11 @@ just rust and a terminal.
   live when a definition changes, nest arbitrarily (`h(x) = g(2x)`), and
   error safely on circular definitions. Single-letter names only (a–z, A–Z,
   Greek), reserved names (`x y r t theta phi pi e tau`) excluded.
+  A bounded variant — `a = 2 [0, 6.283, 0.1]` — instead seeds `a` as a
+  slider parameter with a custom range and nudge step (the initial value
+  must be constant); `[`/`]` then nudge by that step, the inline slider
+  bar spans the custom range, and the animation ping-pongs within it. A
+  plain redefinition (`a = 5`) clears the bounds.
 - **Visual math rendering** — the sidebar typesets expressions the way
   they look on paper: fractions stack over multiple compact lines
   (numerator, bar, denominator), `∑`/`∏`/`∫` collapse to one line
@@ -144,8 +149,8 @@ just rust and a terminal.
 | point list | `[(1, 2), (3, 4)]` | static scatter dots — paste CSV-style pairs |
 | surface | `z = x^2 + y^2` | isometric 3D wireframe — pan/zoom re-domain the x/y grid |
 | regression | `y~mx+b`, `y~a*b^x`, `y~a*x^b`, `y~a+b*ln(x)` | least-squares fit of the last visible list; polynomial/log/logistic solved, exp/power by Nelder-Mead |
-| slider | `y=ax^2`, `a*x+b` | any single letter but `x`/`y`; `[` `]` adjust, `,` `.` switch |
-| definition | `a = 3`, `g(x) = x^2` | single-letter name (or Greek); reusable everywhere, re-resolves live |
+| slider | `y=ax^2`, `a*x+b`, `a = 2 [0, 6.283, 0.1]` | any single letter but `x`/`y`; `[` `]` adjust by the param's step, `,` `.` switch |
+| definition | `a = 3`, `g(x) = x^2`, `a = 2 [0, 10, 0.5]` | single-letter name (or Greek); reusable everywhere, re-resolves live; `[min, max, step]` seeds a bounded slider |
 
 Variables are scoped per form: `theta` only appears in polar right-hand
 sides, `t` only in parametric components, and tuple points take constants
@@ -500,7 +505,7 @@ Scenarios: `default`, `zoom`, `trace`, `edit`, `hidden`, `error`, `help`,
 | mouse click on selected row | edit that curve |
 | mouse click on `●` / `○` swatch | toggle that curve's visibility |
 | mouse drag on `┃` divider | resize the sidebar / plot split |
-| `[` / `]` | adjust active slider parameter ±0.1 |
+| `[` / `]` | adjust active slider parameter by its step (default ±0.1) |
 | `,` / `.` | switch to previous / next slider parameter |
 | `s` | save session to `~/.local/share/graphrat/session.gr` |
 | `o` | load session from the same file |
