@@ -1463,8 +1463,12 @@ impl App {
     /// `f`): points, point lists, and data lists contribute `(x, y)` pairs;
     /// function curves contribute nothing (their samples are unbounded).
     /// Pads each side by 10% of the data extent (unit width when the data
-    /// is degenerate, e.g. a single point). Returns `false` and leaves the
-    /// viewport untouched when there is nothing to fit.
+    /// is degenerate, e.g. a single point). The active log scale is
+    /// preserved when every coordinate on the log axis is strictly
+    /// positive — bounds are then computed in exponent space (half a decade
+    /// of margin when the exponent span is degenerate); otherwise the view
+    /// falls back to linear scale with a status note. Returns `false` and
+    /// leaves the viewport untouched when there is nothing to fit.
     pub fn zoom_to_fit(&mut self) -> bool {
         let mut xmin = f64::INFINITY;
         let mut xmax = f64::NEG_INFINITY;
@@ -1509,27 +1513,56 @@ impl App {
             self.status_note = Some("no data points to fit".to_string());
             return false;
         }
-        let dx = if (xmax - xmin).abs() < 1e-9 {
-            1.0
+        // Preserve the active log scale when the data can live on it: a log
+        // axis cannot represent non-positive coordinates, so any such point
+        // forces the linear fallback.
+        let scale = self.viewport.scale;
+        let log_x = scale == AxisScale::LogLog;
+        let log_y = scale != AxisScale::Linear;
+        let log_ok = (!log_x || xmin > 0.0) && (!log_y || ymin > 0.0);
+        let scale = if log_ok { scale } else { AxisScale::Linear };
+        // Bounds in plot space: exponents on log axes (log10 of the world
+        // values), world values on linear axes. The *new* scale decides, so
+        // the linear fallback frames the raw world bounds.
+        let (x_lo, x_hi) = if scale == AxisScale::LogLog {
+            (xmin.log10(), xmax.log10())
         } else {
-            (xmax - xmin) * 0.1
+            (xmin, xmax)
         };
-        let dy = if (ymax - ymin).abs() < 1e-9 {
-            1.0
+        let (y_lo, y_hi) = if scale != AxisScale::Linear {
+            (ymin.log10(), ymax.log10())
         } else {
-            (ymax - ymin) * 0.1
+            (ymin, ymax)
         };
+        // 10% margin around the extent; a degenerate span gets a fixed pad
+        // — half a decade on log axes, one world unit on linear axes.
+        let margin = |lo: f64, hi: f64, log: bool| {
+            let span = hi - lo;
+            if span.abs() < 1e-9 {
+                if log {
+                    0.5
+                } else {
+                    1.0
+                }
+            } else {
+                span * 0.1
+            }
+        };
+        let dx = margin(x_lo, x_hi, scale == AxisScale::LogLog);
+        let dy = margin(y_lo, y_hi, scale != AxisScale::Linear);
         self.viewport = Viewport {
-            x_min: xmin - dx,
-            x_max: xmax + dx,
-            y_min: ymin - dy,
-            y_max: ymax + dy,
-            // Fitting works in world coordinates; the view returns to
-            // linear scale (log bounds are exponents, not world values).
-            scale: AxisScale::Linear,
+            x_min: x_lo - dx,
+            x_max: x_hi + dx,
+            y_min: y_lo - dy,
+            y_max: y_hi + dy,
+            scale,
         };
         self.trace = None;
-        self.status_note = Some("fit view to data".to_string());
+        self.status_note = Some(if log_ok {
+            "fit view to data".to_string()
+        } else {
+            "fit view to data (switched to linear)".to_string()
+        });
         true
     }
 
@@ -6833,6 +6866,9 @@ struct Scene {
     segments: Vec<(Color, Vec<Segment>)>,
     /// Data-list points, drawn as dots.
     dots: Vec<(Color, Vec<(f64, f64)>)>,
+    /// Regression residual points `(color, points)` — drawn as `×` crosses
+    /// (distinct from data dots) by both exporters.
+    residuals: Vec<(Color, Vec<(f64, f64)>)>,
     /// Analysis markers `(x, y, kind, color)`; kind: 0 root, 1 intersection,
     /// 2 plotted point.
     markers: Vec<(f64, f64, u8, Color)>,
@@ -7017,14 +7053,15 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
                 if app.show_residuals {
                     // Residual overlay (Shift+E) — the same points the TUI
                     // draws, so exports match the screen. They ride in
-                    // `dots`, which both exporters already render.
+                    // `residuals`, which both exporters render as `×`
+                    // crosses (distinct from data-list dots).
                     let residuals: Vec<(f64, f64)> = data
                         .iter()
                         .map(|&(x, y)| (x, y - parser::eval(&fitted, x)))
                         .filter(|&(x, r)| r.is_finite() && vp.on_screen(x, r))
                         .collect();
                     if !residuals.is_empty() {
-                        scene.dots.push((curve.color, residuals));
+                        scene.residuals.push((curve.color, residuals));
                     }
                 }
             }
@@ -7287,8 +7324,13 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
         while py < h as f64 {
             let mut px = 0.0;
             while px < w as f64 {
-                let wx = vp.x_min + (px + cell / 2.0) / (w as f64) * vp.x_span();
-                let wy = vp.y_max - (py + cell / 2.0) / (h as f64) * vp.y_span();
+                // Pixel -> plot space -> world: on log axes the viewport
+                // bounds are exponents, so the inequality must be tested
+                // against the world value (10**plot), not the raw bound.
+                let px_plot = vp.x_min + (px + cell / 2.0) / (w as f64) * vp.x_span();
+                let py_plot = vp.y_max - (py + cell / 2.0) / (h as f64) * vp.y_span();
+                let wx = vp.plot_to_world_x(px_plot);
+                let wy = vp.plot_to_world_y(py_plot);
                 let holds = op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy))
                     && restriction.as_ref().is_none_or(|c| c.holds(wx, wy));
                 if holds {
@@ -7360,6 +7402,24 @@ pub fn export_svg(app: &App, path: &std::path::Path) -> Result<usize, String> {
             }
             out.push_str(&format!(
                 "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"3\" fill=\"#{hex}\"/>\n"
+            ));
+        }
+    }
+    // Regression residuals: `×` crosses, visually distinct from data dots.
+    for (color, residuals) in &scene.residuals {
+        let hex = hex_str(*color);
+        for &(x, y) in residuals {
+            let (cx, cy) = (sx(x), sy(y));
+            if !cx.is_finite() || !cy.is_finite() {
+                continue;
+            }
+            if cx < -4.0 || cx > w as f64 + 4.0 || cy < -4.0 || cy > h as f64 + 4.0 {
+                continue;
+            }
+            let r = 4.0;
+            out.push_str(&format!(
+                "<path d=\"M{:.1} {:.1} L{:.1} {:.1} M{:.1} {:.1} L{:.1} {:.1}\" fill=\"none\" stroke=\"#{hex}\" stroke-width=\"1.5\"/>\n",
+                cx - r, cy - r, cx + r, cy + r, cx - r, cy + r, cx + r, cy - r
             ));
         }
     }
@@ -7613,8 +7673,12 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
         while py < h as i64 {
             let mut px = 0i64;
             while px < w as i64 {
-                let wx = vp.x_min + (px as f64 + 1.0) / (w as f64) * vp.x_span();
-                let wy = vp.y_max - (py as f64 + 1.0) / (h as f64) * vp.y_span();
+                // Pixel -> plot space -> world (see export_svg): on log
+                // axes the inequality is tested against the world value.
+                let px_plot = vp.x_min + (px as f64 + 1.0) / (w as f64) * vp.x_span();
+                let py_plot = vp.y_max - (py as f64 + 1.0) / (h as f64) * vp.y_span();
+                let wx = vp.plot_to_world_x(px_plot);
+                let wy = vp.plot_to_world_y(py_plot);
                 if op.test(parser::eval2(lhs, wx, wy), parser::eval2(rhs, wx, wy))
                     && restriction.as_ref().is_none_or(|c| c.holds(wx, wy))
                 {
@@ -7678,6 +7742,19 @@ pub fn export_png(app: &App, path: &std::path::Path) -> Result<(u32, u32), Strin
             }
             let (cx, cy) = (cx.round() as i64, cy.round() as i64);
             png_block(&mut img, cx - 1, cy - 1, 3, 3, rgb);
+        }
+    }
+    // Regression residuals: crisp `×` crosses (two 1 px diagonals), distinct
+    // from the 3×3 data dots.
+    for (color, residuals) in &scene.residuals {
+        let rgb = color_hex(*color);
+        for &(x, y) in residuals {
+            let (cx, cy) = (sx(x), sy(y));
+            if !cx.is_finite() || !cy.is_finite() {
+                continue;
+            }
+            png_line(&mut img, cx - 3.0, cy - 3.0, cx + 3.0, cy + 3.0, rgb, 1);
+            png_line(&mut img, cx - 3.0, cy + 3.0, cx + 3.0, cy - 3.0, rgb, 1);
         }
     }
     // Analysis markers.
@@ -9794,6 +9871,49 @@ unknown = 42
         );
     }
 
+    /// `f` on a semi-log-y view keeps the scale when the data is strictly
+    /// positive: y exponents 1..3 (world 10..1000) pad by 10% of the
+    /// exponent span to 0.8..3.2, while x stays linear (0.9..2.1).
+    #[test]
+    fn m6_zoom_to_fit_preserves_semi_log_y() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[(1, 10), (2, 1000)]").expect("add");
+        app.viewport.scale = AxisScale::SemiLogY;
+        assert!(app.zoom_to_fit(), "fit succeeded");
+        let vp = app.viewport;
+        assert_eq!(vp.scale, AxisScale::SemiLogY, "log scale preserved");
+        assert!((vp.y_min - 0.8).abs() < 1e-9, "y_min = {}", vp.y_min);
+        assert!((vp.y_max - 3.2).abs() < 1e-9, "y_max = {}", vp.y_max);
+        assert!((vp.x_min - 0.9).abs() < 1e-9, "x_min = {}", vp.x_min);
+        assert!((vp.x_max - 2.1).abs() < 1e-9, "x_max = {}", vp.x_max);
+        assert_eq!(app.status_note.as_deref(), Some("fit view to data"));
+    }
+
+    /// A non-positive y cannot live on a log axis: `f` falls back to linear
+    /// scale, frames the raw world bounds with the usual margins, and notes
+    /// the switch.
+    #[test]
+    fn m6_zoom_to_fit_log_scale_falls_back_to_linear() {
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[(1, -5), (2, 10)]").expect("add");
+        app.viewport.scale = AxisScale::SemiLogY;
+        assert!(app.zoom_to_fit(), "fit succeeded");
+        let vp = app.viewport;
+        assert_eq!(vp.scale, AxisScale::Linear, "log scale dropped");
+        // World bounds with 10% margins: x 1..2 -> 0.9..2.1, y -5..10 ->
+        // -6.5..11.5.
+        assert!((vp.x_min - 0.9).abs() < 1e-9, "x_min = {}", vp.x_min);
+        assert!((vp.x_max - 2.1).abs() < 1e-9, "x_max = {}", vp.x_max);
+        assert!((vp.y_min + 6.5).abs() < 1e-9, "y_min = {}", vp.y_min);
+        assert!((vp.y_max - 11.5).abs() < 1e-9, "y_max = {}", vp.y_max);
+        assert_eq!(
+            app.status_note.as_deref(),
+            Some("fit view to data (switched to linear)")
+        );
+    }
+
     #[test]
     fn m6_value_table_adaptive_step_when_zoomed() {
         let mut app = App::default();
@@ -10732,6 +10852,118 @@ unknown = 42
         let corner = img.get_pixel(0, 0);
         let drawn = img.pixels().any(|p| p != corner);
         assert!(drawn, "curve pixels were rasterized");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Residuals ride in `scene.residuals` and render as `×` crosses —
+    /// never as data-dot circles. The data list itself still draws its 4
+    /// points as circles, so the count must stay at exactly 4 with
+    /// residuals on (a regression into `dots` would add 4 more).
+    #[test]
+    fn export_svg_residuals_draw_crosses_not_circles() {
+        let dir = std::env::temp_dir().join(format!("graphrat-res-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("residuals.svg");
+        let mut app = App::empty();
+        app.add_expression("[1, 3, 2, 5]").expect("data list");
+        app.add_expression("y~mx+b").expect("regression");
+        app.show_residuals = true;
+        app.last_area = Rect::new(0, 0, 120, 36);
+        export_svg(&app, &path).expect("svg export");
+        let svg = std::fs::read_to_string(&path).expect("read svg");
+        // Crosses: diagonal `<path d="M` entries at stroke-width 1.5 (the
+        // only 1.5-width paths — axes are `<line>`, markers are width 2).
+        let crosses = svg
+            .lines()
+            .filter(|l| l.contains("<path d=\"M") && l.contains("stroke-width=\"1.5\""))
+            .count();
+        assert_eq!(crosses, 4, "one cross per residual point");
+        let circles = svg.matches("<circle").count();
+        assert_eq!(circles, 4, "only the data points are circles");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The PNG residual crosses must actually change the raster: toggling
+    /// the overlay on repaints pixels at the residual positions.
+    #[test]
+    fn export_png_residuals_change_pixels() {
+        let dir = std::env::temp_dir().join(format!("graphrat-respng-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let mut app = App::empty();
+        app.add_expression("[1, 3, 2, 5]").expect("data list");
+        app.add_expression("y~mx+b").expect("regression");
+        app.last_area = Rect::new(0, 0, 120, 36);
+        app.show_residuals = false;
+        let path_off = dir.join("off.png");
+        export_png(&app, &path_off).expect("png export (residuals off)");
+        app.show_residuals = true;
+        let path_on = dir.join("on.png");
+        export_png(&app, &path_on).expect("png export (residuals on)");
+        let off = image::open(&path_off).expect("decode off").to_rgb8();
+        let on = image::open(&path_on).expect("decode on").to_rgb8();
+        let changed = off
+            .pixels()
+            .zip(on.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 0, "residual crosses repainted pixels");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// On a log axis the viewport's y bounds are exponents, so the shaded
+    /// inequality must be tested against world values: `y > 10` over
+    /// exponents [0, 2] (world [1, 100]) shades only the top half of the
+    /// canvas (world y > 10 ⇔ exponent > 1 ⇔ pixel y < h/2) and never the
+    /// bottom quarter. A linear test against the raw bounds would shade
+    /// nothing (10 > 2 is false everywhere).
+    #[test]
+    fn export_svg_log_scale_shading_uses_world_values() {
+        let dir = std::env::temp_dir().join(format!("graphrat-logshade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("logshade.svg");
+        let mut app = App::empty();
+        app.add_expression("y > 10").expect("inequality");
+        app.viewport = Viewport {
+            x_min: 0.0,
+            x_max: 10.0,
+            y_min: 0.0, // exponent -> world y = 1
+            y_max: 2.0, // exponent -> world y = 100
+            scale: AxisScale::SemiLogY,
+        };
+        app.last_area = Rect::new(0, 0, 120, 36);
+        export_svg(&app, &path).expect("svg export");
+        let svg = std::fs::read_to_string(&path).expect("read svg");
+        // Canvas height from the header (`width="W" height="H" viewBox=...`).
+        let h: f64 = svg
+            .lines()
+            .next()
+            .expect("svg header")
+            .split("height=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .and_then(|s| s.parse::<f64>().ok())
+            .expect("canvas height");
+        let mut upper = 0;
+        let mut lower = 0;
+        for line in svg.lines() {
+            if !line.contains("fill-opacity") {
+                continue;
+            }
+            let y: f64 = line
+                .split("y=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .and_then(|s| s.parse().ok())
+                .expect("rect y");
+            if y < h / 2.0 {
+                upper += 1;
+            }
+            if y > h * 0.75 {
+                lower += 1;
+            }
+        }
+        assert!(upper > 0, "shading exists in the upper half (world y > 10)");
+        assert_eq!(lower, 0, "no shading near the bottom (world y < 10)");
         std::fs::remove_dir_all(&dir).ok();
     }
 

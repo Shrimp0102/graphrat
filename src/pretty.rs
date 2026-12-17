@@ -1,9 +1,11 @@
 //! Desmos-style display rendering of parsed expressions.
 //!
-//! Turns an [`Expr`] tree into display lines: inline fractions, big-operator
-//! symbols with bounds (∑ ∏ ∫), superscript exponents, Greek letters, and
-//! Unicode operators (· − ≤ ≥ ≠). Purely for display — parsing and evaluation
-//! always use the raw input text.
+//! Turns an [`Expr`] tree into display lines: division always renders
+//! inline on one line (`(x + 1)/(x − 1)`, via `inline_div`), with
+//! superscript exponents, Greek letters, and Unicode operators (· − ≤ ≥ ≠).
+//! The big operators (∑ ∏ ∫) stack their bounds in [`curve_lines`] and
+//! collapse to single-line forms in [`compact_curve`]. Purely for display —
+//! parsing and evaluation always use the raw input text.
 //!
 //! The renderer builds small rectangular text blocks (`Blk`) and combines
 //! them with horizontal stacking, so multi-part expressions — products,
@@ -256,8 +258,8 @@ fn expr_block(e: &Expr) -> Blk {
 
 /// Render `e` as a (possibly multi-line) display block. `stack_ops` selects
 /// whether the big operators (∑, ∏, ∫) get stacked limits; `false` collapses
-/// them to single-line forms for compact displays. Fractions always stack —
-/// that is the paper look.
+/// them to single-line forms for compact displays. Division never stacks —
+/// it renders inline on one line via [`inline_div`] in both modes.
 fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
     match e {
         Expr::Num(n) => Blk::text(&fmt_num(*n)),
@@ -580,16 +582,19 @@ fn inline(e: &Expr) -> String {
     }
 }
 
-/// Render a parsed curve as display lines. Falls back to the raw input text
-/// for forms that do not pretty-render faithfully (implicit curves, data
-/// lists, regressions).
+/// Render a parsed curve as display lines. The big operators (∑, ∏, ∫)
+/// stack their bounds around the symbol (the paper look); division still
+/// renders inline on one line. Falls back to the raw input text for forms
+/// that do not pretty-render faithfully (implicit curves, data lists,
+/// regressions).
 pub fn curve_lines(parsed: &Parsed, fallback: &str) -> Vec<String> {
     curve_lines_ops(parsed, fallback, true)
 }
 
-/// Compact display lines: fractions stay inline and the big operators
-/// (∑, ∏, ∫) collapse to single-line forms — `∫₀¹ x² dx`, `∑(k=1..4, k²)` —
-/// so every curve fits one sidebar row. Used by the expressions list.
+/// Compact display lines: division renders inline on one line and the big
+/// operators (∑, ∏, ∫) collapse to single-line forms — `∫₀¹ x² dx`,
+/// `∑(k=1..4, k²)` — so every curve fits one sidebar row. Used by the
+/// expressions list.
 pub fn compact_curve(parsed: &Parsed, fallback: &str) -> Vec<String> {
     curve_lines_ops(parsed, fallback, false)
 }
