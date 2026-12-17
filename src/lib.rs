@@ -3496,7 +3496,10 @@ impl App {
 
     /// M5: keep the y span proportional to the x span so one world unit is
     /// the same size on both axes (the `=` toggle).
-    fn enforce_aspect(&mut self, inner: Rect) {
+    /// Part 5: rescale the y span so one world unit looks square in the
+    /// given plot region (equal-aspect mode). Public for the batch export
+    /// path in `main`, which mirrors the interactive render order.
+    pub fn enforce_aspect(&mut self, inner: Rect) {
         if inner.width == 0 || inner.height == 0 {
             return;
         }

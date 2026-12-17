@@ -36,6 +36,12 @@ OPTIONS:
         --csv <path>             import (x, y) pairs from a CSV file as a
                                  point-list curve (repeatable; headers and
                                  # comments skipped)
+        --export-svg <path>      render the plot to an SVG file and exit
+                                 (batch mode — no TUI; combine with
+                                 expressions or --csv)
+        --export-png <path>      render the plot to a PNG file and exit
+                                 (batch mode — no TUI; combine with
+                                 expressions or --csv)
     -h, --help                   print this help and exit
     -V, --version                print version and exit
 
@@ -49,7 +55,7 @@ KEYS (inside the TUI):
     arrows pan             +/- zoom             h help
     q / Esc quit           mouse: hover traces a curve, wheel zooms
 
-EXAMPLES:\n    graphrat \"tan(x)\"\n    graphrat --opaque \"x^2 - 4\" \"sqrt(x)\" \"2^x\"\n    graphrat \"d/dx sin(x)\" \"int(x^2, x, 0, x)\" \"sum(k=1..5, k*x)\"\n";
+EXAMPLES:\n    graphrat \"tan(x)\"\n    graphrat --opaque \"x^2 - 4\" \"sqrt(x)\" \"2^x\"\n    graphrat \"d/dx sin(x)\" \"int(x^2, x, 0, x)\" \"sum(k=1..5, k*x)\"\n    graphrat --export-svg plot.svg \"x^2\" \"sin(x)\"\n    graphrat --export-png plot.png --csv data.csv\n";
 
 fn main() -> Result<(), Box<dyn Error>> {
     // Parse arguments first so bad input exits cleanly before the terminal
@@ -60,6 +66,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut config_path: Option<std::path::PathBuf> = None;
     // Part 7: repeatable --csv imports, each becoming a point-list curve.
     let mut csv_paths: Vec<String> = Vec::new();
+    // Part 5: batch export targets — when either is given, render and exit
+    // without launching the TUI.
+    let mut export_svg_path: Option<std::path::PathBuf> = None;
+    let mut export_png_path: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -84,6 +94,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Some(p) => csv_paths.push(p),
                 None => {
                     eprintln!("graphrat: --csv needs a path argument");
+                    std::process::exit(1);
+                }
+            },
+            "--export-svg" => match args.next() {
+                Some(p) => export_svg_path = Some(p.into()),
+                None => {
+                    eprintln!("graphrat: --export-svg needs a path argument");
+                    std::process::exit(1);
+                }
+            },
+            "--export-png" => match args.next() {
+                Some(p) => export_png_path = Some(p.into()),
+                None => {
+                    eprintln!("graphrat: --export-png needs a path argument");
                     std::process::exit(1);
                 }
             },
@@ -129,6 +153,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         app.zoom_to_fit();
     }
     app.markers_ascii = cfg.markers_ascii;
+
+    // Part 5: batch export — render to SVG/PNG and exit without touching
+    // the terminal. Both flags may be given; each export is independent.
+    if export_svg_path.is_some() || export_png_path.is_some() {
+        // Equal-aspect mode rescales the y span before anything draws,
+        // exactly like the interactive render path.
+        if app.equal_aspect {
+            app.enforce_aspect(app.layout().plot_inner);
+        }
+        if let Some(path) = &export_svg_path {
+            if let Err(e) = graphrat::export_svg(&app, path) {
+                eprintln!("graphrat: {e}");
+                std::process::exit(1);
+            }
+        }
+        if let Some(path) = &export_png_path {
+            if let Err(e) = graphrat::export_png(&app, path) {
+                eprintln!("graphrat: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
 
     let mut terminal = ratatui::init();
     // Mouse support: hover/click tracing + scroll zoom (SGR coordinates).
