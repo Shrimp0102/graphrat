@@ -1,6 +1,6 @@
 [package]
 name = "graphrat"
-version = "0.17.4"
+version = "0.18.0"
 edition = "2021"
 description = "An extremely lightweight Desmos-style graphing calculator for the terminal"
 license = "MIT"
@@ -14,6 +14,11 @@ crossterm = "0.29"
 toml = "0.8"
 # Stretch: PNG raster export (SVG export is dependency-free).
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+# GIF feature only for the demo-animation example/tests — keeps the shipped
+# binary free of the gif codec (dev-dependencies are not part of `cargo build`).
+image = { version = "0.25", default-features = false, features = ["png", "gif"] }
 
 [profile.release]
 lto = true

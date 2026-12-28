@@ -8,6 +8,8 @@
 pub mod parser;
 pub mod pretty;
 
+pub mod demos;
+
 use std::collections::{BTreeMap, HashMap};
 
 use crossterm::event::{
@@ -556,14 +558,14 @@ const LABEL_COLOR: Color = Color::Rgb(166, 173, 200); // subtext0  #a6adc8
 const BORDER_COLOR: Color = Color::Rgb(108, 112, 134); // overlay0  #6c7086
 const TRACE_LABEL_COLOR: Color = Color::Rgb(205, 214, 244); // text  #cdd6f4
 const ERROR_COLOR: Color = Color::Rgb(243, 139, 168); // red       #f38ba8
-const TEXT_COLOR: Color = Color::Rgb(205, 214, 244); // text      #cdd6f4
+pub(crate) const TEXT_COLOR: Color = Color::Rgb(205, 214, 244); // text      #cdd6f4
 const DIM_TEXT: Color = Color::Rgb(108, 112, 134); // overlay0  #6c7086
 
 /// Layered Catppuccin Mocha theme (btop-style depth), painted only when
 /// transparency is off: plot canvas deepest (crust), panels one step up
 /// (base), header/status bars (mantle). Labels borrow the canvas color
 /// as a halo background so they stay readable over grid lines and curves.
-const CANVAS_BG: Color = Color::Rgb(17, 17, 27); // crust    #11111b
+pub(crate) const CANVAS_BG: Color = Color::Rgb(17, 17, 27); // crust    #11111b
 const PANEL_BG: Color = Color::Rgb(30, 30, 46); // base     #1e1e2e
 const BAR_BG: Color = Color::Rgb(24, 24, 37); // mantle   #181825
 const SELECT_BG: Color = Color::Rgb(49, 50, 68); // surface0 #313244
@@ -2227,6 +2229,13 @@ impl App {
         }
         let snap = self.snapshot();
         self.push_snapshot(snap);
+    }
+
+    /// Suppress or re-enable undo recording. Headless harnesses (demo frame
+    /// loops, automated tests) rewrite parameters every frame and do not want
+    /// an undo entry per frame; session loads suppress it internally too.
+    pub fn set_suppress_undo(&mut self, suppressed: bool) {
+        self.no_undo = suppressed;
     }
 
     /// Push a pre-captured snapshot onto the undo stack, clearing the redo
