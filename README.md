@@ -73,13 +73,40 @@ implicit forms, single letters that aren't `x` or `y` are slider parameters.
 
 ## Demos
 
-Each scene is a regular graphrat document — a slider-driven wireframe, a
-Keplerian shearing-streak disk, a damped harmonograph — rendered 72 frames
-headlessly and encoded with the `image` crate (a dev-dependency, so the
-shipped binary stays codec-free). Frames are rasterised at 10×20 px per
-cell with the embedded JetBrains Mono (SIL OFL 1.1): anti-aliased glyphs
-for text and chrome, anti-aliased dot plots for braille curves. Every
-loop closes exactly: frame 72 is frame 0. Regenerate with
+Five headless scenes rendered through the real graphrat pipeline and
+exported with the `animate` example — the GIF codec lives in a
+dev-dependency, so the shipped binary stays codec-free. Every loop
+closes exactly: the final frame is the first.
+
+### Flagship exports
+
+The two showpieces render at 1440×810 — a composited shell (title,
+formula, legend, indicators) around a 1420×700 plot region.
+
+![Mandelbrot deep zoom](demos/mandelbrot.png)
+
+**mandelbrot** — a 300-frame descent into Seahorse Valley from 1× to
+2,048×: escape-time rendering with smooth iteration coloring, a
+cosine-eased zoom cycle that turns around softly at maximum depth and
+loops seamlessly, and viewport-relative drift so motion stays visible at
+every scale. Still: `cargo run --example animate -- png mandelbrot
+<frame>`; full animation: `-- gif mandelbrot` (~54 MB, generated on
+demand, not committed).
+
+![two-source interference](demos/interference.png)
+
+**interference** — a 150-frame phase field from two coherent point
+sources, drawn by the real implicit-equation parser: contour levels of
+the combined wave run through marching squares and the curve renderer —
+crests in cyan/teal, troughs in lavender/violet, gold source points.
+Full animation: `cargo run --example animate -- gif interference`
+(~12 MB, generated on demand).
+
+### Terminal scenes
+
+Rendered at 10×20 px per cell with the embedded JetBrains Mono (SIL OFL
+1.1): anti-aliased glyphs for text and chrome, anti-aliased dot plots
+for braille curves. 72 frames each. Regenerate all with
 `cargo run --example animate -- gif all demos`.
 
 ![rotating cube](demos/cube.gif)
