@@ -58,9 +58,17 @@ pub enum Expr {
     },
     /// M6 derivative `d/dx f` or postfix `f'`: central differences of
     /// `body` with respect to `var` at its current value.
+    ///
+    /// `point` carries the evaluation point when the derivative came from
+    /// applying a function whose parameter is the differentiation variable
+    /// (`g(x) = d/dx(x^2)` applied at `a`): the capture-avoidance rename
+    /// would otherwise detach the variable from its value, so the argument
+    /// travels with the node. `None` means "look `var` up in the
+    /// evaluation environment".
     Deriv {
         var: String,
         body: Box<Expr>,
+        point: Option<Box<Expr>>,
     },
     /// Desmos-style product operator: `prod(k=1..n, f(k))`.
     Prod {
@@ -838,6 +846,7 @@ impl Parser {
                 lhs = Expr::Deriv {
                     var: self.prime_var.to_string(),
                     body: Box::new(lhs),
+                    point: None,
                 };
                 continue;
             }
@@ -931,6 +940,7 @@ impl Parser {
                     return Ok(Expr::Deriv {
                         var,
                         body: Box::new(body),
+                        point: None,
                     });
                 }
                 // Desmos inverse-trig syntax: `sin^-1(x)` (also `cos^-1`
@@ -2164,7 +2174,7 @@ fn collect_param_vars(expr: &Expr, bound: &[&str], out: &mut Vec<String>) {
             nb.push(var.as_str());
             collect_param_vars(body, &nb, out);
         }
-        Expr::Deriv { var, body } => {
+        Expr::Deriv { var, body, .. } => {
             let mut nb: Vec<&str> = bound.to_vec();
             nb.push(var.as_str());
             collect_param_vars(body, &nb, out);
@@ -2320,7 +2330,17 @@ fn eval_env<'a>(expr: &'a Expr, env: &mut Vec<(&'a str, f64)>) -> f64 {
             if !a.is_finite() || !b.is_finite() {
                 return f64::NAN;
             }
-            let (lo, hi) = (a.ceil() as i64, b.floor() as i64);
+            // Reject unrepresentable bounds BEFORE conversion: `as i64`
+            // saturates, so 10^20..10^21 would collapse into the
+            // single-element range i64::MAX..i64::MAX and silently
+            // evaluate. 2^63 is one past i64::MAX; -2^63 is i64::MIN.
+            const I64_HI: f64 = 9223372036854775808.0;
+            let a_ceil = a.ceil();
+            let b_floor = b.floor();
+            if a_ceil >= I64_HI || a_ceil < -I64_HI || b_floor >= I64_HI || b_floor < -I64_HI {
+                return f64::NAN;
+            }
+            let (lo, hi) = (a_ceil as i64, b_floor as i64);
             if hi < lo {
                 return 1.0; // empty product
             }
@@ -2361,7 +2381,17 @@ fn eval_env<'a>(expr: &'a Expr, env: &mut Vec<(&'a str, f64)>) -> f64 {
             if !a.is_finite() || !b.is_finite() {
                 return f64::NAN;
             }
-            let (lo, hi) = (a.ceil() as i64, b.floor() as i64);
+            // Reject unrepresentable bounds BEFORE conversion: `as i64`
+            // saturates, so 10^20..10^21 would collapse into the
+            // single-element range i64::MAX..i64::MAX and silently
+            // evaluate. 2^63 is one past i64::MAX; -2^63 is i64::MIN.
+            const I64_HI: f64 = 9223372036854775808.0;
+            let a_ceil = a.ceil();
+            let b_floor = b.floor();
+            if a_ceil >= I64_HI || a_ceil < -I64_HI || b_floor >= I64_HI || b_floor < -I64_HI {
+                return f64::NAN;
+            }
+            let (lo, hi) = (a_ceil as i64, b_floor as i64);
             if hi < lo {
                 return 0.0; // empty sum
             }
@@ -2402,15 +2432,23 @@ fn eval_env<'a>(expr: &'a Expr, env: &mut Vec<(&'a str, f64)>) -> f64 {
             if !a.is_finite() || !b.is_finite() {
                 return f64::NAN;
             }
-            simpson(body, var.as_str(), env, a, b)
+            adaptive_integrate(body, var.as_str(), env, a, b)
         }
-        Expr::Deriv { var, body } => {
+        Expr::Deriv { var, body, point } => {
             // Central difference at the variable's current value: exact for
             // polynomials up to cubic order; h scaled with |v| to keep the
             // truncation/cancellation balance reasonable near zero.
-            let v = match env.iter().rev().find(|(n, _)| *n == var.as_str()) {
-                Some((_, v)) => *v,
-                None => return f64::NAN, // e.g. d/dt with no t in scope
+            //
+            // The evaluation point is the call argument baked into the node
+            // (function application renames the derivative variable, so the
+            // argument has to travel with it) or the variable's current
+            // environment value.
+            let v = match point {
+                Some(p) => eval_env(p, env),
+                None => match env.iter().rev().find(|(n, _)| *n == var.as_str()) {
+                    Some((_, v)) => *v,
+                    None => return f64::NAN, // e.g. d/dt with no t in scope
+                },
             };
             if !v.is_finite() {
                 return f64::NAN;
@@ -2895,93 +2933,220 @@ fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
     }
 }
 
-/// Composite Simpson rule over `n` panels.
-fn simpson_panels<'a>(
+/// Gauss–Kronrod 15-point rule (K15) with its embedded 7-point rule (K7).
+///
+/// The K7 nodes are a subset of the K15 nodes, so one panel costs 15
+/// evaluations and yields both estimates; `|K15 - K7|` drives adaptive
+/// subdivision.  The K15 weights were re-derived from the standard node set
+/// by exact even-moment matching (degrees 0..=14), which keeps the rule
+/// consistent to machine precision (the weights sum to 2).
+// Published quadrature constants: keep the tabulated digits verbatim.
+#[allow(clippy::excessive_precision)]
+#[rustfmt::skip]
+const GK15_X: [f64; 15] = [
+    0.9914553711208126, 0.9491079123427585, 0.8648648087003540,
+    0.7415311855993945, 0.5860872354676911, 0.4058451513773972,
+    0.2077849550078985, 0.0,
+    -0.2077849550078985, -0.4058451513773972, -0.5860872354676911,
+    -0.7415311855993945, -0.8648648087003540, -0.9491079123427585,
+    -0.9914553711208126,
+];
+#[rustfmt::skip]
+const GK15_W: [f64; 15] = [
+    0.0229353870644542, 0.0630918030428646, 0.1047899271717811,
+    0.1406537275222138, 0.1690044481484785, 0.1903507968748937,
+    0.2044327467460078, 0.2094823268586126,
+    0.2044327467460078, 0.1903507968748937, 0.1690044481484785,
+    0.1406537275222138, 0.1047899271717811, 0.0630918030428646,
+    0.0229353870644542,
+];
+/// The K7 weight carried by each K15 node (0 where the node is not a K7
+/// node), so both estimates come from a single pass of evaluations.
+#[rustfmt::skip]
+const K15_TO_K7_W: [f64; 15] = [
+    0.0, 0.1294849661688697, 0.0, 0.2797053914892767, 0.0,
+    0.3818300505051189, 0.0, 0.4179591836734694, 0.0,
+    0.3818300505051189, 0.0, 0.2797053914892767, 0.0,
+    0.1294849661688697, 0.0,
+];
+
+/// Adaptive-subdivision parameters shared across the recursion; `budget`
+/// is decremented as evaluations are consumed.
+struct GkCfg {
+    tol: f64,
+    max_depth: usize,
+    budget: i64,
+}
+
+/// One Gauss–Kronrod panel, subdividing recursively while the embedded
+/// error estimate exceeds the tolerance.  Returns NaN when the evaluation
+/// budget is exhausted (an unresolved integral) rather than a misleading
+/// number.
+fn gk_subdivide<'a>(
     body: &'a Expr,
     var: &'a str,
     env: &mut Vec<(&'a str, f64)>,
     a: f64,
     b: f64,
-    n: usize,
+    depth: usize,
+    cfg: &mut GkCfg,
 ) -> f64 {
-    let h = (b - a) / n as f64;
-    // Push the index once; each evaluation just updates it in place.
+    if cfg.budget <= 0 {
+        return f64::NAN;
+    }
+    let (mid, half) = ((a + b) / 2.0, (b - a) / 2.0);
     env.push((var, a));
     let idx = env.len() - 1;
-    let mut f = |t: f64| {
-        env[idx].1 = t;
-        eval_env(body, env)
-    };
-    let mut acc = f(a) + f(b);
-    let mut i = 1usize;
-    while i < n {
-        let w = if i % 2 == 1 { 4.0 } else { 2.0 };
-        acc += w * f(a + i as f64 * h);
-        i += 1;
+    let mut k15 = 0.0;
+    let mut k7 = 0.0;
+    let mut exhausted = false;
+    for i in 0..15 {
+        if cfg.budget <= 0 {
+            exhausted = true;
+            break;
+        }
+        cfg.budget -= 1;
+        env[idx].1 = mid + half * GK15_X[i];
+        let v = eval_env(body, env);
+        k15 += GK15_W[i] * v;
+        k7 += K15_TO_K7_W[i] * v;
     }
+    if exhausted {
+        env.pop();
+        return f64::NAN;
+    }
+    let converged = (k15 - k7).abs() <= cfg.tol * k15.abs().max(1.0);
+    let value = if converged || depth >= cfg.max_depth {
+        k15 * half
+    } else {
+        let l = gk_subdivide(body, var, env, a, mid, depth + 1, cfg);
+        let r = gk_subdivide(body, var, env, mid, b, depth + 1, cfg);
+        if l.is_nan() || r.is_nan() {
+            f64::NAN
+        } else {
+            l + r
+        }
+    };
     env.pop();
-    acc * h / 3.0
+    value
 }
 
-/// M6 definite integral: composite Simpson with Richardson refinement.
+/// M6 definite integral: adaptive Gauss–Kronrod quadrature with a uniform
+/// pre-scan.
 ///
-/// Full-precision mode doubles the panel count until two successive
-/// estimates agree to ~1e-10 relative (capped at 8 refinements). In
-/// fast-eval mode ([`set_fast_eval`]) — during active drags and slider
-/// animations — it starts coarser (16 panels) and refines at most twice to
-/// ~1e-5 relative, which is plenty for display and keeps `int(...)`-heavy
-/// plots interactive.
+/// Fixed-step Simpson aliases when the integrand oscillates faster than the
+/// grid (`int(cos(16640*pi*x), x, 0, 1)` returned 1: every 64/128/256-panel
+/// grid sampled at identical phases) or when a narrow peak falls between
+/// grid nodes (`int(exp(-1e8*(x-0.37)^2), x, 0, 1)` returned 0).  Two
+/// mechanisms fix that here:
 ///
-/// Before an estimate is accepted it is cross-checked on a different even
-/// panel count (`n*2+2`, outside the refinement sequence): a periodic
-/// integrand sampled at whole cycles (`cos(256*pi*x)` over [0, 1]) aliases
-/// to the same wrong value on every grid that is a multiple of its period,
-/// so agreement between two such grids proves nothing. An odd panel count
-/// would break the Simpson 1-4-2 weight pattern, so the cross-check stays
-/// on valid even grids.
+/// 1. A uniform pre-scan (2048 intervals, endpoints + midpoints) detects
+///    localized peaks and rapid variation; hot scan intervals are split out
+///    into their own segments so no quadrature panel can miss them.
+/// 2. Panels are refined with the embedded K15/K7 error estimate, which is
+///    immune to power-of-two phase aliasing because the nodes sit at
+///    incommensurate positions.
 ///
-/// When the grids DISAGREE the estimate is not accepted nor rejected: one
-/// of the two is aliased, and neither can be trusted in isolation (for
-/// `cos(130*pi*x)` the refinement sequence is right and `n*2+2 = 130` is
-/// the aliased grid — it samples the integrand exactly at its sign
-/// flips; for `cos(256*pi*x)` the reverse holds). Aliasing washes out as
-/// the panel count grows past the integrand's frequency, so disagreement
-/// keeps the refinement going, and the cross-check runs again at exhaustion.
-/// Persistent disagreement there is reported as the cross-check estimate
-/// (unresolved); a NaN (exhausted work budget, pole in range) propagates
-/// the same way instead of a silent aliasing.
-fn simpson<'a>(body: &'a Expr, var: &'a str, env: &mut Vec<(&'a str, f64)>, a: f64, b: f64) -> f64 {
+/// Subdivision stops at the tolerance, the depth cap, or the evaluation
+/// budget; budget exhaustion (poles, sub-noise oscillation) yields NaN —
+/// an explicit "unresolved" result — instead of a misleading estimate.
+/// In `FAST_EVAL` mode (interactive dragging) the scan and budget shrink so
+/// `int()` stays responsive; the full-precision path runs on release.
+fn adaptive_integrate<'a>(
+    body: &'a Expr,
+    var: &'a str,
+    env: &mut Vec<(&'a str, f64)>,
+    a: f64,
+    b: f64,
+) -> f64 {
     if a == b {
         return 0.0;
     }
-    let (mut n, max_refine, tol) = if FAST_EVAL.get() {
-        (16usize, 2usize, 1e-5f64)
+    if a > b {
+        // Reverse orientation: integrate forwards and negate.
+        return -adaptive_integrate(body, var, env, b, a);
+    }
+    let fast = FAST_EVAL.get();
+    let (scan_n, tol, max_depth, budget0): (usize, f64, usize, i64) = if fast {
+        (64, 1e-5, 12, 500)
     } else {
-        (64usize, 8usize, 1e-10f64)
+        (2048, 1e-12, 26, 4_000_000)
     };
-    let mut prev = simpson_panels(body, var, env, a, b, n);
-    for _ in 0..max_refine {
-        let next = simpson_panels(body, var, env, a, b, n * 2);
-        if (next - prev).abs() <= tol * next.abs().max(1.0) {
-            let alt = simpson_panels(body, var, env, a, b, n * 2 + 2);
-            if (next - alt).abs() <= tol * alt.abs().max(1.0) {
-                return next;
-            }
-            // Grids disagree: one is aliased. Keep refining — aliasing
-            // resolves as n grows past the integrand's frequency — instead
-            // of trusting either estimate. Bounded by max_refine.
+    let mut cfg = GkCfg {
+        tol,
+        max_depth,
+        budget: budget0,
+    };
+    let span = b - a;
+    let steps = 2 * scan_n;
+
+    // --- uniform pre-scan (interval endpoints + midpoints) ---
+    let mut ys: Vec<f64> = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = a + span * (i as f64) / (steps as f64);
+        env.push((var, t));
+        cfg.budget -= 1;
+        let y = eval_env(body, env);
+        env.pop();
+        if cfg.budget <= 0 {
+            return f64::NAN;
         }
-        prev = next;
-        n *= 2;
+        if !y.is_finite() {
+            // Pole or undefined region inside the range: unresolved.
+            return f64::NAN;
+        }
+        ys.push(y);
     }
-    // Refinement exhausted: still cross-check on the alternate grid, and
-    // report it when the even sequence never settled (unresolved).
-    let alt = simpson_panels(body, var, env, a, b, n * 2 + 2);
-    if (prev - alt).abs() <= tol * alt.abs().max(1.0) {
-        prev
-    } else {
-        alt
+    let max_abs = ys.iter().fold(0.0f64, |m, &y| m.max(y.abs()));
+    let tau = 1e-9 * max_abs;
+
+    // Mark hot scan intervals (large values or rapid variation), merging
+    // consecutive marks into runs.
+    let mut runs: Vec<(f64, f64)> = Vec::new();
+    for i in 0..steps {
+        let hot = ys[i].abs() > tau
+            || ys[i + 1].abs() > tau
+            || (ys[i + 1] - ys[i]).abs() > 1e-3 * max_abs;
+        if !hot {
+            continue;
+        }
+        let lo = a + span * (i as f64) / (steps as f64);
+        let hi = a + span * ((i + 1) as f64) / (steps as f64);
+        if let Some(last) = runs.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        runs.push((lo, hi));
     }
+
+    // --- integrate: complement gaps + hot runs, covering [a, b] ---
+    let mut total = 0.0;
+    let mut cur = a;
+    for (lo, hi) in runs {
+        if lo > cur {
+            let v = gk_subdivide(body, var, env, cur, lo, 0, &mut cfg);
+            if v.is_nan() {
+                return f64::NAN;
+            }
+            total += v;
+        }
+        let v = gk_subdivide(body, var, env, lo, hi, 0, &mut cfg);
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        total += v;
+        cur = hi;
+    }
+    if cur < b {
+        let v = gk_subdivide(body, var, env, cur, b, 0, &mut cfg);
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        total += v;
+    }
+    total
 }
 
 /// Evaluate `expr` substituting variable `name` for `value` (polar/parametric
@@ -3166,13 +3331,16 @@ fn subst_inner(
                 subst_inner(body, params, &nb)
             }),
         },
-        Expr::Deriv { var, body } => Expr::Deriv {
+        Expr::Deriv { var, body, point } => Expr::Deriv {
             var: var.clone(),
             body: Box::new({
                 let mut nb: Vec<&str> = skip.to_vec();
                 nb.push(var.as_str());
                 subst_inner(body, params, &nb)
             }),
+            point: point
+                .as_ref()
+                .map(|p| Box::new(subst_inner(p, params, skip))),
         },
         Expr::Prod {
             var,
@@ -3491,11 +3659,15 @@ fn sd(
                 to: Box::new(sd(to, vars, funcs, binds, depth)?),
             }
         }
-        Expr::Deriv { var, body } => {
+        Expr::Deriv { var, body, point } => {
             let binds2 = push_bind(binds, var);
             Expr::Deriv {
                 var: var.clone(),
                 body: Box::new(sd(body, vars, funcs, &binds2, depth)?),
+                point: match point {
+                    Some(p) => Some(Box::new(sd(p, vars, funcs, binds, depth)?)),
+                    None => None,
+                },
             }
         }
         Expr::Fact(a) => Expr::Fact(Box::new(sd(a, vars, funcs, binds, depth)?)),
@@ -3726,7 +3898,7 @@ fn rename_captures(expr: &Expr, captures: &[String], renames: &mut Vec<(String, 
                 body: Box::new(body2),
             }
         }
-        Expr::Deriv { var, body } => {
+        Expr::Deriv { var, body, .. } => {
             let fresh = if captures.iter().any(|c| c == var) {
                 format!("#{var}")
             } else {
@@ -3738,6 +3910,9 @@ fn rename_captures(expr: &Expr, captures: &[String], renames: &mut Vec<(String, 
             Expr::Deriv {
                 var: fresh,
                 body: Box::new(body2),
+                // Definitions are pre-application: no evaluation point yet.
+                // `sp` attaches one when the function is called.
+                point: None,
             }
         }
         Expr::Fact(a) => Expr::Fact(Box::new(rename_captures(a, captures, renames))),
@@ -3831,11 +4006,22 @@ fn sp(e: &Expr, param: &str, arg: &Expr, binds: &[String]) -> Expr {
                 to: Box::new(sp(to, param, arg, binds)),
             }
         }
-        Expr::Deriv { var, body } => {
+        Expr::Deriv { var, body, .. } => {
             let binds2 = push_bind(binds, var);
+            // A derivative taken w.r.t. the function's own parameter is a
+            // function generator: `g(x) = d/dx(x^2)` means "the derivative,
+            // evaluated at the argument". The capture-avoidance rename
+            // detaches the variable from its value, so carry the argument
+            // in the node (Deriv::point) instead of relying on the env.
+            let point = if var == param || *var == format!("#{param}") {
+                Some(Box::new(arg.clone()))
+            } else {
+                None
+            };
             Expr::Deriv {
                 var: var.clone(),
                 body: Box::new(sp(body, param, arg, &binds2)),
+                point,
             }
         }
         Expr::Fact(a) => Expr::Fact(Box::new(sp(a, param, arg, binds))),

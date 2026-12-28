@@ -241,7 +241,7 @@ fn fmt_num(n: f64) -> String {
     } else {
         let s = format!("{:.4}", n);
         let t = s.trim_end_matches('0').trim_end_matches('.');
-        if t.is_empty() || t == "-" || t == "-0" {
+        if t.is_empty() || t == "-" || t == "0" || t == "-0" {
             format!("{:e}", n)
         } else {
             t.to_string()
@@ -438,7 +438,7 @@ fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
                 Blk::text(&integral_inline(var, body, from, to))
             }
         }
-        Expr::Deriv { var, body } => {
+        Expr::Deriv { var, body, .. } => {
             // Leibniz d/dx stays on one line like every other division,
             // with the body trailing it.
             let head = Blk::text(&format!("d/d{var}"));
@@ -596,7 +596,7 @@ fn inline(e: &Expr) -> String {
                 inline(to)
             )
         }
-        Expr::Deriv { var, body } => format!("d/d{var}({})", inline(body)),
+        Expr::Deriv { var, body, .. } => format!("d/d{var}({})", inline(body)),
         other => expr_block(other).lines.join(""),
     }
 }

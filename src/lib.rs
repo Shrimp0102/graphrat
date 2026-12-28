@@ -492,7 +492,11 @@ fn free_x_bound(e: &parser::Expr, bound: &[&str]) -> bool {
             }
         }
         // d/dx of anything is a function of x in general — stay conservative.
-        Expr::Deriv { var, body } => var == "x" || free_x_bound(body, bound),
+        Expr::Deriv { var, body, point } => {
+            var == "x"
+                || free_x_bound(body, bound)
+                || point.as_ref().is_some_and(|p| free_x_bound(p, bound))
+        }
         Expr::Piecewise { branches, default } => {
             branches.iter().any(|(cond, val)| {
                 cond.checks
@@ -1068,7 +1072,7 @@ fn split_bounds_suffix(rhs: &str) -> (String, Option<(f64, f64, f64)>) {
         }
     }
     let (lo, hi, step) = (vals[0], vals[1], vals[2]);
-    if lo.is_nan() || hi.is_nan() || step.is_nan() || lo > hi || step <= 0.0 {
+    if !lo.is_finite() || !hi.is_finite() || !step.is_finite() || lo > hi || step <= 0.0 {
         return (rhs.to_string(), None);
     }
     let base: String = chars[..open].iter().collect();
@@ -2145,7 +2149,11 @@ impl App {
         let span = self.viewport.x_span();
         let cur = self.table_step.unwrap_or_else(|| grid_step(span));
         let next = if increase { cur * 2.0 } else { cur / 2.0 };
-        self.table_step = Some(next.clamp(1e-9, span));
+        // Deep zooms shrink `span` below the historical 1e-9 floor, and
+        // clamp() panics when min > max — floor at the span instead so
+        // the step always stays inside the visible window.
+        let floor = 1e-9f64.min(span);
+        self.table_step = Some(next.clamp(floor, span));
         self.status_note = Some(format!(
             "table step: {}",
             fmt_num(self.table_step.unwrap_or(cur))
@@ -5055,10 +5063,25 @@ fn bisect_sign_changes(g: impl Fn(f64) -> f64, x_min: f64, x_max: f64, max: usiz
             }
             let root = (lo + hi) / 2.0;
             let gr = g(root);
-            let tol = 1e-8 * glo.abs().max(1.0);
+            // Scale-aware acceptance: the residual must be small relative
+            // to the bracket's own magnitude. The old absolute floor
+            // (`.max(1.0)`) accepted a jump from -1e-10 to +1e-10 as a
+            // "root". The continuity probe samples g just left and right
+            // of the candidate: a true crossing is continuous there, a
+            // jump straddles two different values. The scale anchors on
+            // the bracket endpoints — including the case where the left
+            // endpoint is an exact zero (glo would otherwise collapse).
+            let scale = glo.abs().max(prev_y.abs()).max(y.abs());
+            let tol = 1e-8 * scale;
+            let probe = (hi - lo) * 0.01 + 1e-300;
+            let gl = g(root - probe);
+            let gh = g(root + probe);
+            let continuous =
+                gl.is_finite() && gh.is_finite() && (gl - gh).abs() <= (1e-6 * scale).max(1e-300);
             if resolved
                 && gr.is_finite()
                 && gr.abs() <= tol
+                && continuous
                 && roots.last().is_none_or(|r| (r - root).abs() > dedupe)
             {
                 roots.push(root);
@@ -8298,7 +8321,14 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
         ));
     }
     out.push_str(&format!("selected {}\n", app.selected));
-    std::fs::write(path, out)
+    // Atomic save: write to a sibling temp file, then rename into place.
+    // A crash mid-write can then never leave a truncated session behind —
+    // the old file either survives whole or is replaced whole.
+    let tmp = path.with_extension("gr.tmp");
+    std::fs::write(&tmp, &out)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Restore app state from a session file written by [`save_session`].
@@ -8319,6 +8349,7 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     let mut user_vars: Vec<(String, String)> = Vec::new();
     let mut user_funcs: Vec<(String, (String, String))> = Vec::new();
     let mut selected = 0usize;
+    let mut seen_header = false;
     for (i, line) in text.lines().enumerate() {
         let line = line.trim_end();
         if line.is_empty() {
@@ -8337,6 +8368,7 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
                 if v != "1" && v != "2" && v != "3" && v != "4" {
                     return Err(bad("unsupported session version"));
                 }
+                seen_header = true;
             }
             "viewport" => {
                 // v4 adds the axis scale as a fifth token; v1-3 files
@@ -8398,7 +8430,15 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
                 if nums.len() < 3 {
                     return Err(bad("pbound needs 3 numbers"));
                 }
-                param_bounds.push((name, (nums[0], nums[1], nums[2])));
+                // Validate before storing: reversed, non-finite or
+                // non-positive-step ranges would poison every later
+                // clamp() (nudge, animation tick).
+                let (lo, hi, step) = (nums[0], nums[1], nums[2]);
+                if !lo.is_finite() || !hi.is_finite() || !step.is_finite() || lo > hi || step <= 0.0
+                {
+                    return Err(bad("pbound needs finite lo <= hi and a positive step"));
+                }
+                param_bounds.push((name, (lo, hi, step)));
             }
             "def" => {
                 // "def v <name> <rhs...>" or "def f <name> <param> <rhs...>"
@@ -8462,6 +8502,11 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
             }
             other => return Err(bad(&format!("unknown directive {other:?}"))),
         }
+    }
+    // An empty or header-less file is not a session: refuse it so a
+    // stray or truncated load can never erase the live document.
+    if !seen_header {
+        return Err("missing session header".into());
     }
     // Validate every curve before touching app state. A curve line that
     // looks like a definition is rejected — definitions live on `def` lines.
