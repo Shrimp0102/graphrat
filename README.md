@@ -76,8 +76,11 @@ implicit forms, single letters that aren't `x` or `y` are slider parameters.
 Each scene is a regular graphrat document — a slider-driven wireframe, a
 Keplerian point-list disk, a damped harmonograph — rendered 72 frames
 headlessly and encoded with the `image` crate (a dev-dependency, so the
-shipped binary stays codec-free). Every loop closes exactly: frame 72 is
-frame 0. Regenerate with `cargo run --example animate -- gif all demos`.
+shipped binary stays codec-free). Frames are rasterised at 10×20 px per
+cell with the embedded JetBrains Mono (SIL OFL 1.1): anti-aliased glyphs
+for text and chrome, anti-aliased dot plots for braille curves. Every
+loop closes exactly: frame 72 is frame 0. Regenerate with
+`cargo run --example animate -- gif all demos`.
 
 ![rotating cube](demos/cube.gif)
 

@@ -26,8 +26,18 @@ fn demo_scenes_encode_valid_gifs() {
         // Logical screen descriptor: width and height follow the magic.
         let width = u16::from_le_bytes([bytes[6], bytes[7]]);
         let height = u16::from_le_bytes([bytes[8], bytes[9]]);
-        assert_eq!(width, demos::DEMO_WIDTH * 8, "{}: width", scene.name);
-        assert_eq!(height, demos::DEMO_HEIGHT * 16, "{}: height", scene.name);
+        assert_eq!(
+            u32::from(width),
+            u32::from(demos::DEMO_WIDTH) * demos::BLOCK_W,
+            "{}: width",
+            scene.name
+        );
+        assert_eq!(
+            u32::from(height),
+            u32::from(demos::DEMO_HEIGHT) * demos::BLOCK_H,
+            "{}: height",
+            scene.name
+        );
         assert!(bytes.len() > 1000, "{}: gif too small", scene.name);
         // Four frames ⇒ at least four graphic control extensions (0x21 0xf9).
         let gces = bytes
@@ -45,8 +55,8 @@ fn encode(path: &Path, frames: &[Vec<u8>]) -> std::io::Result<()> {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::{Delay, Frame, RgbaImage};
 
-    let width = u32::from(demos::DEMO_WIDTH) * 8;
-    let height = u32::from(demos::DEMO_HEIGHT) * 16;
+    let width = u32::from(demos::DEMO_WIDTH) * demos::BLOCK_W;
+    let height = u32::from(demos::DEMO_HEIGHT) * demos::BLOCK_H;
     let file = fs::File::create(path)?;
     let mut encoder = GifEncoder::new(file);
     encoder

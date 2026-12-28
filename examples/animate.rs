@@ -17,7 +17,9 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use graphrat::demos::{self, DemoScene, DEMO_FRAMES, DEMO_FRAME_MS, DEMO_HEIGHT, DEMO_WIDTH};
+use graphrat::demos::{
+    self, DemoScene, BLOCK_H, BLOCK_W, DEMO_FRAMES, DEMO_FRAME_MS, DEMO_HEIGHT, DEMO_WIDTH,
+};
 use ratatui::{backend::TestBackend, Terminal};
 
 fn main() {
@@ -108,8 +110,8 @@ fn encode_gif(path: &Path, frames: &[Vec<u8>]) -> std::io::Result<()> {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::{Delay, Frame};
 
-    let width = u32::from(DEMO_WIDTH) * 8;
-    let height = u32::from(DEMO_HEIGHT) * 16;
+    let width = u32::from(DEMO_WIDTH) * BLOCK_W;
+    let height = u32::from(DEMO_HEIGHT) * BLOCK_H;
     let file = File::create(path)?;
     let mut encoder = GifEncoder::new(file);
     encoder

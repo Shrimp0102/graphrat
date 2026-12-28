@@ -14,6 +14,7 @@ crossterm = "0.29"
 toml = "0.8"
 # Stretch: PNG raster export (SVG export is dependency-free).
 image = { version = "0.25", default-features = false, features = ["png"] }
+fontdue = "0.9.5"
 
 [dev-dependencies]
 # GIF feature only for the demo-animation example/tests — keeps the shipped

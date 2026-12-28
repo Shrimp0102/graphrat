@@ -20,6 +20,7 @@
 //! leak into the shipped binary.
 
 use ratatui::{backend::TestBackend, buffer::Cell, style::Color, Terminal};
+use std::collections::HashMap;
 
 use crate::{App, CANVAS_BG, TEXT_COLOR};
 
@@ -32,8 +33,13 @@ pub const DEMO_FRAME_MS: u32 = 50;
 /// undistorted in both the TUI and the GIF.
 pub const DEMO_WIDTH: u16 = 100;
 pub const DEMO_HEIGHT: u16 = 24;
-const BLOCK_W: u32 = 8;
-const BLOCK_H: u32 = 16;
+/// Pixel size of one terminal cell in rasterised frames.
+pub const BLOCK_W: u32 = 10;
+pub const BLOCK_H: u32 = 20;
+
+/// Pixel size of the embedded monospace font; the ~0.6 em JetBrains Mono
+/// advance fits the cell width with a little letter-spacing.
+const FONT_PX: f32 = 15.0;
 
 const TAU: f64 = std::f64::consts::TAU;
 
@@ -269,15 +275,89 @@ pub const SCENES: &[DemoScene] = &[
     },
 ];
 
-/// Rasterised frame size in bytes: `DEMO_WIDTH*8 × DEMO_HEIGHT*16` pixels,
-/// three bytes each.
+/// Rasterised frame size in bytes: `DEMO_WIDTH*BLOCK_W × DEMO_HEIGHT*BLOCK_H`
+/// pixels, three bytes each.
 pub fn px_size() -> usize {
     (u32::from(DEMO_WIDTH) * BLOCK_W * u32::from(DEMO_HEIGHT) * BLOCK_H * 3) as usize
 }
 
-/// Render `app` headlessly and rasterise the buffer to RGB pixels: each
-/// cell becomes an 8×16 block coloured by its glyph's foreground (canvas
-/// background for blank cells). Returns [`px_size`] bytes.
+/// One rasterised glyph: coverage bitmap plus its placement inside the cell.
+struct Glyph {
+    w: usize,
+    h: usize,
+    /// X offset of the bitmap's left edge from the cell's left edge.
+    dx: i32,
+    /// Y offset of the bitmap's top edge from the cell's top edge.
+    dy: i32,
+    /// Coverage, row-major top-to-bottom, 0-255.
+    cov: Vec<u8>,
+}
+
+/// Lazily rasterised glyph cache over the embedded JetBrains Mono (SIL
+/// OFL 1.1 — see `assets/fonts/OFL.txt`). Coverage is colour-independent,
+/// so each glyph rasterises once and is tinted at blit time.
+struct GlyphCache {
+    glyphs: HashMap<char, Option<Glyph>>,
+}
+
+impl GlyphCache {
+    fn new() -> Self {
+        Self {
+            glyphs: HashMap::new(),
+        }
+    }
+
+    fn font() -> &'static fontdue::Font {
+        static FONT: std::sync::OnceLock<fontdue::Font> = std::sync::OnceLock::new();
+        FONT.get_or_init(|| {
+            fontdue::Font::from_bytes(
+                &include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")[..],
+                fontdue::FontSettings {
+                    scale: FONT_PX,
+                    ..Default::default()
+                },
+            )
+            .expect("embedded JetBrains Mono parses")
+        })
+    }
+
+    /// Rasterise `ch` on first use; blank and unmapped chars cache as None.
+    fn get(&mut self, ch: char) -> Option<&Glyph> {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.glyphs.entry(ch) {
+            let font = Self::font();
+            let (m, cov) = font.rasterize(ch, FONT_PX);
+            let glyph = if cov.is_empty() {
+                None
+            } else {
+                // Centre the advance width in the cell and the em box
+                // vertically; fontdue bitmaps are top-to-bottom and `ymin`
+                // is the bottom-most ink edge relative to the baseline.
+                let lm = font
+                    .horizontal_line_metrics(FONT_PX)
+                    .expect("horizontal line metrics");
+                let baseline = (BLOCK_H as f32 - (lm.ascent - lm.descent)) / 2.0 + lm.ascent;
+                let dy = baseline as i32 - (m.ymin + m.height as i32);
+                let dx = ((BLOCK_W as f32 - m.advance_width) / 2.0).round() as i32;
+                Some(Glyph {
+                    w: m.width,
+                    h: m.height,
+                    dx,
+                    dy,
+                    cov,
+                })
+            };
+            slot.insert(glyph);
+        }
+        self.glyphs.get(&ch).and_then(|g| g.as_ref())
+    }
+}
+
+/// Render `app` headlessly and rasterise the buffer to RGB pixels: every
+/// cell gets its background, then its glyph is drawn into it — text and
+/// box drawing through the embedded font, braille as anti-aliased dots.
+/// Two passes: backgrounds first, then all glyphs, so ink that overshoots
+/// a cell edge (box-drawing connectors) blends onto already-filled
+/// neighbours instead of being painted over. Returns [`px_size`] bytes.
 pub fn frame_to_rgb(app: &mut App) -> Vec<u8> {
     let mut term = Terminal::new(TestBackend::new(DEMO_WIDTH, DEMO_HEIGHT)).expect("backend");
     term.draw(|f| crate::render(app, f)).expect("draw");
@@ -285,36 +365,147 @@ pub fn frame_to_rgb(app: &mut App) -> Vec<u8> {
     let mut px = vec![0u8; px_size()];
     for y in 0..DEMO_HEIGHT {
         for x in 0..DEMO_WIDTH {
-            let (r, g, b) = cell_rgb(&buf[(x, y)]);
-            for dy in 0..BLOCK_H {
-                let row = ((y as u32 * BLOCK_H + dy) * u32::from(DEMO_WIDTH) * BLOCK_W) as usize;
-                for dx in 0..BLOCK_W {
-                    let off = (row + (x as u32 * BLOCK_W + dx) as usize) * 3;
-                    px[off] = r;
-                    px[off + 1] = g;
-                    px[off + 2] = b;
-                }
+            let (_, bg) = cell_colors(&buf[(x, y)]);
+            fill_cell(&mut px, x as u32, y as u32, bg);
+        }
+    }
+    let mut cache = GlyphCache::new();
+    for y in 0..DEMO_HEIGHT {
+        for x in 0..DEMO_WIDTH {
+            let cell = &buf[(x, y)];
+            let Some(ch) = cell.symbol().chars().next() else {
+                continue;
+            };
+            if ch == ' ' {
+                continue;
+            }
+            let (fg, _) = cell_colors(cell);
+            if (0x2800..=0x28FF).contains(&u32::from(ch)) {
+                draw_braille(&mut px, x as u32, y as u32, ch, fg);
+            } else {
+                blit_glyph(&mut cache, &mut px, x as u32, y as u32, ch, fg);
             }
         }
     }
     px
 }
 
-/// Colour of one cell as RGB: drawn glyphs take their foreground, blank
-/// cells the canvas background. Reset colours fall back to the theme
-/// constants; the named ANSI colours get Catppuccin values.
-fn cell_rgb(cell: &Cell) -> (u8, u8, u8) {
-    let sym = cell.symbol();
-    let blank = sym.is_empty() || sym == " ";
-    let color = if blank { cell.bg } else { cell.fg };
-    if matches!(color, Color::Reset) {
-        return if blank {
-            rgb_of(CANVAS_BG)
-        } else {
-            rgb_of(TEXT_COLOR)
-        };
+/// Resolve one cell to (foreground, background): drawn glyphs take their
+/// foreground (theme text colour on Reset); backgrounds take the canvas
+/// colour on Reset. Named ANSI colours get Catppuccin values via [`rgb_of`].
+fn cell_colors(cell: &Cell) -> ((u8, u8, u8), (u8, u8, u8)) {
+    let fg = if matches!(cell.fg, Color::Reset) {
+        rgb_of(TEXT_COLOR)
+    } else {
+        rgb_of(cell.fg)
+    };
+    let bg = if matches!(cell.bg, Color::Reset) {
+        rgb_of(CANVAS_BG)
+    } else {
+        rgb_of(cell.bg)
+    };
+    (fg, bg)
+}
+
+/// Fill one cell's pixel rectangle with a solid colour.
+fn fill_cell(px: &mut [u8], cx: u32, cy: u32, rgb: (u8, u8, u8)) {
+    let row_px = u32::from(DEMO_WIDTH) * BLOCK_W;
+    for dy in 0..BLOCK_H {
+        let row = ((cy * BLOCK_H + dy) * row_px) as usize;
+        for dx in 0..BLOCK_W {
+            let off = (row + (cx * BLOCK_W + dx) as usize) * 3;
+            px[off] = rgb.0;
+            px[off + 1] = rgb.1;
+            px[off + 2] = rgb.2;
+        }
     }
-    rgb_of(color)
+}
+
+/// Alpha-blend `fg` over the pixel at `off` by coverage `a` (0..=1).
+fn blend_at(px: &mut [u8], off: usize, fg: (u8, u8, u8), a: f32) {
+    px[off] = blend_chan(px[off], fg.0, a);
+    px[off + 1] = blend_chan(px[off + 1], fg.1, a);
+    px[off + 2] = blend_chan(px[off + 2], fg.2, a);
+}
+
+fn blend_chan(bg: u8, fg: u8, a: f32) -> u8 {
+    (bg as f32 * (1.0 - a) + fg as f32 * a).round() as u8
+}
+
+/// Blit a cached font glyph into cell (cx, cy), tinted `fg`.
+fn blit_glyph(cache: &mut GlyphCache, px: &mut [u8], cx: u32, cy: u32, ch: char, fg: (u8, u8, u8)) {
+    let Some(g) = cache.get(ch) else { return };
+    let row_px = u32::from(DEMO_WIDTH) * BLOCK_W;
+    let img_h = px.len() / (3 * row_px as usize);
+    for row in 0..g.h {
+        let y = (cy * BLOCK_H) as i32 + g.dy + row as i32;
+        if y < 0 || y >= img_h as i32 {
+            continue;
+        }
+        for col in 0..g.w {
+            let cov = g.cov[row * g.w + col];
+            if cov == 0 {
+                continue;
+            }
+            let x = (cx * BLOCK_W) as i32 + g.dx + col as i32;
+            if x < 0 || x >= row_px as i32 {
+                continue;
+            }
+            blend_at(
+                px,
+                ((y as usize) * row_px as usize + x as usize) * 3,
+                fg,
+                cov as f32 / 255.0,
+            );
+        }
+    }
+}
+
+/// Draw one braille cell (U+2800..U+28FF) as anti-aliased dots: a 2×4 dot
+/// grid where bits 0-7 are dots 1-8 — left column top-to-bottom dots
+/// 1, 2, 3, 7, right column 4, 5, 6, 8.
+fn draw_braille(px: &mut [u8], cx: u32, cy: u32, ch: char, fg: (u8, u8, u8)) {
+    let bits = u32::from(ch) - 0x2800;
+    if bits == 0 {
+        return;
+    }
+    const DOTS: [(u32, u32, u32); 8] = [
+        (0, 0, 0),
+        (1, 0, 1),
+        (2, 0, 2),
+        (6, 0, 3),
+        (3, 1, 0),
+        (4, 1, 1),
+        (5, 1, 2),
+        (7, 1, 3),
+    ];
+    let row_px = u32::from(DEMO_WIDTH) * BLOCK_W;
+    let img_h = px.len() / (3 * row_px as usize);
+    let cell_w = BLOCK_W as f32;
+    let cell_h = BLOCK_H as f32;
+    let radius = 1.7f32;
+    for (bit, col, row) in DOTS {
+        if bits & (1 << bit) == 0 {
+            continue;
+        }
+        let center_x = cx as f32 * cell_w + (col as f32 + 0.5) * cell_w / 2.0;
+        let center_y = cy as f32 * cell_h + (row as f32 + 0.5) * cell_h / 4.0;
+        let x0 = (center_x - radius - 1.0).max(0.0) as usize;
+        let x1 = (center_x + radius + 1.0).min(row_px as f32 - 1.0) as usize;
+        let y0 = (center_y - radius - 1.0).max(0.0) as usize;
+        let y1 = (center_y + radius + 1.0).min(img_h as f32 - 1.0) as usize;
+        for py in y0..=y1 {
+            for px_x in x0..=x1 {
+                let dist = (((px_x as f32 + 0.5) - center_x).powi(2)
+                    + ((py as f32 + 0.5) - center_y).powi(2))
+                .sqrt();
+                let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_at(px, (py * row_px as usize + px_x) * 3, fg, cov);
+                }
+            }
+        }
+    }
 }
 
 /// Best-effort RGB for a ratatui colour (the theme and palette only use
@@ -428,32 +619,47 @@ mod tests {
         set_cube_angle(&mut app, 0.7);
         let px = frame_to_rgb(&mut app);
         assert_eq!(px.len(), px_size());
-        // Pin the block layout: every pixel of every 8x16 block must equal
-        // its cell's colour. A stride/indexing bug (the v0.18.0 rasteriser
-        // wrote at pixel_offset + 3*px instead of (pixel_offset + px) * 3)
-        // bleeds neighbouring cells into blocks and leaves whole regions of
-        // the image untouched, so this fails on exactly that regression.
+        // Stride/indexing regression: the v0.18.0 rasteriser wrote at
+        // pixel_offset + 3*px instead of (pixel_offset + px) * 3, bleeding
+        // neighbouring cells and leaving whole regions untouched. The canvas
+        // and panel backgrounds are #11111b / #1e1e2e, so any pure black
+        // pixel means an unwritten region.
+        let black = px.chunks(3).filter(|p| p == &[0, 0, 0]).count();
+        assert_eq!(black, 0, "{black} pure-black pixels — unwritten region");
+        // Every drawn cell must actually paint ink somewhere in its block.
         let mut term = Terminal::new(TestBackend::new(DEMO_WIDTH, DEMO_HEIGHT)).expect("backend");
         term.draw(|f| crate::render(&mut app, f)).expect("draw");
         let buf = term.backend().buffer().clone();
         let row_px = u32::from(DEMO_WIDTH) * BLOCK_W;
+        let mut inked = 0;
         for y in 0..DEMO_HEIGHT {
             for x in 0..DEMO_WIDTH {
-                let (r, g, b) = cell_rgb(&buf[(x, y)]);
-                for dy in 0..BLOCK_H {
+                let cell = &buf[(x, y)];
+                let sym = cell.symbol();
+                if sym.is_empty() || sym == " " {
+                    continue;
+                }
+                let (fg, bg) = cell_colors(cell);
+                if fg == bg {
+                    continue; // invisible by design
+                }
+                let mut differs = false;
+                'outer: for dy in 0..BLOCK_H {
                     let row = ((y as u32 * BLOCK_H + dy) * row_px) as usize;
                     for dx in 0..BLOCK_W {
                         let off = (row + (x as u32 * BLOCK_W + dx) as usize) * 3;
-                        assert_eq!(
-                            &px[off..off + 3],
-                            &[r, g, b],
-                            "block ({x},{y}) pixel ({dx},{dy})"
-                        );
+                        if [px[off], px[off + 1], px[off + 2]] != [bg.0, bg.1, bg.2] {
+                            differs = true;
+                            break 'outer;
+                        }
                     }
                 }
+                assert!(differs, "cell ({x},{y}) symbol {sym:?} drew no ink");
+                inked += 1;
             }
         }
-        // Not a flat image: the wireframe paints cells unlike the canvas.
+        assert!(inked > 500, "suspiciously few drawn cells: {inked}");
+        // Anti-aliased glyphs and dots give the frame a real colour range.
         let mut distinct = std::collections::HashSet::new();
         for chunk in px.chunks(3) {
             distinct.insert([chunk[0], chunk[1], chunk[2]]);
@@ -462,5 +668,61 @@ mod tests {
             }
         }
         assert!(distinct.len() > 2, "frame looks flat");
+    }
+
+    #[test]
+    fn glyph_cache_places_ink_inside_the_cell() {
+        let mut cache = GlyphCache::new();
+        assert!(cache.get(' ').is_none(), "space has no ink");
+        for ch in ['A', 'x', 'p', 'q', '0', '{', '┼', '█', 'π', '·'] {
+            let g = cache.get(ch).unwrap_or_else(|| panic!("{ch:?} rasterises"));
+            assert!(g.w > 0 && g.h > 0);
+            let top = g.dy;
+            let bottom = g.dy + g.h as i32;
+            // Box-drawing glyphs intentionally overshoot the em box so
+            // they connect across cells; the blit clips at cell edges, so
+            // a few px of bleed is expected and fine.
+            assert!(
+                top >= -3,
+                "{ch:?}: ink starts far above the cell (dy={top})"
+            );
+            assert!(
+                bottom <= BLOCK_H as i32 + 3,
+                "{ch:?}: ink ends far below the cell ({bottom})"
+            );
+            assert!(
+                g.dx >= -3 && g.dx + g.w as i32 <= BLOCK_W as i32 + 3,
+                "{ch:?}: ink overflows the cell width"
+            );
+            assert!(g.cov.iter().any(|&c| c > 0), "{ch:?}: empty coverage");
+        }
+    }
+
+    #[test]
+    fn braille_dots_land_in_the_right_quadrants() {
+        // All eight dots paint every quadrant of the cell.
+        let mut px = vec![0u8; px_size()];
+        draw_braille(&mut px, 1, 1, '\u{28FF}', (255, 80, 80));
+        let row_px = u32::from(DEMO_WIDTH) * BLOCK_W;
+        let ink = |x: u32, y: u32| {
+            let o = ((y * row_px + x) as usize) * 3;
+            px[o] > 100
+        };
+        let (cx, cy) = (10, 20); // cell (1, 1) origin
+        assert!(ink(cx + 2, cy + 2), "top-left dot missing");
+        assert!(ink(cx + 7, cy + 7), "mid-right dot missing");
+        assert!(ink(cx + 2, cy + 17), "bottom-left dot missing");
+        assert!(ink(cx + 7, cy + 17), "bottom-right dot missing");
+        // Dots 1+2 only (U+2803): left column, top two rows — the right
+        // column of the cell stays untouched.
+        let mut px2 = vec![0u8; px_size()];
+        draw_braille(&mut px2, 0, 0, '\u{2803}', (255, 80, 80));
+        assert!(px2[(2 * row_px as usize + 2) * 3] > 100, "dot 1 missing");
+        for y in 0..BLOCK_H {
+            for x in 5..BLOCK_W {
+                let o = ((y * row_px + x) as usize) * 3;
+                assert_eq!(px2[o], 0, "dot bleed into right column at ({x},{y})");
+            }
+        }
     }
 }
