@@ -289,7 +289,7 @@ pub fn frame_to_rgb(app: &mut App) -> Vec<u8> {
             for dy in 0..BLOCK_H {
                 let row = ((y as u32 * BLOCK_H + dy) * u32::from(DEMO_WIDTH) * BLOCK_W) as usize;
                 for dx in 0..BLOCK_W {
-                    let off = row + (x as u32 * BLOCK_W + dx) as usize * 3;
+                    let off = (row + (x as u32 * BLOCK_W + dx) as usize) * 3;
                     px[off] = r;
                     px[off + 1] = g;
                     px[off + 2] = b;
@@ -428,6 +428,31 @@ mod tests {
         set_cube_angle(&mut app, 0.7);
         let px = frame_to_rgb(&mut app);
         assert_eq!(px.len(), px_size());
+        // Pin the block layout: every pixel of every 8x16 block must equal
+        // its cell's colour. A stride/indexing bug (the v0.18.0 rasteriser
+        // wrote at pixel_offset + 3*px instead of (pixel_offset + px) * 3)
+        // bleeds neighbouring cells into blocks and leaves whole regions of
+        // the image untouched, so this fails on exactly that regression.
+        let mut term = Terminal::new(TestBackend::new(DEMO_WIDTH, DEMO_HEIGHT)).expect("backend");
+        term.draw(|f| crate::render(&mut app, f)).expect("draw");
+        let buf = term.backend().buffer().clone();
+        let row_px = u32::from(DEMO_WIDTH) * BLOCK_W;
+        for y in 0..DEMO_HEIGHT {
+            for x in 0..DEMO_WIDTH {
+                let (r, g, b) = cell_rgb(&buf[(x, y)]);
+                for dy in 0..BLOCK_H {
+                    let row = ((y as u32 * BLOCK_H + dy) * row_px) as usize;
+                    for dx in 0..BLOCK_W {
+                        let off = (row + (x as u32 * BLOCK_W + dx) as usize) * 3;
+                        assert_eq!(
+                            &px[off..off + 3],
+                            &[r, g, b],
+                            "block ({x},{y}) pixel ({dx},{dy})"
+                        );
+                    }
+                }
+            }
+        }
         // Not a flat image: the wireframe paints cells unlike the canvas.
         let mut distinct = std::collections::HashSet::new();
         for chunk in px.chunks(3) {

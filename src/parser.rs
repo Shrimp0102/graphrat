@@ -2938,9 +2938,18 @@ fn simpson_panels<'a>(
 /// to the same wrong value on every grid that is a multiple of its period,
 /// so agreement between two such grids proves nothing. An odd panel count
 /// would break the Simpson 1-4-2 weight pattern, so the cross-check stays
-/// on valid even grids. When the grids disagree the cross-check estimate is
-/// reported; a NaN (exhausted work budget, pole in range) propagates as an
-/// unresolved estimate instead of a silent aliasing.
+/// on valid even grids.
+///
+/// When the grids DISAGREE the estimate is not accepted nor rejected: one
+/// of the two is aliased, and neither can be trusted in isolation (for
+/// `cos(130*pi*x)` the refinement sequence is right and `n*2+2 = 130` is
+/// the aliased grid — it samples the integrand exactly at its sign
+/// flips; for `cos(256*pi*x)` the reverse holds). Aliasing washes out as
+/// the panel count grows past the integrand's frequency, so disagreement
+/// keeps the refinement going, and the cross-check runs again at exhaustion.
+/// Persistent disagreement there is reported as the cross-check estimate
+/// (unresolved); a NaN (exhausted work budget, pole in range) propagates
+/// the same way instead of a silent aliasing.
 fn simpson<'a>(body: &'a Expr, var: &'a str, env: &mut Vec<(&'a str, f64)>, a: f64, b: f64) -> f64 {
     if a == b {
         return 0.0;
@@ -2955,11 +2964,12 @@ fn simpson<'a>(body: &'a Expr, var: &'a str, env: &mut Vec<(&'a str, f64)>, a: f
         let next = simpson_panels(body, var, env, a, b, n * 2);
         if (next - prev).abs() <= tol * next.abs().max(1.0) {
             let alt = simpson_panels(body, var, env, a, b, n * 2 + 2);
-            return if (next - alt).abs() <= tol * alt.abs().max(1.0) {
-                next
-            } else {
-                alt
-            };
+            if (next - alt).abs() <= tol * alt.abs().max(1.0) {
+                return next;
+            }
+            // Grids disagree: one is aliased. Keep refining — aliasing
+            // resolves as n grows past the integrand's frequency — instead
+            // of trusting either estimate. Bounded by max_refine.
         }
         prev = next;
         n *= 2;
