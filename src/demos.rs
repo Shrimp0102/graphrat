@@ -924,9 +924,14 @@ pub fn interference_document(t: f64) -> App {
     let p = 2.0 * t;
     let q = 1.35 * t.sin();
     for &(level, rgb) in WAVE_LEVELS {
+        // Second source's phase is p − q, so the term reads
+        // cos(3r2 − p + q) exactly as the caption and doc say. The old
+        // `p + q` made it cos(3r2 − p − q) — the phase offset drifted the
+        // wrong way (caught at t = π/2, away from phase zero where the
+        // two agree).
         let expr = format!(
             "cos(3*sqrt((x+3)^2+y^2)-{p:.6}) + cos(3*sqrt((x-3)^2+y^2)-{:.6}) = {level}",
-            p + q
+            p - q
         );
         app.add_expression(&expr)
             .unwrap_or_else(|e| panic!("contour must parse: {e}"));

@@ -372,6 +372,13 @@ pub(crate) const GREEK_VARS: [&str; 19] = [
     "nu", "xi", "rho", "sigma", "upsilon", "chi", "psi", "omega",
 ];
 
+/// Numeric constants built into the evaluator. These are never slider
+/// parameters and are never replaced by parameter substitution — even when
+/// a stale session or a hand-edited parameter map contains a colliding
+/// name (`e` used to become a slider defaulting to 1, so `e^x` plotted
+/// the horizontal line `1^x` and `ln(e)` evaluated to 0).
+pub(crate) const BUILTIN_CONSTANTS: [&str; 3] = ["e", "pi", "tau"];
+
 /// Trig/hyperbolic names that support the Desmos `sin^-1(x)` inverse syntax.
 fn inverse_trig_name(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -1634,6 +1641,35 @@ fn top_level_pos(toks: &[Token], pred: impl Fn(&TokenKind) -> bool) -> Option<us
         }
     }
     None
+}
+
+/// True when the input takes the explicit function declaration form
+/// (`y = ...`).
+///
+/// This distinguishes a horizontal line like `y = 3` — a declared
+/// function whose value happens to be constant, and one that should
+/// render like any other curve — from a bare constant expression (a
+/// number, a definite integral, a sum), which is a *value*: it shows
+/// "= value" in the sidebar and draws no curve.
+pub fn declares_explicit_form(input: &str) -> bool {
+    let Ok(toks) = tokenize(input) else {
+        return false;
+    };
+    // Mirrors parse_form's `y =` branch: first token the identifier `y`,
+    // second the equality.
+    matches!(
+        toks.first(),
+        Some(Token {
+            kind: TokenKind::Ident(n),
+            ..
+        }) if n == "y"
+    ) && matches!(
+        toks.get(1),
+        Some(Token {
+            kind: TokenKind::Eq,
+            ..
+        })
+    )
 }
 
 /// Classify the expression part of a curve (everything before any
@@ -2971,11 +3007,15 @@ const K15_TO_K7_W: [f64; 15] = [
 ];
 
 /// Adaptive-subdivision parameters shared across the recursion; `budget`
-/// is decremented as evaluations are consumed.
+/// is decremented as evaluations are consumed.  `scale` is the pre-scan's
+/// max |y| times the interval span — the natural magnitude of the integral
+/// — used to tell a cap-depth panel that hides a pole from one whose
+/// estimate is negligibly small.
 struct GkCfg {
     tol: f64,
     max_depth: usize,
     budget: i64,
+    scale: f64,
 }
 
 /// One Gauss–Kronrod panel, subdividing recursively while the embedded
@@ -3016,8 +3056,23 @@ fn gk_subdivide<'a>(
         return f64::NAN;
     }
     let converged = (k15 - k7).abs() <= cfg.tol * k15.abs().max(1.0);
-    let value = if converged || depth >= cfg.max_depth {
+    let value = if converged {
         k15 * half
+    } else if depth >= cfg.max_depth {
+        // The error test still fails at the depth cap.  Decide by the
+        // panel's own estimate against the pre-scan's scale: a panel
+        // whose estimate is large relative to that scale hides a pole —
+        // the integral is unresolved (int(1/x^2) through 0 used to
+        // return 2.6e9 from cap-depth panels).  A panel whose estimate
+        // is negligible against the scale contributes nothing either
+        // way — accept it (an integrable endpoint singularity like
+        // sqrt(t) reaches the cap with a tiny, harmless estimate, and
+        // NaN-ing it would lose the whole integral).
+        if (k15 * half).abs() > 1e-4 * cfg.scale {
+            f64::NAN
+        } else {
+            k15 * half
+        }
     } else {
         let l = gk_subdivide(body, var, env, a, mid, depth + 1, cfg);
         let r = gk_subdivide(body, var, env, mid, b, depth + 1, cfg);
@@ -3068,7 +3123,12 @@ fn adaptive_integrate<'a>(
     }
     let fast = FAST_EVAL.get();
     let (scan_n, tol, max_depth, budget0): (usize, f64, usize, i64) = if fast {
-        (64, 1e-5, 12, 500)
+        // Budget must cover the pre-scan plus the subdivision chain
+        // around endpoint singularities (sqrt(t): the panels containing
+        // 0 refine one per level until the cap, ~25 panels ≈ 400 evals).
+        // At 500 the pre-scan alone ate a quarter of it, the chain ran
+        // out of budget, and the curve vanished to NaN while panning.
+        (64, 1e-5, 12, 8192)
     } else {
         (2048, 1e-12, 26, 4_000_000)
     };
@@ -3076,6 +3136,7 @@ fn adaptive_integrate<'a>(
         tol,
         max_depth,
         budget: budget0,
+        scale: 0.0,
     };
     let span = b - a;
     let steps = 2 * scan_n;
@@ -3098,15 +3159,20 @@ fn adaptive_integrate<'a>(
         ys.push(y);
     }
     let max_abs = ys.iter().fold(0.0f64, |m, &y| m.max(y.abs()));
-    let tau = 1e-9 * max_abs;
+    cfg.scale = max_abs * span;
 
-    // Mark hot scan intervals (large values or rapid variation), merging
-    // consecutive marks into runs.
+    // Mark hot scan intervals: rapid variation between adjacent samples
+    // or a sign flip across the interval (both indicate structure a
+    // coarse panel could miss). The old criterion also fired on any
+    // `|y| > tau`, which over-marked on a non-zero background: the whole
+    // domain merged into one run, the depth-0 panel's nodes missed the
+    // narrow peak entirely (k15 ≈ k7 ≈ background), and it "converged"
+    // without the peak — `int(1 + exp(-1e8*(x-0.37)^2), x, 0, 1)` lost
+    // the peak's area. Variation and sign-flip tests are scale-relative,
+    // so they still catch peaks on zero backgrounds.
     let mut runs: Vec<(f64, f64)> = Vec::new();
     for i in 0..steps {
-        let hot = ys[i].abs() > tau
-            || ys[i + 1].abs() > tau
-            || (ys[i + 1] - ys[i]).abs() > 1e-3 * max_abs;
+        let hot = (ys[i + 1] - ys[i]).abs() > 1e-3 * max_abs || (ys[i] > 0.0) != (ys[i + 1] > 0.0);
         if !hot {
             continue;
         }
@@ -3194,6 +3260,7 @@ pub fn param_names(kind: &Parsed) -> Vec<String> {
         // Desmos-style Greek-letter names; `t` stays the parametric
         // variable.
         let is_param = !(exclude_t && v == "t")
+            && !BUILTIN_CONSTANTS.contains(&v.as_str())
             && ((v.len() == 1 && v.as_bytes()[0].is_ascii_lowercase() && v != "x" && v != "y")
                 || GREEK_VARS.contains(&v.as_str()));
         if is_param && !out.contains(&v) {
@@ -3270,12 +3337,17 @@ fn subst_inner(
 ) -> Expr {
     match expr {
         Expr::Num(n) => Expr::Num(*n),
-        Expr::Var(n) => match skip.contains(&n.as_str()) {
-            true => Expr::Var(n.clone()),
-            false => params
-                .get(n)
-                .map_or_else(|| Expr::Var(n.clone()), |v| Expr::Num(*v)),
-        },
+        Expr::Var(n) => {
+            // Bound variables and built-in constants are never substituted:
+            // a stale parameter named `e` must not override Euler's number.
+            if skip.contains(&n.as_str()) || BUILTIN_CONSTANTS.contains(&n.as_str()) {
+                Expr::Var(n.clone())
+            } else {
+                params
+                    .get(n)
+                    .map_or_else(|| Expr::Var(n.clone()), |v| Expr::Num(*v))
+            }
+        }
         Expr::Neg(a) => Expr::Neg(Box::new(subst_inner(a, params, skip))),
         Expr::Add(a, b) => Expr::Add(
             Box::new(subst_inner(a, params, skip)),
@@ -4413,6 +4485,40 @@ mod tests {
         assert!(parse_curve("(x, 2)").is_err());
         assert!(parse_curve("(2, x)").is_err());
         assert!(parse_curve("(2, theta)").is_err());
+    }
+
+    #[test]
+    fn builtin_constants_are_not_sliders() {
+        // Regression: `e` was slider-eligible (single lowercase letter),
+        // so `e^x` created a slider defaulting to 1 and plotted 1^x.
+        for expr in ["e^x", "ln(e)", "e*x", "2^e"] {
+            let kind = curve(expr);
+            assert!(
+                !param_names(&kind).contains(&"e".to_string()),
+                "{expr} made `e` a slider: {:?}",
+                param_names(&kind)
+            );
+        }
+        // pi/tau were already multi-letter, but guard them too.
+        let kind = curve("sin(pi*x) + tau*x");
+        assert!(param_names(&kind).is_empty());
+        // A stale parameter map (e.g. a hand-edited session) must not
+        // substitute over the built-in constants.
+        let mut params = std::collections::HashMap::new();
+        params.insert("e".to_string(), 7.0);
+        params.insert("pi".to_string(), 3.0);
+        let e = parse_expression("e^x").unwrap();
+        let sub = subst_params(&e, &params);
+        assert!(
+            (eval(&sub, 1.0) - std::f64::consts::E).abs() < 1e-12,
+            "stale param `e` overrode Euler's number"
+        );
+        let ln_e = parse_expression("ln(e)").unwrap();
+        assert!((eval(&ln_e, 0.0) - 1.0).abs() < 1e-12);
+        // Real sliders still substitute.
+        params.insert("a".to_string(), 2.5);
+        let ax = parse_expression("a*x").unwrap();
+        assert!((eval(&subst_params(&ax, &params), 2.0) - 5.0).abs() < 1e-12);
     }
 
     #[test]

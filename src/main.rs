@@ -117,6 +117,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             other => exprs.push(other.to_string()),
         }
     }
+    // Fractal one-liner export: `graphrat --export-png out.png
+    // "mandelbrot()"`.  The fractal calls are not graph expressions —
+    // through the normal path they became empty plots that all looked
+    // alike — so render them directly instead.
+    if exprs.len() == 1 {
+        if let (Some(path), Some(state)) = (
+            export_png_path.as_ref(),
+            graphrat::fractal::FractalState::from_expr(&exprs[0]),
+        ) {
+            let mut state = state;
+            state.supersample = true; // one-shot export: antialias edges
+            let (w, h): (u32, u32) = (1200, 800);
+            let plot = graphrat::fractal::render(&state, w, h, 1, None);
+            let img =
+                image::RgbImage::from_raw(w, h, plot).ok_or("fractal render size mismatch")?;
+            img.save(path)
+                .map_err(|e| format!("PNG export failed: {e}"))?;
+            println!("PNG export: {}", path.display());
+            return Ok(());
+        }
+    }
     // Precedence: explicit flag > config file > built-in default (transparent).
     let cfg = match graphrat::config::load(config_path.as_deref()) {
         Ok(c) => c,

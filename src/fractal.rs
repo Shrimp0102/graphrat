@@ -132,6 +132,33 @@ impl FractalState {
         let mag = (3.4 / width.max(f64::MIN_POSITIVE)).log2().max(0.0);
         (150.0 + 80.0 * mag).clamp(150.0, 1500.0) as u32
     }
+
+    /// Parse a fractal one-liner — `mandelbrot()`, `julia(re, im)`,
+    /// `burningship()` — into its state.  Returns `None` for anything
+    /// else, so callers can fall back to treating the text as a graph
+    /// expression.  Used by the CLI's `--export-png` path, where these
+    /// calls are not graph expressions and used to render as empty plots.
+    pub fn from_expr(expr: &str) -> Option<Self> {
+        let e = expr.trim().trim_end_matches(';').trim();
+        let lower = e.to_lowercase();
+        if lower == "mandelbrot()" {
+            Some(Self::mandelbrot())
+        } else if lower == "burningship()" {
+            Some(Self::burning_ship())
+        } else if let Some(rest) = lower.strip_prefix("julia(") {
+            let args: Vec<&str> = rest.trim_end_matches(')').split(',').collect();
+            if args.len() == 2 {
+                if let (Ok(re), Ok(im)) =
+                    (args[0].trim().parse::<f64>(), args[1].trim().parse::<f64>())
+                {
+                    return Some(Self::julia(re, im));
+                }
+            }
+            None
+        } else {
+            None
+        }
+    }
 }
 
 /// Viewport width below which f64 sampling no longer resolves legitimate
@@ -266,6 +293,13 @@ pub fn render(
 ) -> Vec<u8> {
     let scale = scale.max(1);
     let (w, h) = (width / scale, height / scale);
+    if w == 0 || h == 0 {
+        // Requested size smaller than the scale (e.g. a 1×1 viewport at
+        // scale 2): no source pixels exist to upscale.  Return a black
+        // frame at the requested size instead of underflowing `h - 1`
+        // in the nearest-neighbour pass below.
+        return vec![0u8; (width as usize) * (height as usize) * 3];
+    }
     // Empty start: the worker bands below extend into exactly w*h*3 bytes.
     let mut out = Vec::with_capacity((w * h * 3) as usize);
     let iterations = st.iterations;

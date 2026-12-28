@@ -417,6 +417,16 @@ impl Curve {
     pub fn constant_value(&self) -> Option<f64> {
         self.const_val
     }
+
+    /// True when this curve is a bare constant *value* rather than a
+    /// function declaration. A bare x-free expression (a number, a
+    /// definite integral, a finite sum) evaluates to a value: it shows
+    /// "= value" in the sidebar and draws no curve. A declared form
+    /// (`y = 3`) is a function whose value happens to be constant — it
+    /// renders as a horizontal line like any other curve.
+    pub fn is_bare_value(&self) -> bool {
+        self.const_val.is_some() && !parser::declares_explicit_form(&self.input)
+    }
 }
 
 /// Evaluate `kind` as an x-free constant (the body formerly inlined in
@@ -1711,7 +1721,8 @@ impl App {
 
     /// M4: adjust the active parameter of the selected curve by `delta`
     /// (snapped to the parameter's step grid — its configured step when
-    /// one is set, else 0.1 — and clamped to its bounds).
+    /// one is set, else 0.1 — anchored at the parameter's minimum, and
+    /// clamped to its bounds).
     pub fn nudge_param(&mut self, delta: f64) {
         if let Some((name, value)) = self.active_param().map(|(n, v)| (n.to_string(), v)) {
             let (lo, hi, step) = self
@@ -1719,7 +1730,13 @@ impl App {
                 .get(&name)
                 .copied()
                 .unwrap_or((-10.0, 10.0, 0.1));
-            let snapped = ((value + delta) / step).round() * step;
+            // Anchor the step grid at the declared minimum: from `a=1`
+            // with step 2 the grid is {1, 3, 5, ...}, so one `]` lands on
+            // 3. The old zero-anchored grid rounded (1+2)/2 = 1.5 up to 2
+            // and produced 4 — a value no keyboard step could ever reach,
+            // and one the animation (which steps from the current value)
+            // never produced either.
+            let snapped = lo + ((value - lo + delta) / step).round() * step;
             let value = (snapped.clamp(lo, hi) * 1e10).round() / 1e10;
             self.set_param(&name, value);
         }
@@ -1771,6 +1788,10 @@ impl App {
             .copied()
             .unwrap_or((-10.0, 10.0, 0.1));
         let mut next = value + dir * step;
+        // Snap to the same minimum-anchored step grid `nudge_param` uses,
+        // so keyboard and animation agree from any start (the test
+        // compares them tick-for-tick from the slider's minimum).
+        next = lo + ((next - lo) / step).round() * step;
         if next >= hi {
             next = hi;
             if let Some(a) = self.animation.as_mut() {
@@ -2266,6 +2287,13 @@ impl App {
         self.user_vars = snap.user_vars.clone();
         self.user_funcs = snap.user_funcs.clone();
         self.param_bounds = snap.param_bounds.clone();
+        // Restore the slider values BEFORE rebuilding the curves:
+        // `with_defaults` bakes the current parameter map into each kind, so
+        // rebuilding first left the canvas showing the post-change values
+        // while the sidebar displayed the snapshot's (undo/redo used to
+        // restore the displayed value but not the plotted curve).
+        self.params = snap.params.clone();
+        self.param_idx = snap.param_idx;
         let (defs_v, defs_f) = self.compiled_defs();
         let mut curves = Vec::with_capacity(snap.curves.len());
         for (input, visible, color_idx) in &snap.curves {
@@ -2290,8 +2318,6 @@ impl App {
             }
         }
         self.curves = curves;
-        self.params = snap.params;
-        self.param_idx = snap.param_idx;
         self.selected = snap.selected.min(self.curves.len().saturating_sub(1));
         // Stale interactions never survive an undo.
         self.editing = None;
@@ -3016,15 +3042,22 @@ impl App {
             }
             KeyCode::Enter => {
                 let input = self.input_buffer.trim().to_string();
-                match self.editing.take() {
+                match self.editing {
                     Some(idx) => {
                         // Editing an existing curve: commit replaces it and
-                        // leaves input mode; an empty commit cancels.
+                        // leaves input mode; an empty commit cancels. A
+                        // rejected commit KEEPS `editing` set, so typing a
+                        // fix and pressing Enter again replaces the original
+                        // curve instead of adding a duplicate (the old code
+                        // took the index up front, leaving "x" + "x+2" as two
+                        // curves after a corrected syntax error).
                         if input.is_empty() {
+                            self.editing = None;
                             self.exit_input();
                         } else {
                             match self.replace_expression(idx, &input) {
                                 Ok(()) => {
+                                    self.editing = None;
                                     self.push_history(&input);
                                     self.exit_input();
                                 }
@@ -3742,8 +3775,10 @@ impl App {
             if !c.visible {
                 continue;
             }
-            // Constants are not functions on the graph — nothing to trace.
-            if c.constant_value().is_some() {
+            // Bare constant VALUES are not functions on the graph —
+            // nothing to trace. Declared forms (`y = 3`) are functions
+            // and trace like any other curve.
+            if c.is_bare_value() {
                 continue;
             }
             match &c.kind {
@@ -4010,7 +4045,7 @@ impl App {
             .curves
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.visible && c.constant_value().is_none())
+            .filter(|(_, c)| c.visible && !c.is_bare_value())
             .filter_map(|(i, c)| match &c.kind {
                 parser::Parsed::Explicit(e) => Some((i, e)),
                 _ => None,
@@ -4416,7 +4451,9 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
         if lines.is_empty() {
             lines.push(String::new());
         }
-        if let Some(v) = curve.constant_value() {
+        // Only bare constant VALUES get the "= value" readout; declared
+        // forms (`y = 3`) are curves and say what they are.
+        if let Some(v) = curve.constant_value().filter(|_| curve.is_bare_value()) {
             if let Some(last) = lines.last_mut() {
                 *last = format!("{last} = {}", fmt_num(v));
             }
@@ -5029,6 +5066,12 @@ fn bisect_sign_changes(g: impl Fn(f64) -> f64, x_min: f64, x_max: f64, max: usiz
     let dedupe = step / 100.0;
     let mut prev_x = x_min;
     let mut prev_y = g(prev_x);
+    // The sample loop starts at i=1, so an exact zero AT the left
+    // boundary went missing; test `x_min` itself first (the root of
+    // `-x` on `[0, 1]` is exactly that boundary zero).
+    if prev_y == 0.0 && prev_y.is_finite() {
+        roots.push(prev_x);
+    }
     for i in 1..=ANALYSIS_SAMPLES {
         let x = x_min + step * i as f64;
         let y = g(x);
@@ -5074,7 +5117,15 @@ fn bisect_sign_changes(g: impl Fn(f64) -> f64, x_min: f64, x_max: f64, max: usiz
             // endpoint is an exact zero (glo would otherwise collapse).
             let scale = glo.abs().max(prev_y.abs()).max(y.abs());
             let tol = 1e-8 * scale;
-            let probe = (hi - lo) * 0.01 + 1e-300;
+            // The probe offset must be REPRESENTABLY distinct from the
+            // root: an offset below half an ulp rounds back onto it, and
+            // a jump sitting exactly at the root becomes invisible (the
+            // -1 -> +1e-12 step at 0.1 used to slip through that way).
+            // Floor it at a few ulps of the root and at a billionth of
+            // the original sample bracket (covers roots at zero).
+            let probe = ((hi - lo) * 0.01)
+                .max(root.abs() * f64::EPSILON * 8.0)
+                .max((x - prev_x) * 1e-9);
             let gl = g(root - probe);
             let gh = g(root + probe);
             let continuous =
@@ -5974,9 +6025,10 @@ fn draw_analysis_markers(buf: &mut Buffer, inner: Rect, vp: &Viewport, app: &App
         .curves
         .iter()
         .filter(|c| c.visible)
-        // Constants are not functions on the graph — no roots/extrema/
-        // intersections for them, matching the plot skip.
-        .filter(|c| c.constant_value().is_none())
+        // Bare constant values are not functions on the graph — no
+        // roots/extrema/intersections for them, matching the plot skip.
+        // Declared forms (`y = 3`) participate like any other curve.
+        .filter(|c| !c.is_bare_value())
         .filter_map(|c| match &c.kind {
             parser::Parsed::Explicit(e) => Some((c, e)),
             _ => None,
@@ -6455,10 +6507,11 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
         PARAM_SAMPLES
     };
     for curve in app.curves.iter().filter(|c| c.visible) {
-        // Constants (definite integrals, numeric sums) are numbers, not
-        // functions: the sidebar shows their "= value" and the plot stays
-        // clean — no flat line to hunt for the answer on.
-        if curve.constant_value().is_some() {
+        // Bare constant VALUES (definite integrals, numeric sums) are
+        // numbers, not functions: the sidebar shows their "= value" and
+        // the plot stays clean — no flat line to hunt for the answer on.
+        // Declared forms (`y = 3`) are functions and draw the line.
+        if curve.is_bare_value() {
             continue;
         }
         let (kind, restriction, domain) = curve_parts(&curve.kind);
@@ -7942,9 +7995,9 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
             w = X_W as usize
         ))];
         for (ci, c) in cols.iter().enumerate() {
-            let cell = if c.constant_value().is_some() {
-                // Constants are not functions of x — same "-" as polar /
-                // parametric columns.
+            let cell = if c.is_bare_value() {
+                // Bare constant values are not functions of x — same "-"
+                // as polar / parametric columns. Declared forms evaluate.
                 "-".to_string()
             } else {
                 match c.point_at(x_disp) {
@@ -8322,11 +8375,34 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
         ));
     }
     out.push_str(&format!("selected {}\n", app.selected));
-    // Atomic save: write to a sibling temp file, then rename into place.
-    // A crash mid-write can then never leave a truncated session behind —
-    // the old file either survives whole or is replaced whole.
-    let tmp = path.with_extension("gr.tmp");
-    std::fs::write(&tmp, &out)?;
+    // Atomic save: write to a unique sibling temp file created exclusively,
+    // then rename into place. A crash mid-write can then never leave a
+    // truncated session behind — the old file either survives whole or is
+    // replaced whole. The temp name is created with `create_new` so it can
+    // never consume a pre-existing unrelated file (a fixed `.gr.tmp`
+    // sibling used to be silently overwritten); collisions step to a
+    // numbered variant, and only the file this call created is cleaned up.
+    let mut tmp = path.with_extension("gr.tmp");
+    let mut counter = 0usize;
+    let mut file = loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                counter += 1;
+                tmp = path.with_extension(format!("gr.tmp{counter}"));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = std::io::Write::write_all(&mut file, out.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -8661,9 +8737,10 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
     let lattice = Rect::new(0, 0, (w / 2).max(2) as u16, (h / 2).max(2) as u16);
     let x_samples = (w as usize) * 2;
     for curve in app.curves.iter().filter(|c| c.visible) {
-        // Constants are numbers, not functions — same skip as plot_curves,
-        // so exports match the on-screen plot.
-        if curve.constant_value().is_some() {
+        // Bare constant values are numbers, not functions — same skip as
+        // plot_curves, so exports match the on-screen plot. Declared forms
+        // (`y = 3`) export like any other curve.
+        if curve.is_bare_value() {
             continue;
         }
         let (kind, restriction, domain) = curve_parts(&curve.kind);
@@ -8853,9 +8930,9 @@ fn build_scene(app: &App, w: u32, h: u32) -> Scene {
         .curves
         .iter()
         .filter(|c| c.visible)
-        // Constants are not functions on the graph — no roots/extrema/
-        // intersections for them, matching the plot skip.
-        .filter(|c| c.constant_value().is_none())
+        // Bare constant values are not functions on the graph — no
+        // roots/extrema/intersections for them, matching the plot skip.
+        .filter(|c| !c.is_bare_value())
         .filter_map(|c| match &c.kind {
             parser::Parsed::Explicit(e) => Some((c, e)),
             _ => None,
