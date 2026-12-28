@@ -74,7 +74,7 @@ implicit forms, single letters that aren't `x` or `y` are slider parameters.
 ## Demos
 
 Each scene is a regular graphrat document — a slider-driven wireframe, a
-Keplerian point-list disk, a damped harmonograph — rendered 72 frames
+Keplerian shearing-streak disk, a damped harmonograph — rendered 72 frames
 headlessly and encoded with the `image` crate (a dev-dependency, so the
 shipped binary stays codec-free). Frames are rasterised at 10×20 px per
 cell with the embedded JetBrains Mono (SIL OFL 1.1): anti-aliased glyphs
@@ -89,9 +89,9 @@ slider `a` (also animates live in the TUI: press space).
 
 ![accretion disk](demos/accretion-disk.gif)
 
-**accretion-disk** — differential rotation around a black hole: 15
-point-list rings on a heat ramp, phase-quantised per ring so the loop
-closes exactly.
+**accretion-disk** — differential rotation around a black hole: shearing
+comet streaks on a heat ramp, each band's rotation an integer multiple of
+the loop phase (Kepler's r^-3/2 law), so frame 72 is frame 0 exactly.
 
 ![harmonograph](demos/harmonograph.gif)
 

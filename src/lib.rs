@@ -9,6 +9,7 @@ pub mod parser;
 pub mod pretty;
 
 pub mod demos;
+pub mod fractal;
 
 use std::collections::{BTreeMap, HashMap};
 
