@@ -81,26 +81,30 @@ closes exactly: the final frame is the first.
 ### Flagship exports
 
 The two showpieces render at 1440×810 — a composited shell (title,
-formula, legend, indicators) around a 1420×700 plot region.
+formula, legend, indicators) around a 1420×700 plot region. The GIFs
+below are half-resolution previews; full-resolution exports are
+generated on demand (commands below).
 
-![Mandelbrot deep zoom](demos/mandelbrot.png)
+![Mandelbrot deep zoom](demos/mandelbrot-preview.gif)
 
 **mandelbrot** — a 300-frame descent into Seahorse Valley from 1× to
 2,048×: escape-time rendering with smooth iteration coloring, a
 cosine-eased zoom cycle that turns around softly at maximum depth and
 loops seamlessly, and viewport-relative drift so motion stays visible at
-every scale. Still: `cargo run --example animate -- png mandelbrot
-<frame>`; full animation: `-- gif mandelbrot` (~54 MB, generated on
-demand, not committed).
+every scale. Full export (300 frames, ~54 MB):
+`cargo run --example animate -- gif mandelbrot`; the preview above:
+`-- gif mandelbrot demos --scale 2 --every 2 --suffix -preview`; stills:
+`-- png mandelbrot <frame>`.
 
-![two-source interference](demos/interference.png)
+![two-source interference](demos/interference-preview.gif)
 
 **interference** — a 150-frame phase field from two coherent point
 sources, drawn by the real implicit-equation parser: contour levels of
 the combined wave run through marching squares and the curve renderer —
 crests in cyan/teal, troughs in lavender/violet, gold source points.
-Full animation: `cargo run --example animate -- gif interference`
-(~12 MB, generated on demand).
+Full export (~12 MB): `cargo run --example animate -- gif interference`;
+the preview above: `-- gif interference demos --scale 2 --every 2
+--suffix -preview`.
 
 ### Terminal scenes
 

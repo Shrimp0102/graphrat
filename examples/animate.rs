@@ -36,7 +36,7 @@ fn main() {
     let mode = args.first().map(String::as_str).unwrap_or("frames");
     // Shorthand: a bare demo name (`animate -- mandelbrot`) exports its GIF.
     if is_demo_name(mode) {
-        write_gifs(mode, &PathBuf::from("demos"));
+        write_gifs(mode, &PathBuf::from("demos"), 1, 1, "");
         return;
     }
     match mode {
@@ -49,9 +49,56 @@ fn main() {
             print_frames(scene, count);
         }
         "gif" => {
-            let target = args.get(1).map(String::as_str).unwrap_or("all");
-            let outdir = PathBuf::from(args.get(2).map(String::as_str).unwrap_or("demos"));
-            write_gifs(target, &outdir);
+            // `gif [demo|all] [outdir] [--scale N] [--every M] [--suffix S]`
+            // --scale N halves resolution (N=2 → half width/height, must
+            // divide exactly); --every M keeps every M-th frame and scales
+            // the delay by M (same wall-clock loop, fewer frames); --suffix
+            // names the file `<demo><suffix>.gif` so previews don't clobber
+            // full exports.
+            let mut target = "all";
+            let mut outdir = PathBuf::from("demos");
+            let mut scale = 1u32;
+            let mut every = 1u32;
+            let mut suffix = String::new();
+            let mut positional: Vec<&str> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--scale" => {
+                        scale = args
+                            .get(i + 1)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| panic!("--scale needs a number"));
+                        i += 2;
+                    }
+                    "--every" => {
+                        every = args
+                            .get(i + 1)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| panic!("--every needs a number"));
+                        i += 2;
+                    }
+                    "--suffix" => {
+                        suffix = args
+                            .get(i + 1)
+                            .cloned()
+                            .unwrap_or_else(|| panic!("--suffix needs a value"));
+                        i += 2;
+                    }
+                    flag if flag.starts_with("--") => panic!("unknown flag {flag}"),
+                    _ => {
+                        positional.push(args[i].as_str());
+                        i += 1;
+                    }
+                }
+            }
+            if let Some(t) = positional.first() {
+                target = t;
+            }
+            if let Some(o) = positional.get(1) {
+                outdir = PathBuf::from(o);
+            }
+            write_gifs(target, &outdir, scale, every, &suffix);
         }
         "mp4" => {
             let target = args.get(1).map(String::as_str).unwrap_or("all");
@@ -90,7 +137,8 @@ fn main() {
         other => {
             eprintln!("unknown mode `{other}`");
             eprintln!(
-                "usage: animate [frames [scene] [count] | gif [demo|all] [outdir] | \
+                "usage: animate [frames [scene] [count] | gif [demo|all] [outdir] \
+                 [--scale N] [--every M] [--suffix S] | \
                  mp4 [demo|all] [outdir] | png <demo> <frame> <path> | \
                  sheet <demo> [path] | qa [demo|all] | <demo>]"
             );
@@ -182,28 +230,43 @@ fn render_ascii(app: &mut graphrat::App) -> String {
 
 /// Write one GIF per demo (or just `target`) into `outdir`, then decode it
 /// back to verify frame count, dimensions and timing.
-fn write_gifs(target: &str, outdir: &Path) {
+fn write_gifs(target: &str, outdir: &Path, scale: u32, every: u32, suffix: &str) {
     std::fs::create_dir_all(outdir)
         .unwrap_or_else(|e| panic!("cannot create {}: {e}", outdir.display()));
+    let scale = scale.max(1);
+    let every = every.max(1);
     for demo in demos_for(target) {
-        let path = outdir.join(format!("{}.gif", demo.name()));
+        let path = outdir.join(format!("{}{suffix}.gif", demo.name()));
+        let (w, h) = demo.frame_size();
+        assert!(
+            w % scale == 0 && h % scale == 0,
+            "--scale {scale} does not divide {}×{}",
+            w,
+            h
+        );
+        let idx: Vec<usize> = (0..demo.frames()).step_by(every as usize).collect();
         let t0 = std::time::Instant::now();
-        let mut frames = Vec::with_capacity(demo.frames());
-        for f in 0..demo.frames() {
+        let mut frames = Vec::with_capacity(idx.len());
+        for &f in &idx {
             frames.push(demo.render_frame(f));
         }
-        encode_gif(&path, &frames, demo)
+        encode_gif(&path, &frames, demo, scale, every)
             .unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let (w, h) = demo.frame_size();
-        verify_gif(&path, demo.frames(), w, h, demo.frame_ms());
+        verify_gif(
+            &path,
+            idx.len(),
+            w / scale,
+            h / scale,
+            demo.frame_ms() * every,
+        );
         println!(
             "wrote {} — {} frames @ {}ms ({}×{}), {:.0} KB, rendered in {:.1}s",
             path.display(),
-            demo.frames(),
-            demo.frame_ms(),
-            w,
-            h,
+            idx.len(),
+            demo.frame_ms() * every,
+            w / scale,
+            h / scale,
             size as f64 / 1024.0,
             t0.elapsed().as_secs_f64()
         );
@@ -211,23 +274,38 @@ fn write_gifs(target: &str, outdir: &Path) {
 }
 
 /// Encode RGB frames (packed 3 bytes/pixel) as an endlessly looping GIF89a.
-fn encode_gif(path: &Path, frames: &[Vec<u8>], demo: &Demo) -> std::io::Result<()> {
+fn encode_gif(
+    path: &Path,
+    frames: &[Vec<u8>],
+    demo: &Demo,
+    scale: u32,
+    every: u32,
+) -> std::io::Result<()> {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::{Delay, Frame};
 
     let (width, height) = demo.frame_size();
+    let (sw, sh) = (width / scale, height / scale);
     let file = File::create(path)?;
     let mut encoder = GifEncoder::new(file);
     encoder
         .set_repeat(Repeat::Infinite)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let delay_ms = demo.frame_ms() * every;
     for rgb in frames {
         let img = rgb_to_rgba(width, height, rgb)?;
+        let img = if scale > 1 {
+            image::DynamicImage::ImageRgba8(img)
+                .resize(sw, sh, image::imageops::FilterType::Lanczos3)
+                .to_rgba8()
+        } else {
+            img
+        };
         // `from_numer_denom_ms(a, b)` is a fraction *in milliseconds*
         // (a/b ms), so a whole-ms delay is `(ms, 1)` — passing `(ms, 1000)`
         // encoded a sub-millisecond delay that truncated to 0 cs, making
         // every GIF play at maximum speed.
-        let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(demo.frame_ms(), 1));
+        let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
         encoder
             .encode_frame(frame)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
