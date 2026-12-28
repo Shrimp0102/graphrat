@@ -30,7 +30,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Paragraph},
+    widgets::{Block, BorderType, Clear, Paragraph},
     Frame,
 };
 
@@ -1484,6 +1484,14 @@ impl App {
                 }
                 _ => None,
             };
+            // Validate the candidate definition against the whole document
+            // BEFORE committing: the rhs must resolve through the other
+            // defs (a self-referential `a = a + 1` is circular), and every
+            // existing curve must still resolve through the new defs. On
+            // failure the previous valid definitions stay in place and the
+            // resolution error is surfaced — the graph never silently keeps
+            // stale kinds from a rejected definition.
+            self.check_def_change(&name, &rhs, param.as_deref())?;
             self.push_undo();
             match (param, bounds, seed) {
                 (None, None, _) => {
@@ -1563,6 +1571,41 @@ impl App {
             }
         }
         (vars, funcs)
+    }
+
+    /// Check that a candidate definition keeps the whole document
+    /// resolvable before it is committed: the definition's own rhs must
+    /// expand through the candidate defs (a self-referential `a = a + 1`
+    /// or `g(x) = g(x) + 1` fails expansion instead of looping), and every
+    /// existing curve must still resolve through them. Returns the first
+    /// failure; the caller commits nothing on error, so the previous valid
+    /// definitions stay in place.
+    fn check_def_change(&self, name: &str, rhs: &str, param: Option<&str>) -> Result<(), String> {
+        let parsed = parser::parse_expression(rhs).map_err(|e| e.to_string())?;
+        let (mut vars, mut funcs) = self.compiled_defs();
+        match param {
+            None => {
+                vars.insert(name.to_string(), parsed.clone());
+                funcs.remove(name);
+            }
+            Some(p) => {
+                funcs.insert(name.to_string(), (p.to_string(), parsed.clone()));
+                vars.remove(name);
+            }
+        }
+        // The definition's own rhs must resolve through the candidate defs.
+        if let Err(e) = parser::subst_defs(&parsed, &vars, &funcs) {
+            return Err(format!("definition {name}: {e}"));
+        }
+        // Every existing curve must still resolve through the candidate defs.
+        for curve in &self.curves {
+            if let Err(e) = parser::parse_curve(&curve.input)
+                .and_then(|k| parser::subst_defs_kind(&k, &vars, &funcs))
+            {
+                return Err(format!("curve {:?}: {e}", curve.input));
+            }
+        }
+        Ok(())
     }
 
     /// Re-parse every curve through the current user definitions (called
@@ -2183,6 +2226,14 @@ impl App {
             return;
         }
         let snap = self.snapshot();
+        self.push_snapshot(snap);
+    }
+
+    /// Push a pre-captured snapshot onto the undo stack, clearing the redo
+    /// stack and enforcing the cap. Session load captures the document
+    /// before rebuilding and pushes only after the whole document is in
+    /// place, so a rejected load leaves no undo entry behind.
+    fn push_snapshot(&mut self, snap: UndoSnapshot) {
         self.undo_stack.push(snap);
         if self.undo_stack.len() > Self::UNDO_LIMIT {
             self.undo_stack.remove(0);
@@ -4972,10 +5023,18 @@ fn bisect_sign_changes(g: impl Fn(f64) -> f64, x_min: f64, x_max: f64, max: usiz
             // Sign change: refine by bisection.
             let (mut lo, mut hi) = (prev_x, x);
             let mut glo = prev_y;
+            // A pole also produces a sign change: bisection converges to
+            // the asymptote, where |g| diverges instead of vanishing.
+            // Reject the bracket outright on a non-finite midpoint, and
+            // require a small, scale-aware residual at the end before
+            // accepting the root (poles, discontinuous steps, and steep
+            // continuous crossings all behave differently here).
+            let mut resolved = true;
             for _ in 0..60 {
                 let mid = (lo + hi) / 2.0;
                 let gm = g(mid);
                 if !gm.is_finite() {
+                    resolved = false;
                     break;
                 }
                 if (glo > 0.0) != (gm > 0.0) {
@@ -4986,7 +5045,13 @@ fn bisect_sign_changes(g: impl Fn(f64) -> f64, x_min: f64, x_max: f64, max: usiz
                 }
             }
             let root = (lo + hi) / 2.0;
-            if roots.last().is_none_or(|r| (r - root).abs() > dedupe) {
+            let gr = g(root);
+            let tol = 1e-8 * glo.abs().max(1.0);
+            if resolved
+                && gr.is_finite()
+                && gr.abs() <= tol
+                && roots.last().is_none_or(|r| (r - root).abs() > dedupe)
+            {
                 roots.push(root);
             }
         }
@@ -6643,6 +6708,52 @@ fn plot_curves(buf: &mut Buffer, inner: Rect, app: &App) {
             }
         }
     }
+    // Observation markers last: data-list and point-list dots are what
+    // regression fits describe, so they are redrawn after every stroke —
+    // a fitted line or function later in the curve list would otherwise
+    // rasterize over the data (the review's `[1,2,7,10]` + `y~mx+b` case
+    // kept one of four dots visible). Redrawing a marker is idempotent.
+    for curve in app.curves.iter().filter(|c| c.visible) {
+        let (kind, _, _) = curve_parts(&curve.kind);
+        // Intentional catch-all: only observation markers are redrawn here;
+        // every other form already drew its final pixels in the loop above.
+        match kind {
+            parser::Parsed::List(values) => {
+                for (i, v) in values.iter().take(10_000).enumerate() {
+                    let (x, y) = (i as f64 + 1.0, *v);
+                    if vp.on_screen(x, y) {
+                        draw_marker(
+                            buf,
+                            inner,
+                            vp,
+                            x,
+                            y,
+                            marker_glyphs(app.markers_ascii)[2],
+                            Style::default().fg(curve.color).bg(app.theme.canvas()),
+                        );
+                    }
+                }
+            }
+            parser::Parsed::PointList(pts) => {
+                for (px, py) in pts.iter().take(10_000) {
+                    let (x, y) = (parser::eval(px, 0.0), parser::eval(py, 0.0));
+                    if !(x.is_finite() && y.is_finite()) || !vp.on_screen(x, y) {
+                        continue;
+                    }
+                    draw_marker(
+                        buf,
+                        inner,
+                        vp,
+                        x,
+                        y,
+                        marker_glyphs(app.markers_ascii)[2],
+                        Style::default().fg(curve.color).bg(app.theme.canvas()),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
     // M4 analysis markers on top of the curves. Skipped during an active
     // drag: root/extremum scanning costs ~512 samples per curve, and the
     // markers reappear immediately on mouse release.
@@ -8065,7 +8176,18 @@ fn render_help(app: &App, frame: &mut Frame) {
                 .style(Style::default().fg(DIM_TEXT).bg(PANEL_BG)),
         );
     }
-    frame.render_widget(Paragraph::new(text).block(block).scroll((scroll, 0)), card);
+    // Clear the card area first: the Paragraph is transparent where it has
+    // no glyph, so curve pixels underneath would show through the help
+    // overlay (a headless 100x24 test counted braille cells inside the
+    // card over sin(x)).
+    frame.render_widget(Clear, card);
+    frame.render_widget(
+        Paragraph::new(text)
+            .block(block)
+            .style(Style::default().bg(PANEL_BG))
+            .scroll((scroll, 0)),
+        card,
+    );
 }
 
 /// Default session file: `$HOME/.local/share/graphrat/session.gr`, or
@@ -8075,6 +8197,40 @@ pub fn default_session_path() -> std::path::PathBuf {
         .filter(|h| !h.is_empty())
         .map(|h| std::path::Path::new(&h).join(".local/share/graphrat/session.gr"))
         .unwrap_or_else(|| std::path::PathBuf::from("graphrat-session.gr"))
+}
+
+/// Axis-scale token for the v4 session format; v1-3 files carry no scale
+/// token and default to linear on load.
+fn scale_token(s: AxisScale) -> &'static str {
+    match s {
+        AxisScale::Linear => "lin",
+        AxisScale::SemiLogY => "logy",
+        AxisScale::LogLog => "loglog",
+    }
+}
+
+fn parse_scale_token(tok: &str) -> Option<AxisScale> {
+    match tok {
+        "lin" => Some(AxisScale::Linear),
+        "logy" => Some(AxisScale::SemiLogY),
+        "loglog" => Some(AxisScale::LogLog),
+        _ => None,
+    }
+}
+
+fn angle_token(m: parser::AngleMode) -> &'static str {
+    match m {
+        parser::AngleMode::Radians => "radians",
+        parser::AngleMode::Degrees => "degrees",
+    }
+}
+
+fn parse_angle_token(tok: &str) -> Option<parser::AngleMode> {
+    match tok {
+        "radians" => Some(parser::AngleMode::Radians),
+        "degrees" => Some(parser::AngleMode::Degrees),
+        _ => None,
+    }
 }
 
 /// Write the app state to `path` (M5 session save).
@@ -8090,11 +8246,16 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
     }
     let pal = palette(app.palette_idx);
     let mut out = String::new();
-    out.push_str("graphrat-session 3\n");
+    out.push_str("graphrat-session 4\n");
     out.push_str(&format!(
-        "viewport {} {} {} {}\n",
-        app.viewport.x_min, app.viewport.x_max, app.viewport.y_min, app.viewport.y_max
+        "viewport {} {} {} {} {}\n",
+        app.viewport.x_min,
+        app.viewport.x_max,
+        app.viewport.y_min,
+        app.viewport.y_max,
+        scale_token(app.viewport.scale)
     ));
+    out.push_str(&format!("angle {}\n", angle_token(app.angle_mode)));
     out.push_str(&format!("palette {}\n", app.palette_idx));
     out.push_str(&format!("equal_aspect {}\n", u8::from(app.equal_aspect)));
     let mut params: Vec<_> = app.params.iter().collect();
@@ -8133,13 +8294,16 @@ pub fn save_session(app: &App, path: &std::path::Path) -> std::io::Result<()> {
 
 /// Restore app state from a session file written by [`save_session`].
 ///
-/// Curves are re-parsed from their source text. Everything is validated
-/// before anything is applied, so a bad file leaves the app untouched.
+/// Curves are re-parsed from their source text, and the whole document is
+/// built atomically: any failure rolls the app back to its pre-load state
+/// and leaves the undo history untouched. A bad file never wipes the
+/// current graph.
 pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut viewport: Option<Viewport> = None;
     let mut palette_idx = 0usize;
     let mut equal_aspect = false;
+    let mut angle_mode: Option<parser::AngleMode> = None;
     let mut params: Vec<(String, f64)> = Vec::new();
     let mut param_bounds: Vec<(String, (f64, f64, f64))> = Vec::new();
     let mut curves: Vec<(bool, usize, String)> = Vec::new();
@@ -8156,27 +8320,44 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
         match f.next().unwrap_or_default() {
             "graphrat-session" => {
                 // v1: no user definitions. v2: adds `def` directives.
-                // v3: adds `pbound` (custom slider ranges).
+                // v3: adds `pbound` (custom slider ranges). v4: the
+                // viewport line carries the axis scale and an `angle`
+                // line is written; older files keep linear axes and the
+                // current angle mode.
                 let v = f.next().unwrap_or_default();
-                if v != "1" && v != "2" && v != "3" {
+                if v != "1" && v != "2" && v != "3" && v != "4" {
                     return Err(bad("unsupported session version"));
                 }
             }
             "viewport" => {
+                // v4 adds the axis scale as a fifth token; v1-3 files
+                // default to linear. Bounds must be finite and increasing
+                // (on log axes they are base-10 exponents — same check).
                 let nums: Result<Vec<f64>, _> = f.by_ref().take(4).map(str::parse).collect();
                 let nums = nums.map_err(|e| bad(&format!("viewport: {e}")))?;
                 if nums.len() < 4 {
                     return Err(bad("viewport needs 4 numbers"));
                 }
+                if !nums.iter().all(|v| v.is_finite()) || nums[0] >= nums[1] || nums[2] >= nums[3] {
+                    return Err(bad("viewport bounds must be finite and increasing"));
+                }
+                let scale = match f.next() {
+                    None => AxisScale::Linear,
+                    Some(tok) => parse_scale_token(tok).ok_or_else(|| bad("unknown axis scale"))?,
+                };
                 viewport = Some(Viewport {
                     x_min: nums[0],
                     x_max: nums[1],
                     y_min: nums[2],
                     y_max: nums[3],
-                    // Sessions store plain world bounds; restored views
-                    // are linear (scale is not persisted).
-                    scale: AxisScale::Linear,
+                    scale,
                 });
+            }
+            "angle" => {
+                let tok = f
+                    .next()
+                    .ok_or_else(|| bad("angle needs \"radians\" or \"degrees\""))?;
+                angle_mode = Some(parse_angle_token(tok).ok_or_else(|| bad("unknown angle mode"))?);
             }
             "palette" => {
                 palette_idx = f
@@ -8283,10 +8464,15 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
         }
         parser::parse_curve(input).map_err(|e| format!("curve {input:?}: {e}"))?;
     }
-    // Apply.
-    // Stretch: one undo snapshot spans the whole load — undo restores the
-    // pre-load document; the per-curve rebuild is not individually undoable.
-    app.push_undo();
+    // Apply atomically: capture the pre-load document, rebuild curves and
+    // defs on the live app, and roll back on ANY failure — a rejected load
+    // must leave the current curves, definitions, and undo history
+    // untouched. The old code cleared the graph first and bailed on the
+    // first failing curve, wiping the user's work and leaving `no_undo`
+    // set, so later edits piled into a single undo step. The undo entry is
+    // pushed once, only after the whole document is in place.
+    let rollback = app.snapshot();
+    let prev_angle = app.angle_mode;
     app.no_undo = true;
     app.curves.clear();
     app.params.clear();
@@ -8305,20 +8491,42 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     for (name, pf) in user_funcs {
         app.user_funcs.insert(name, pf);
     }
+    // Angle mode before curves: constant trig expressions cache their value
+    // at construction, so the curves must be built in the loaded mode.
+    if let Some(am) = angle_mode {
+        app.angle_mode = am;
+        parser::set_angle_mode(am);
+    }
+    let mut apply_err: Option<String> = None;
+    let pal = palette(palette_idx);
+    for (visible, color_idx, input) in curves {
+        if let Err(e) = app.add_expression(&input) {
+            apply_err = Some(format!("curve {input:?}: {e}"));
+            break;
+        }
+        let last = app.curves.len() - 1;
+        app.curves[last].visible = visible;
+        app.curves[last].color = pal[color_idx % pal.len()];
+    }
+    if let Some(e) = apply_err {
+        app.no_undo = false;
+        // restore_snapshot re-parses the restored curves, so put the angle
+        // mode back first — the pre-load document belongs to it.
+        app.angle_mode = prev_angle;
+        parser::set_angle_mode(prev_angle);
+        app.restore_snapshot(rollback);
+        return Err(e);
+    }
+    // Infallible state, applied only after the document rebuilt cleanly.
     if let Some(vp) = viewport {
         app.viewport = vp;
     }
     app.palette_idx = palette_idx;
     app.equal_aspect = equal_aspect;
-    let pal = palette(palette_idx);
-    for (visible, color_idx, input) in curves {
-        app.add_expression(&input)
-            .map_err(|e| format!("curve {input:?}: {e}"))?;
-        let last = app.curves.len() - 1;
-        app.curves[last].visible = visible;
-        app.curves[last].color = pal[color_idx % pal.len()];
-    }
     app.no_undo = false;
+    // One undo snapshot spans the whole load — undo restores the pre-load
+    // document; the per-curve rebuild is not individually undoable.
+    app.push_snapshot(rollback);
     app.selected = selected.min(app.curves.len().saturating_sub(1));
     app.param_idx = 0;
     app.trace = None;
@@ -11393,6 +11601,31 @@ unknown = 42
     }
 
     #[test]
+    fn roots_reject_poles_jumps_and_keep_steep_crossings() {
+        // 1/(x-0.1) has a pole at 0.1 but no root: bisection converges to
+        // the asymptote, where |g| diverges instead of vanishing, so the
+        // scale-aware residual check must reject the bracket.
+        assert!(
+            find_roots(|x| 1.0 / (x - 0.1), -5.0, 5.0, 8).is_empty(),
+            "pole reported as root"
+        );
+        // A jump discontinuity changes sign without passing through zero.
+        assert!(
+            find_roots(|x| if x < 2.0 { -1.0 } else { 1.0 }, -5.0, 5.0, 8).is_empty(),
+            "jump reported as root"
+        );
+        // tan on [0, pi]: the root at 0 is genuine; the pi/2 pole is not.
+        let roots = find_roots(|x| x.tan(), 0.0, std::f64::consts::PI, 8);
+        assert_eq!(roots.len(), 1, "only the root at 0, got {roots:?}");
+        assert!(roots[0].abs() < 1e-9);
+        // A steep but genuine crossing still resolves: the residual scales
+        // with the bracket's function values, not with the slope.
+        let roots = find_roots(|x| 1e6 * (x - 1.0), -5.0, 5.0, 8);
+        assert_eq!(roots.len(), 1);
+        assert!((roots[0] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn extrema_quadratic_min() {
         // x^2 has a minimum at x = 0.
         let ex = find_extrema(|x| x * x, -5.0, 5.0, 8);
@@ -11884,6 +12117,21 @@ unknown = 42
     }
 
     #[test]
+    fn observation_markers_survive_fitted_line() {
+        // Review regression case: a data list with a regression line over
+        // it — the fit rasterizes across the points, and before the
+        // layering fix one of the four dots got buried. Observation
+        // markers are redrawn after every stroke, so all four survive.
+        let mut app = App::default();
+        app.delete_last();
+        app.add_expression("[1, 2, 7, 10]").expect("data list");
+        app.add_expression("y~mx+b").expect("regression");
+        let buf = render_to_buffer(&mut app, 100, 30);
+        let dots = count_in_plot(&buf, 100, 30, |c| c.symbol() == "●");
+        assert_eq!(dots, 4, "all four data dots visible over the fit");
+    }
+
+    #[test]
     fn m4_set_param_clears_trace() {
         let mut app = App::default();
         app.delete_last();
@@ -12334,6 +12582,49 @@ unknown = 42
         let mut app = App::empty();
         load_session(&mut app, &path).expect("load");
         assert_eq!(app.selected, 0, "out-of-range selection clamped");
+    }
+
+    #[test]
+    fn load_session_rejects_bad_curve_preserving_document_and_undo() {
+        let tmp = TmpDir::new("rollback");
+        let path = tmp.0.join("session.gr");
+        // The curve references a circular definition (`a = a + 1` expands
+        // forever), so the failure happens while curves are being applied —
+        // past the parse-validation stage that rejects plain syntax errors.
+        // The load must roll the app back: the pre-load document, defs, and
+        // undo history survive intact.
+        std::fs::write(&path, "graphrat-session 4\ndef v a a + 1\ncurve 1 0 2a\n").unwrap();
+        let mut app = App::empty();
+        app.add_expression("x^2").expect("add");
+        let err = load_session(&mut app, &path).expect_err("circular def rejected");
+        assert!(err.contains("2a"), "{err}");
+        assert_eq!(app.curves.len(), 1, "pre-load curve untouched");
+        assert_eq!(app.curves[0].input, "x^2");
+        assert!(app.user_vars.is_empty(), "loaded defs rolled back");
+        // Undo still steps back to the blank pre-add document: the failed
+        // load neither pushed nor consumed an entry.
+        assert!(app.undo(), "undo available");
+        assert_eq!(app.curves.len(), 0, "undo restored the blank document");
+    }
+
+    #[test]
+    fn session_v4_roundtrip_scale_and_angle() {
+        let tmp = TmpDir::new("v4scale");
+        let path = tmp.0.join("session.gr");
+        let mut app = App::empty();
+        app.viewport.scale = AxisScale::LogLog;
+        app.angle_mode = parser::AngleMode::Degrees;
+        parser::set_angle_mode(parser::AngleMode::Degrees);
+        app.add_expression("log(x)").expect("add");
+        save_session(&app, &path).unwrap();
+        let mut app2 = App::empty();
+        load_session(&mut app2, &path).unwrap();
+        assert!(matches!(app2.viewport.scale, AxisScale::LogLog));
+        assert!(matches!(app2.angle_mode, parser::AngleMode::Degrees));
+        // One undo entry spans the whole load.
+        assert!(app2.undo());
+        assert_eq!(app2.curves.len(), 0);
+        parser::set_angle_mode(parser::AngleMode::Radians);
     }
 
     // ---- M6: macro record / replay ----
@@ -13027,6 +13318,28 @@ unknown = 42
     }
 
     #[test]
+    fn circular_definitions_rejected_document_stays_valid() {
+        let mut app = App::empty();
+        app.add_expression("a = 5").expect("def a");
+        app.add_expression("g(x) = x^2").expect("def g");
+        app.add_expression("y = a*g(x)").expect("curve");
+        // Self-references: the rhs must expand through the candidate defs
+        // without looping, so both are rejected before anything commits.
+        assert!(
+            app.add_expression("a = a + 1").is_err(),
+            "a = a + 1 rejected"
+        );
+        assert!(
+            app.add_expression("g(x) = g(x) + 1").is_err(),
+            "circular function rejected"
+        );
+        // Nothing was committed: the original definitions survive.
+        assert_eq!(app.user_vars.get("a").map(String::as_str), Some("5"));
+        // The document still resolves — a new curve through the defs parses.
+        app.add_expression("z = a + g(2)").expect("defs intact");
+    }
+
+    #[test]
     fn bounded_slider_step_and_clamp() {
         let mut app = App::empty();
         app.add_expression("a = 1 [0, 2, 0.5]").expect("add");
@@ -13583,7 +13896,12 @@ unknown = 42
         app.add_expression("y = a*g(x)").unwrap();
         save_session(&app, &path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("graphrat-session 3"));
+        assert!(text.contains("graphrat-session 4"));
+        // v4 persists the axis scale and the angle mode.
+        assert!(text.contains("angle radians"));
+        assert!(text
+            .lines()
+            .any(|l| l.starts_with("viewport ") && l.ends_with(" lin")));
         assert!(text.contains("def v a 3"));
         assert!(text.contains("def f g x x^2"));
         assert!(text.contains("pbound b 0 4 0.5"));

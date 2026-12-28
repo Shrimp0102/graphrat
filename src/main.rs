@@ -195,7 +195,15 @@ fn run(terminal: &mut DefaultTerminal, app: &mut graphrat::App) -> Result<(), Bo
         // Decay the recent-input counter: the render triggered by an event
         // (and the frames right after it) runs at coarse precision, so
         // keyboard pans and hover frames stay fluid on integral-heavy plots.
+        // When the counter expires the last drawn frame was still coarse
+        // (the event's frame rendered at input_hot > 0), so mark the frame
+        // dirty on the transition to zero: exactly one full-precision
+        // redraw follows the input burst, then the app goes idle again.
+        let prev_hot = app.input_hot;
         app.input_hot = app.input_hot.saturating_sub(1);
+        if prev_hot > 0 && app.input_hot == 0 {
+            dirty = true;
+        }
         if dirty {
             terminal.draw(|frame| graphrat::render(app, frame))?;
             dirty = false;

@@ -221,7 +221,10 @@ fn display_name(name: &str) -> String {
 }
 
 /// Number formatting for display: integers stay integers, fractions get up
-/// to four decimals with trailing zeros trimmed (Desmos-style).
+/// to four decimals with trailing zeros trimmed (Desmos-style). A value
+/// whose coefficient the four-decimal rounding would erase (0.00001) falls
+/// back to scientific notation — the display never claims a zero that
+/// isn't there.
 fn fmt_num(n: f64) -> String {
     if n.is_nan() {
         return "NaN".into();
@@ -237,7 +240,12 @@ fn fmt_num(n: f64) -> String {
         format!("{:.0}", n)
     } else {
         let s = format!("{:.4}", n);
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        let t = s.trim_end_matches('0').trim_end_matches('.');
+        if t.is_empty() || t == "-" || t == "-0" {
+            format!("{:e}", n)
+        } else {
+            t.to_string()
+        }
     }
 }
 
@@ -284,9 +292,11 @@ fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
         ),
         Expr::Mul(a, b) => {
             // Desmos juxtaposes a numeric coefficient with a variable
-            // (2x); everything else gets an explicit middot.
-            let juxtapose =
-                matches!(**a, Expr::Num(_)) && matches!(**b, Expr::Var(_) | Expr::Fact(_));
+            // (2x); everything else gets an explicit middot. A scientific-
+            // notation coefficient is NOT juxtaposed: "1e-5x" reads as
+            // 1e-5·x but looks like the x belongs in the exponent.
+            let juxtapose = matches!(**a, Expr::Num(n) if !fmt_num(n).contains('e'))
+                && matches!(**b, Expr::Var(_) | Expr::Fact(_));
             if juxtapose {
                 hstack(&child_ops(a, 3, stack_ops), &child_ops(b, 3, stack_ops), "")
             } else {
@@ -315,7 +325,14 @@ fn expr_block_ops(e: &Expr, stack_ops: bool) -> Blk {
             };
             match sup {
                 Some(sup) => {
-                    let mut b2 = base;
+                    // A power base that is itself a power must stay
+                    // parenthesized: `(x^2)^3` rendered as `x²³` reads as
+                    // x^(23).
+                    let mut b2 = if matches!(**a, Expr::Pow(..)) {
+                        parens(&base)
+                    } else {
+                        base
+                    };
                     if let Some(last) = b2.lines.last_mut() {
                         *last = format!("{last}{sup}");
                     }
@@ -526,8 +543,10 @@ fn inline(e: &Expr) -> String {
         }
         Expr::Pow(a, b) => {
             let base = inline(a);
-            // Group composite bases: "(x + 1)²", not "x + 1²".
-            let base = if prec(a) < 3 {
+            // Group composite bases: "(x + 1)²", not "x + 1²". A base that
+            // is itself a power also stays grouped: "(x²)³", not "x²³"
+            // (which reads as x^23).
+            let base = if prec(a) < 3 || matches!(**a, Expr::Pow(..)) {
                 format!("({base})")
             } else {
                 base

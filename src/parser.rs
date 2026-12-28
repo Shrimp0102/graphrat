@@ -184,6 +184,15 @@ impl Constraint {
 /// SIGSEGV/SIGABRT.
 const MAX_PARSE_DEPTH: usize = 64;
 const MAX_TOKENS: usize = 8192;
+/// Maximum `Expr` tree depth, measured at parse time. `MAX_PARSE_DEPTH`
+/// caps *nesting* depth, but flat chains (`1+1+1+...`) build left-leaning
+/// trees whose depth grows with the token count — and every recursive walk
+/// of the tree (eval, pretty-print, drop) costs stack per level. A
+/// 1000-term chain overflowed the ~2 MB libtest thread stack in the
+/// pretty-printer despite the expression being under the 8192-token cap.
+/// 256 keeps every recursive consumer within half the smallest stack this
+/// code runs on.
+const MAX_EXPR_DEPTH: usize = 256;
 
 /// Parse failure with a byte position into the input.
 #[derive(Debug, Clone, PartialEq)]
@@ -1981,7 +1990,80 @@ fn parse_with(
             position: parser.peek_pos(),
         });
     }
+    // Depth guard: a flat chain nests no calls, so MAX_PARSE_DEPTH never
+    // fires, but the left-leaning tree it builds is as deep as the chain
+    // is long — and every recursive walk of it (eval, pretty-print, drop)
+    // costs stack per level.
+    if expr_depth(&expr) > MAX_EXPR_DEPTH {
+        return Err(ParseError {
+            message: format!("expression too deep (limit {MAX_EXPR_DEPTH} levels)"),
+            position: 0,
+        });
+    }
     Ok(expr)
+}
+
+/// Tree depth of `expr`, measured iteratively: an explicit stack, because
+/// the measurement itself must not recurse into a possibly-deep tree.
+/// Early-exits as soon as the cap is exceeded.
+fn expr_depth(expr: &Expr) -> usize {
+    let mut stack: Vec<(&Expr, usize)> = vec![(expr, 1)];
+    let mut max = 1;
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max {
+            max = depth;
+        }
+        if max > MAX_EXPR_DEPTH {
+            return max;
+        }
+        match node {
+            Expr::Num(_) | Expr::Var(_) => {}
+            Expr::Neg(a) => stack.push((a, depth + 1)),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Pow(a, b) => {
+                stack.push((a, depth + 1));
+                stack.push((b, depth + 1));
+            }
+            Expr::Call(_, args) => {
+                for a in args {
+                    stack.push((a, depth + 1));
+                }
+            }
+            Expr::ListLit(items) => {
+                for it in items {
+                    stack.push((it, depth + 1));
+                }
+            }
+            Expr::Piecewise { branches, default } => {
+                for (cond, expr) in branches {
+                    for (lhs, _, rhs) in &cond.checks {
+                        stack.push((lhs, depth + 1));
+                        stack.push((rhs, depth + 1));
+                    }
+                    stack.push((expr, depth + 1));
+                }
+                if let Some(d) = default {
+                    stack.push((d, depth + 1));
+                }
+            }
+            Expr::Sum { from, to, body, .. } | Expr::Prod { from, to, body, .. } => {
+                stack.push((from, depth + 1));
+                stack.push((to, depth + 1));
+                stack.push((body, depth + 1));
+            }
+            Expr::Integral { from, to, body, .. } => {
+                stack.push((from, depth + 1));
+                stack.push((to, depth + 1));
+                stack.push((body, depth + 1));
+            }
+            Expr::Deriv { body, .. } => stack.push((body, depth + 1)),
+            Expr::Fact(a) | Expr::Percent(a) => stack.push((a, depth + 1)),
+        }
+    }
+    max
 }
 
 /// Collect every variable name in `expr` (for curve-form validation:
@@ -2125,11 +2207,46 @@ fn collect_param_vars(expr: &Expr, bound: &[&str], out: &mut Vec<String>) {
 /// interactive use).
 const SUM_MAX_TERMS: i64 = 100_000;
 
+/// Work budgets (in operator terms) for the shared evaluation budget: a
+/// sum nested inside a sum cannot multiply two large iteration counts into
+/// a stall even when each operator is individually within `SUM_MAX_TERMS`.
+const FULL_WORK_BUDGET: i64 = 4_000_000;
+const FAST_WORK_BUDGET: i64 = 50_000;
+
+thread_local! {
+    /// Shared evaluation work budget: every sum/prod operator charges its
+    /// term count against it, and an exhausted budget makes the operator
+    /// return NaN instead of iterating. [`eval_bind`] resets it per
+    /// top-level evaluation; internal recursion ([`eval_env`]) shares it,
+    /// so nested operators draw from the same pool.
+    static WORK_BUDGET: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Charge `terms` units against the shared work budget; false when the
+/// budget is exhausted (callers return NaN/identity instead of iterating).
+fn charge_work(terms: i128) -> bool {
+    WORK_BUDGET.with(|b| {
+        let left = b.get().saturating_sub(terms as i64);
+        b.set(left);
+        left >= 0
+    })
+}
+
 /// Evaluate `expr` with a variable environment. Names resolve innermost-
 /// first (a `sum`/`int`/derivative index shadows an outer binding), then
 /// `pi`/`e` as constants; anything else is NaN. NaN/Inf propagate for
 /// undefined values (asymptotes, domain errors) — callers break segments.
 pub fn eval_bind<'a>(expr: &'a Expr, binds: &[(&'a str, f64)]) -> f64 {
+    // Top-level evaluation: reset the shared work budget so an earlier
+    // pathological expression cannot poison later evaluations. Internal
+    // recursion goes through eval_env and draws from the same pool, so
+    // nested operators are charged against one budget per top-level call.
+    let budget = if FAST_EVAL.with(|f| f.get()) {
+        FAST_WORK_BUDGET
+    } else {
+        FULL_WORK_BUDGET
+    };
+    WORK_BUDGET.with(|b| b.set(budget));
     let mut env = binds.to_vec();
     eval_env(expr, &mut env)
 }
@@ -2207,7 +2324,13 @@ fn eval_env<'a>(expr: &'a Expr, env: &mut Vec<(&'a str, f64)>) -> f64 {
             if hi < lo {
                 return 1.0; // empty product
             }
-            if hi - lo + 1 > SUM_MAX_TERMS {
+            // Inclusive term count in i128: bounds like 1e20 saturate to
+            // the i64 extremes, and `hi - lo + 1` overflows i64 (panic in
+            // debug, wrap in release) before the cap comparison runs. The
+            // shared work budget stops nested operators from multiplying
+            // their iteration counts into a stall.
+            let terms = (hi as i128) - (lo as i128) + 1;
+            if terms > SUM_MAX_TERMS as i128 || !charge_work(terms) {
                 return f64::NAN;
             }
             // Push the index once; the loop mutates it in place. A NaN
@@ -2242,7 +2365,13 @@ fn eval_env<'a>(expr: &'a Expr, env: &mut Vec<(&'a str, f64)>) -> f64 {
             if hi < lo {
                 return 0.0; // empty sum
             }
-            if hi - lo + 1 > SUM_MAX_TERMS {
+            // Inclusive term count in i128: bounds like 1e20 saturate to
+            // the i64 extremes, and `hi - lo + 1` overflows i64 (panic in
+            // debug, wrap in release) before the cap comparison runs. The
+            // shared work budget stops nested operators from multiplying
+            // their iteration counts into a stall.
+            let terms = (hi as i128) - (lo as i128) + 1;
+            if terms > SUM_MAX_TERMS as i128 || !charge_work(terms) {
                 return f64::NAN;
             }
             // Push the index once; the loop mutates it in place. A NaN
@@ -2802,6 +2931,16 @@ fn simpson_panels<'a>(
 /// animations — it starts coarser (16 panels) and refines at most twice to
 /// ~1e-5 relative, which is plenty for display and keeps `int(...)`-heavy
 /// plots interactive.
+///
+/// Before an estimate is accepted it is cross-checked on a different even
+/// panel count (`n*2+2`, outside the refinement sequence): a periodic
+/// integrand sampled at whole cycles (`cos(256*pi*x)` over [0, 1]) aliases
+/// to the same wrong value on every grid that is a multiple of its period,
+/// so agreement between two such grids proves nothing. An odd panel count
+/// would break the Simpson 1-4-2 weight pattern, so the cross-check stays
+/// on valid even grids. When the grids disagree the cross-check estimate is
+/// reported; a NaN (exhausted work budget, pole in range) propagates as an
+/// unresolved estimate instead of a silent aliasing.
 fn simpson<'a>(body: &'a Expr, var: &'a str, env: &mut Vec<(&'a str, f64)>, a: f64, b: f64) -> f64 {
     if a == b {
         return 0.0;
@@ -2815,12 +2954,24 @@ fn simpson<'a>(body: &'a Expr, var: &'a str, env: &mut Vec<(&'a str, f64)>, a: f
     for _ in 0..max_refine {
         let next = simpson_panels(body, var, env, a, b, n * 2);
         if (next - prev).abs() <= tol * next.abs().max(1.0) {
-            return next;
+            let alt = simpson_panels(body, var, env, a, b, n * 2 + 2);
+            return if (next - alt).abs() <= tol * alt.abs().max(1.0) {
+                next
+            } else {
+                alt
+            };
         }
         prev = next;
         n *= 2;
     }
-    prev
+    // Refinement exhausted: still cross-check on the alternate grid, and
+    // report it when the even sequence never settled (unresolved).
+    let alt = simpson_panels(body, var, env, a, b, n * 2 + 2);
+    if (prev - alt).abs() <= tol * alt.abs().max(1.0) {
+        prev
+    } else {
+        alt
+    }
 }
 
 /// Evaluate `expr` substituting variable `name` for `value` (polar/parametric
@@ -3249,7 +3400,20 @@ fn sd(
                         position: 0,
                     });
                 }
-                let inlined = sp(body, param, &args2[0], binds);
+                // Capture-avoiding substitution: the argument is evaluated
+                // in the CALLER's scope, so every name it references must
+                // not be captured by a binder in the body. Rename those
+                // binders to fresh `#`-prefixed names first, then
+                // substitute against an EMPTY caller-binder scope: only
+                // binders written inside the body shadow the parameter
+                // (`sp` tracks those itself), so a caller-local variable of
+                // the same name no longer blocks the substitution
+                // (`int(g(2), x, 0, 1)` with `g(x)=x^2` is 4, not x^2).
+                let mut captures = Vec::new();
+                collect_ref_names(&args2[0], &mut captures);
+                let mut renames = Vec::new();
+                let body = rename_captures(body, &captures, &mut renames);
+                let inlined = sp(&body, param, &args2[0], &[]);
                 return sd(&inlined, vars, funcs, binds, d);
             }
             // Not a user function: a call on a variable name reads as
@@ -3355,6 +3519,220 @@ fn sd(
             }
         }
     })
+}
+
+/// Every name `expr` references: variable references (whether or not an
+/// enclosing binder happens to bind them — a reference the argument makes
+/// to an outer binder is exactly what must not be captured by the body)
+/// and call targets. Used to pick which body binders to rename before
+/// inlining a user-function call.
+fn collect_ref_names(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Num(_) => {}
+        Expr::Var(name) => out.push(name.clone()),
+        Expr::Neg(a) => collect_ref_names(a, out),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Pow(a, b) => {
+            collect_ref_names(a, out);
+            collect_ref_names(b, out);
+        }
+        Expr::Call(name, args) => {
+            out.push(name.clone());
+            for a in args {
+                collect_ref_names(a, out);
+            }
+        }
+        Expr::ListLit(items) => {
+            for it in items {
+                collect_ref_names(it, out);
+            }
+        }
+        Expr::Piecewise { branches, default } => {
+            for (cond, expr) in branches {
+                for (lhs, _, rhs) in &cond.checks {
+                    collect_ref_names(lhs, out);
+                    collect_ref_names(rhs, out);
+                }
+                collect_ref_names(expr, out);
+            }
+            if let Some(d) = default {
+                collect_ref_names(d, out);
+            }
+        }
+        Expr::Sum { from, to, body, .. } | Expr::Prod { from, to, body, .. } => {
+            collect_ref_names(from, out);
+            collect_ref_names(to, out);
+            collect_ref_names(body, out);
+        }
+        Expr::Integral { from, to, body, .. } => {
+            collect_ref_names(from, out);
+            collect_ref_names(to, out);
+            collect_ref_names(body, out);
+        }
+        Expr::Deriv { body, .. } => collect_ref_names(body, out),
+        Expr::Fact(a) | Expr::Percent(a) => collect_ref_names(a, out),
+    }
+}
+
+/// Alpha-rename the binders in `expr` whose names appear in `captures` to
+/// fresh `#`-prefixed names (references to them rename along), so an
+/// expression substituted into the body cannot have its own references
+/// captured by a body binder (`sum(k=1..3, g(k))` with `g(x)=sum(k=1..2, x)`
+/// must not let the body's `k` swallow the argument's `k`). `#` is not
+/// producible by the parser and `param_names` ignores names longer than one
+/// character, so fresh binders never collide with user input or become
+/// sliders. Non-capturing binders get an identity rename so inner
+/// references still resolve through the same scope stack.
+fn rename_captures(expr: &Expr, captures: &[String], renames: &mut Vec<(String, String)>) -> Expr {
+    match expr {
+        Expr::Num(_) => expr.clone(),
+        Expr::Var(name) => match renames.iter().rev().find(|(old, _)| old == name) {
+            Some((_, fresh)) => Expr::Var(fresh.clone()),
+            None => Expr::Var(name.clone()),
+        },
+        Expr::Neg(a) => Expr::Neg(Box::new(rename_captures(a, captures, renames))),
+        Expr::Add(a, b) => Expr::Add(
+            Box::new(rename_captures(a, captures, renames)),
+            Box::new(rename_captures(b, captures, renames)),
+        ),
+        Expr::Sub(a, b) => Expr::Sub(
+            Box::new(rename_captures(a, captures, renames)),
+            Box::new(rename_captures(b, captures, renames)),
+        ),
+        Expr::Mul(a, b) => Expr::Mul(
+            Box::new(rename_captures(a, captures, renames)),
+            Box::new(rename_captures(b, captures, renames)),
+        ),
+        Expr::Div(a, b) => Expr::Div(
+            Box::new(rename_captures(a, captures, renames)),
+            Box::new(rename_captures(b, captures, renames)),
+        ),
+        Expr::Pow(a, b) => Expr::Pow(
+            Box::new(rename_captures(a, captures, renames)),
+            Box::new(rename_captures(b, captures, renames)),
+        ),
+        Expr::Call(name, args) => Expr::Call(
+            name.clone(),
+            args.iter()
+                .map(|a| rename_captures(a, captures, renames))
+                .collect(),
+        ),
+        Expr::ListLit(items) => Expr::ListLit(
+            items
+                .iter()
+                .map(|it| rename_captures(it, captures, renames))
+                .collect(),
+        ),
+        Expr::Piecewise { branches, default } => Expr::Piecewise {
+            branches: branches
+                .iter()
+                .map(|(cond, expr)| {
+                    let checks = cond
+                        .checks
+                        .iter()
+                        .map(|(l, op, r)| {
+                            (
+                                rename_captures(l, captures, renames),
+                                *op,
+                                rename_captures(r, captures, renames),
+                            )
+                        })
+                        .collect();
+                    (
+                        Constraint { checks },
+                        rename_captures(expr, captures, renames),
+                    )
+                })
+                .collect(),
+            default: default
+                .as_ref()
+                .map(|d| Box::new(rename_captures(d, captures, renames))),
+        },
+        Expr::Sum {
+            var,
+            from,
+            to,
+            body,
+        } => {
+            let from2 = rename_captures(from, captures, renames);
+            let to2 = rename_captures(to, captures, renames);
+            let fresh = if captures.iter().any(|c| c == var) {
+                format!("#{var}")
+            } else {
+                var.clone()
+            };
+            renames.push((var.clone(), fresh.clone()));
+            let body2 = rename_captures(body, captures, renames);
+            renames.pop();
+            Expr::Sum {
+                var: fresh,
+                from: Box::new(from2),
+                to: Box::new(to2),
+                body: Box::new(body2),
+            }
+        }
+        Expr::Prod {
+            var,
+            from,
+            to,
+            body,
+        } => {
+            let from2 = rename_captures(from, captures, renames);
+            let to2 = rename_captures(to, captures, renames);
+            let fresh = if captures.iter().any(|c| c == var) {
+                format!("#{var}")
+            } else {
+                var.clone()
+            };
+            renames.push((var.clone(), fresh.clone()));
+            let body2 = rename_captures(body, captures, renames);
+            renames.pop();
+            Expr::Prod {
+                var: fresh,
+                from: Box::new(from2),
+                to: Box::new(to2),
+                body: Box::new(body2),
+            }
+        }
+        Expr::Integral {
+            var,
+            from,
+            to,
+            body,
+        } => {
+            let from2 = rename_captures(from, captures, renames);
+            let to2 = rename_captures(to, captures, renames);
+            let fresh = if captures.iter().any(|c| c == var) {
+                format!("#{var}")
+            } else {
+                var.clone()
+            };
+            renames.push((var.clone(), fresh.clone()));
+            let body2 = rename_captures(body, captures, renames);
+            renames.pop();
+            Expr::Integral {
+                var: fresh,
+                from: Box::new(from2),
+                to: Box::new(to2),
+                body: Box::new(body2),
+            }
+        }
+        Expr::Deriv { var, body } => {
+            let fresh = if captures.iter().any(|c| c == var) {
+                format!("#{var}")
+            } else {
+                var.clone()
+            };
+            renames.push((var.clone(), fresh.clone()));
+            let body2 = rename_captures(body, captures, renames);
+            renames.pop();
+            Expr::Deriv {
+                var: fresh,
+                body: Box::new(body2),
+            }
+        }
+        Expr::Fact(a) => Expr::Fact(Box::new(rename_captures(a, captures, renames))),
+        Expr::Percent(a) => Expr::Percent(Box::new(rename_captures(a, captures, renames))),
+    }
 }
 
 fn push_bind(binds: &[String], name: &str) -> Vec<String> {
@@ -3518,9 +3896,16 @@ mod tests {
         // (~200k) downstream; the token cap keeps all of those inside.
         let chain = "x".to_string() + &"+x".repeat(100_000);
         check_err(&chain);
+        // A flat chain's tree is as deep as the chain is long, and every
+        // recursive consumer (eval, pretty-print, drop) pays stack per
+        // level — a 1000-term chain overflowed the debug pretty-printer
+        // on SVG export (review, Dec 2026), so MAX_EXPR_DEPTH rejects
+        // deep trees at parse time instead.
+        let deep_chain = "x".to_string() + &"+x".repeat(1_000);
+        check_err(&deep_chain);
         // The guards must not bite real input: far past anything a human
         // types, still fine.
-        let ok_chain = "x".to_string() + &"+x".repeat(1_000);
+        let ok_chain = "x".to_string() + &"+x".repeat(200);
         assert!(parse(&ok_chain).is_ok());
         let ok_nested = "sin(".repeat(50) + "x" + &")".repeat(50);
         assert!(parse(&ok_nested).is_ok());
