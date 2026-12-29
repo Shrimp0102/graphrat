@@ -29,7 +29,7 @@ No web app, no Electron, no node_modules: just Rust and a terminal.
 - **Definitions & sliders** — `a = 3` and `g(x) = x^2` are reusable
   everywhere, re-resolve live, and nest safely (circular definitions error
   out); `a = 2 [0, 6.283, 0.1]` seeds a bounded slider. `[` `]` nudge,
-  `,` `.` switch parameters, `Space` animates.
+  `,` `.` switch parameters, `a` toggles animation.
 - **Analysis** — roots ◇, intersections ◆, and extrema ▴/▾ are marked
   automatically; mouse hover traces the nearest point and reads `(x, y)`.
 - **Visual math** — the sidebar typesets expressions the way they look on
@@ -116,7 +116,7 @@ for braille curves. 72 frames each. Regenerate all with
 ![rotating cube](demos/cube.gif)
 
 **cube** — the 12 edges of a cube as parametric curves, spun by rotation
-slider `a` (also animates live in the TUI: press space).
+slider `a` (also animates live in the TUI: press `a`).
 
 ![accretion disk](demos/accretion-disk.gif)
 
@@ -131,12 +131,18 @@ drifting the phase of the second term.
 
 ## Keys and mouse
 
+**Try a slider.** Press `i`, type `a*x+b`, and press Enter. You can keep
+typing more expressions or press Esc to work with the new curve. Drag the
+handle on the `b` row, or press `.` to select `b` and use `[` and `]` for
+precise steps. The `>` marker identifies the active parameter. Press `a`
+to start or stop animation. A drag or an animation run takes one undo.
+
 | Input | Action |
 |---|---|
 | `i` | add expression (input bar) |
 | `e` | edit selected curve |
 | `v` | toggle selected curve visibility |
-| `d` | delete last curve |
+| `d` | delete focused definition or selected curve |
 | `Tab` / `Shift-Tab` | cycle selected curve |
 | `Shift+J` / `Shift+K` | move selected curve down / up (draw order, shading stack) |
 | `Enter` | commit input |
@@ -148,8 +154,8 @@ drifting the phase of the second term.
 | `Backspace` / `Delete` (while typing) | delete char at caret |
 | arrows (view) | pan |
 | `+` / `-` | zoom in / out |
-| mouse scroll | zoom in / out |
-| mouse drag | pan the view |
+| mouse scroll | scroll the panel under the pointer or zoom over the plot |
+| mouse drag | adjust a slider or pan the plot |
 | mouse hover / click | trace nearest curve point `(x, y)` |
 | mouse click on sidebar row | select that curve |
 | mouse click on selected row | edit that curve |
@@ -166,10 +172,11 @@ drifting the phase of the second term.
 | `c` | cycle color palette (Desmos, colorblind-safe, …) |
 | `=` | toggle equal aspect (1:1 world units on screen) |
 | `g` | reset view |
-| `h` | toggle help |
-| `l` | function library overlay |
+| `h` | toggle help (arrows, Page Up/Down, Home/End or wheel to scroll) |
+| `l` | filter the function library, then click a row or press Enter to load it |
+| `t` | value table with Tab for columns, Page Up/Down or wheel for rows, `[` / `]` for step, `0` to reset |
 | `r` / `Shift+R` | record macro / replay macro |
-| `Esc` | clear trace → close help → quit |
+| `Esc` | close the current editor or panel, clear trace, pins or definition focus, then quit |
 | `q` / `Ctrl+C` | quit |
 
 ## Theme and transparency

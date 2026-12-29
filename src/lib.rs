@@ -5,6 +5,7 @@
 //! lives here so CI can exercise rendering headlessly (TestBackend) without
 //! a terminal.
 
+mod interaction;
 pub mod parser;
 pub mod pretty;
 
@@ -712,6 +713,8 @@ pub enum SidebarHit {
     Curve(usize),
     /// Visibility swatch (the ● / ○ column): toggle the curve.
     Swatch(usize),
+    /// Parameter row and optional (left, right, thumb) track columns.
+    Parameter(usize, usize, Option<(u16, u16, u16)>),
     /// "+ Add Expression" affordance.
     Add,
     /// Definition row (index into the def list): focus it for `d`/`e`.
@@ -732,6 +735,7 @@ pub struct App {
     pub help_visible: bool,
     /// Scroll offset (in lines) of the help modal body (Part B).
     pub help_scroll: u16,
+    help_max: u16,
     /// M6 function library (`l`): searchable example-expression palette.
     pub library_visible: bool,
     pub library_query: String,
@@ -807,6 +811,9 @@ pub struct App {
     pub sidebar_w: Option<u16>,
     /// True while dragging the sidebar/plot divider (resizes the split).
     pub divider_drag: bool,
+    slider_drag: Option<interaction::SliderDrag>,
+    sidebar_start: Option<usize>,
+    animation_changed: bool,
     /// Part D: collapse/expand the expressions sidebar (`b` or Ctrl+B).
     pub sidebar_visible: bool,
     /// M5: ASCII fallback for analysis markers (`[ui] markers = "ascii"`),
@@ -855,6 +862,7 @@ pub struct App {
     /// Table x-step override (None = the auto grid step). `[`/`]` resize
     /// it while the table overlay is open.
     pub table_step: Option<f64>,
+    table_offset: i32,
     /// Active table column (0 = x, 1.. = curve columns); Tab cycles it
     /// while the table overlay is open.
     pub table_col: usize,
@@ -1167,6 +1175,7 @@ impl App {
             pre_log_viewport: None,
             help_visible: false,
             help_scroll: 0,
+            help_max: u16::MAX,
             library_visible: false,
             library_query: String::new(),
             library_sel: 0,
@@ -1200,6 +1209,9 @@ impl App {
             drag: None,
             sidebar_w: None,
             divider_drag: false,
+            slider_drag: None,
+            sidebar_start: None,
+            animation_changed: false,
             sidebar_visible: true,
             markers_ascii: false,
             show_residuals: false,
@@ -1213,6 +1225,7 @@ impl App {
             table_visible: false,
             show_tangent: false,
             table_step: None,
+            table_offset: 0,
             table_col: 0,
             user_vars: BTreeMap::new(),
             param_bounds: BTreeMap::new(),
@@ -1684,6 +1697,11 @@ impl App {
     /// that uses it.
     pub fn set_param(&mut self, name: &str, value: f64) {
         self.push_undo();
+        self.apply_param(name, value);
+    }
+
+    // Drags and animation take one snapshot at the first actual change.
+    fn apply_param(&mut self, name: &str, value: f64) {
         self.params.insert(name.to_string(), value);
         let (defs_v, defs_f) = self.compiled_defs();
         for curve in &mut self.curves {
@@ -1707,6 +1725,9 @@ impl App {
     /// M4: the active parameter of the selected curve — (name, value) — or
     /// `None` when the selection has no parameters.
     pub fn active_param(&self) -> Option<(&str, f64)> {
+        if self.def_sel.is_some() {
+            return None;
+        }
         let curve = self
             .curves
             .get(self.selected.min(self.curves.len().saturating_sub(1)))?;
@@ -1725,20 +1746,11 @@ impl App {
     /// clamped to its bounds).
     pub fn nudge_param(&mut self, delta: f64) {
         if let Some((name, value)) = self.active_param().map(|(n, v)| (n.to_string(), v)) {
-            let (lo, hi, step) = self
-                .param_bounds
-                .get(&name)
-                .copied()
-                .unwrap_or((-10.0, 10.0, 0.1));
-            // Anchor the step grid at the declared minimum: from `a=1`
-            // with step 2 the grid is {1, 3, 5, ...}, so one `]` lands on
-            // 3. The old zero-anchored grid rounded (1+2)/2 = 1.5 up to 2
-            // and produced 4 — a value no keyboard step could ever reach,
-            // and one the animation (which steps from the current value)
-            // never produced either.
-            let snapped = lo + ((value - lo + delta) / step).round() * step;
-            let value = (snapped.clamp(lo, hi) * 1e10).round() / 1e10;
-            self.set_param(&name, value);
+            let (lo, hi, step) = self.slider_limits(&name);
+            let next = interaction::snap_slider(value + delta, lo, hi, step);
+            if next != value {
+                self.set_param(&name, next);
+            }
         }
     }
 
@@ -1762,6 +1774,7 @@ impl App {
             self.status_note = Some("no parameter to animate".to_string());
             return;
         }
+        self.animation_changed = false;
         self.animation = Some(Animation { dir: 1.0 });
         self.status_note = Some("animating (a stops)".to_string());
     }
@@ -1803,7 +1816,14 @@ impl App {
                 a.dir = 1.0;
             }
         }
-        self.set_param(&name, (next * 1e10).round() / 1e10);
+        let next = (next * 1e10).round() / 1e10;
+        if next != value {
+            if !self.animation_changed && !self.no_undo {
+                self.push_snapshot(self.snapshot());
+                self.animation_changed = true;
+            }
+            self.apply_param(&name, next);
+        }
     }
 
     /// M4: cycle the active parameter index (wraps; no-op without params).
@@ -1816,6 +1836,8 @@ impl App {
         else {
             return;
         };
+        self.animation = None;
+        self.param_idx = self.param_idx.min(count - 1);
         self.param_idx = if forward {
             (self.param_idx + 1) % count
         } else {
@@ -2035,6 +2057,7 @@ impl App {
         };
         self.push_undo();
         self.curves.swap(idx, target);
+        self.def_sel = None;
         self.selected = target;
         self.trace = None;
         self.pinned_points.clear();
@@ -2062,6 +2085,7 @@ impl App {
             .find(|c| *c != self.curves[idx].color)
             .unwrap_or(copy.color);
         self.curves.insert(idx + 1, copy);
+        self.def_sel = None;
         self.selected = idx + 1;
         self.trace = None;
         self.pinned_points.clear();
@@ -2082,6 +2106,7 @@ impl App {
         if n == 0 {
             return;
         }
+        self.animation = None;
         self.def_sel = Some(match self.def_sel {
             None => {
                 if forward {
@@ -2158,8 +2183,7 @@ impl App {
     }
 
     /// Number of table columns: x plus one per visible curve. The render
-    /// caps columns by panel width; Tab cycles this uncapped count and
-    /// the render clamps the highlight.
+    /// scrolls the column window to keep the active column visible.
     fn table_visible_columns(&self) -> usize {
         1 + self.curves.iter().filter(|c| c.visible).count()
     }
@@ -2254,6 +2278,7 @@ impl App {
     /// redo stack; session loads set `no_undo` so rebuilding curves does not
     /// flood the history.
     fn push_undo(&mut self) {
+        self.animation = None;
         if self.no_undo {
             return;
         }
@@ -2283,6 +2308,9 @@ impl App {
     /// Restore a snapshot: curves are re-parsed from their source text and
     /// recolored with the current palette.
     fn restore_snapshot(&mut self, snap: UndoSnapshot) {
+        self.cancel_drag();
+        self.animation = None;
+        self.def_sel = None;
         let pal = palette(self.palette_idx);
         self.user_vars = snap.user_vars.clone();
         self.user_funcs = snap.user_funcs.clone();
@@ -2378,6 +2406,21 @@ impl App {
 
     /// Pure key handling: mutate state, report whether to quit.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        if key.kind == KeyEventKind::Release {
+            return Action::Continue;
+        }
+        self.cancel_drag();
+        if !self.input_mode
+            && !self.command_mode
+            && self.sidebar_start.is_some()
+            && matches!(key.code, KeyCode::Char('d' | 'e' | 'v'))
+            && !self.focus_visible()
+        {
+            self.sidebar_start = None;
+            self.status_note = Some("Selection revealed · repeat to apply".into());
+            return Action::Continue;
+        }
+        self.sidebar_start = None;
         // Ctrl+C always quits, even mid-input.
         if (key.modifiers, key.code) == (KeyModifiers::CONTROL, KeyCode::Char('c')) {
             return Action::Quit;
@@ -2388,11 +2431,24 @@ impl App {
         if self.command_mode {
             return self.handle_command_key(key);
         }
-        // M6: macro record (`r`) / replay (`Shift+R`). Normal-mode only, so
-        // typing those letters inside an expression still works; input-mode
-        // keys are recorded too. The library overlay owns `r` while open
-        // (it filters on it). The toggles are never recorded, and replay
-        // suppresses capture (no nesting).
+        // Help owns the keyboard, including shortcuts that would edit the document.
+        if self.help_visible {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('h') => {
+                    self.help_visible = false;
+                    self.help_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k') => self.scroll_help(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.scroll_help(1),
+                KeyCode::PageUp => self.scroll_help(-10),
+                KeyCode::PageDown => self.scroll_help(10),
+                KeyCode::Home => self.help_scroll = 0,
+                KeyCode::End => self.help_scroll = self.help_max,
+                _ => {}
+            }
+            return Action::Continue;
+        }
+        // Only normal-mode keystrokes may start recording or replay.
         if !self.replaying_macro && !self.input_mode && !self.library_visible {
             if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Char('r') {
                 self.macro_recording = !self.macro_recording;
@@ -2424,44 +2480,20 @@ impl App {
         if self.library_visible {
             return self.handle_library_key(key);
         }
-        // Part B: while the help modal is open, navigation keys scroll it
-        // instead of panning the viewport behind it.
-        if self.help_visible {
-            match (key.modifiers, key.code) {
-                (KeyModifiers::NONE, KeyCode::Up) | (KeyModifiers::NONE, KeyCode::Char('k')) => {
-                    self.help_scroll = self.help_scroll.saturating_sub(1);
-                    return Action::Continue;
-                }
-                (KeyModifiers::NONE, KeyCode::Down) | (KeyModifiers::NONE, KeyCode::Char('j')) => {
-                    self.help_scroll = self.help_scroll.saturating_add(1);
-                    return Action::Continue;
-                }
-                (KeyModifiers::NONE, KeyCode::PageUp) => {
-                    self.help_scroll = self.help_scroll.saturating_sub(10);
-                    return Action::Continue;
-                }
-                (KeyModifiers::NONE, KeyCode::PageDown) => {
-                    self.help_scroll = self.help_scroll.saturating_add(10);
-                    return Action::Continue;
-                }
-                _ => {}
-            }
-        }
         match (key.modifiers, key.code) {
             (KeyModifiers::NONE, KeyCode::Char('q')) => Action::Quit,
             // Esc unwinds: trace point first, then pinned callouts, then
-            // help, then quit.
+            // definition focus, then quit.
             (KeyModifiers::NONE, KeyCode::Esc) => {
-                if self.trace.take().is_some() {
+                if self.table_visible {
+                    self.table_visible = false;
+                    Action::Continue
+                } else if self.trace.take().is_some() {
                     Action::Continue
                 } else if !self.pinned_points.is_empty() {
                     self.pinned_points.clear();
                     Action::Continue
                 } else if self.def_sel.take().is_some() {
-                    Action::Continue
-                } else if self.help_visible {
-                    self.help_visible = false;
-                    self.help_scroll = 0;
                     Action::Continue
                 } else {
                     Action::Quit
@@ -2564,11 +2596,12 @@ impl App {
                 } else if !self.curves.is_empty() {
                     let len = self.curves.len();
                     let cur = self.selected.min(len - 1);
-                    self.selected = if matches!(key.code, KeyCode::Tab) {
+                    let target = if matches!(key.code, KeyCode::Tab) {
                         (cur + 1) % len
                     } else {
                         (cur + len - 1) % len
                     };
+                    self.select_curve(target);
                 }
                 Action::Continue
             }
@@ -2591,7 +2624,7 @@ impl App {
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('h')) => {
-                self.help_visible = !self.help_visible;
+                self.help_visible = true;
                 self.help_scroll = 0;
                 Action::Continue
             }
@@ -2607,7 +2640,7 @@ impl App {
                 Action::Continue
             }
             (KeyModifiers::NONE, KeyCode::Char('l')) => {
-                self.library_visible = !self.library_visible;
+                self.library_visible = true;
                 self.library_query.clear();
                 self.library_sel = 0;
                 Action::Continue
@@ -2718,6 +2751,7 @@ impl App {
             }
             (KeyModifiers::NONE, KeyCode::Char('t')) => {
                 self.table_visible = !self.table_visible;
+                self.table_offset = 0;
                 Action::Continue
             }
             (_, KeyCode::Char('T')) => {
@@ -2802,7 +2836,19 @@ impl App {
             }
             // Part 7: with the value table open, 0 clears a custom table
             // step back to the auto grid step.
+            (KeyModifiers::NONE, KeyCode::PageUp | KeyCode::PageDown) if self.table_visible => {
+                let rows = i32::from(self.layout().plot_inner.height.saturating_sub(3));
+                self.table_offset =
+                    self.table_offset
+                        .saturating_add(if key.code == KeyCode::PageUp {
+                            -rows
+                        } else {
+                            rows
+                        });
+                Action::Continue
+            }
             (KeyModifiers::NONE, KeyCode::Char('0')) if self.table_visible => {
+                self.table_offset = 0;
                 self.table_step = None;
                 self.status_note = Some("table step: auto".to_string());
                 Action::Continue
@@ -2905,8 +2951,15 @@ impl App {
                 match command_param_name(pname) {
                     Some(name) => match raw.parse::<f64>() {
                         Ok(val) if val.is_finite() => {
+                            if let Some(&(lo, hi, _)) = self.param_bounds.get(name) {
+                                if !(lo..=hi).contains(&val) {
+                                    self.status_note =
+                                        Some(format!("{name} must be between {lo} and {hi}"));
+                                    return;
+                                }
+                            }
                             self.set_param(name, val);
-                            self.status_note = Some(format!("{name} = {}", fmt_num(val)));
+                            self.status_note = Some(format!("{name} = {val}"));
                         }
                         _ => {
                             self.status_note = Some("usage: set <param> <num> (finite)".to_string())
@@ -3067,8 +3120,12 @@ impl App {
                     }
                     None => {
                         if !input.is_empty() {
+                            let before = self.curves.len();
                             match self.add_expression(&input) {
                                 Ok(()) => {
+                                    if self.curves.len() > before {
+                                        self.select_curve(self.curves.len() - 1);
+                                    }
                                     // Stay in input mode for rapid entry
                                     // (Desmos-style); buffer resets to fresh.
                                     self.push_history(&input);
@@ -3321,6 +3378,9 @@ impl App {
     /// cursor); a left press that never moved selects the curve under the
     /// cursor; sidebar clicks select rows or start adding; scroll zooms.
     pub fn handle_mouse(&mut self, m: MouseEvent) -> Action {
+        if self.route_panel_mouse(m) {
+            return Action::Continue;
+        }
         match m.kind {
             MouseEventKind::ScrollUp => {
                 self.scroll_zoom(1.0 / ZOOM_STEP, m.column, m.row);
@@ -3351,13 +3411,16 @@ impl App {
                     return Action::Continue;
                 }
                 match self.sidebar_hit(m.column, m.row) {
+                    Some(SidebarHit::Parameter(i, param, track)) => {
+                        self.start_slider(i, param, m.column, track);
+                    }
                     Some(SidebarHit::Curve(i)) => {
                         // Desmos-style: clicking the already-selected row
                         // opens it for editing.
-                        if self.selected == i && !self.input_mode {
+                        if self.selected == i && self.def_sel.is_none() && !self.input_mode {
                             self.edit_curve(i);
                         } else {
-                            self.selected = i;
+                            self.select_curve(i);
                         }
                         self.drag = None;
                     }
@@ -3371,9 +3434,11 @@ impl App {
                         self.drag = None;
                     }
                     Some(SidebarHit::Def(d)) => {
+                        self.animation = None;
                         self.def_sel = Some(d);
                         self.drag = None;
                     }
+                    None if layout.sidebar.contains((m.column, m.row).into()) => self.drag = None,
                     None => {
                         self.drag = Some(Drag {
                             last_col: m.column,
@@ -3427,7 +3492,7 @@ impl App {
                 self.drag = None;
                 if was_click {
                     if let Some((i, x, y)) = self.trace {
-                        self.selected = i;
+                        self.select_curve(i);
                         // Click a snapped key point to pin its coordinate
                         // callout (Desmos-style click-to-pin); clicking the
                         // same point again unpins it.
@@ -3457,9 +3522,8 @@ impl App {
     /// list windowing in [`render_sidebar`] (both share
     /// [`sidebar_window`]). `None` outside the panel. Definition rows
     /// focus (`SidebarHit::Def`) for the `d`/`e` actions; the placeholder
-    /// row stays inert; curve rows occupy a single terminal row
-    /// (expressions render inline), and the swatch column (first cell
-    /// past the indent, on the curve's first row) toggles visibility.
+    /// row stays inert. Only the first line of a curve has a visibility
+    /// swatch. Parameter lines have independent hit targets.
     fn sidebar_hit(&self, col: u16, row: u16) -> Option<SidebarHit> {
         let area = self.layout().sidebar;
         if col < area.x || col >= area.x + area.width || row < area.y || row >= area.y + area.height
@@ -3475,24 +3539,29 @@ impl App {
         );
         // Border rows/cols are not interactive; checking the inner bounds
         // also guards the subtraction below against underflow.
-        if inner.is_empty() || row < inner.y || row >= inner.y + inner.height {
+        if !inner.contains((col, row).into()) {
             return None;
         }
         let r = usize::from(row - inner.y);
-        // Last inner row is the add affordance.
         let list_h = inner.height.saturating_sub(1) as usize;
-        if r >= list_h {
-            return Some(SidebarHit::Add);
-        }
         let (rows, start) = sidebar_window(self, list_h);
         let mut line = 0usize;
         for row in rows.iter().skip(start) {
             let h = row.lines.len().max(1);
-            if r < line + h {
+            if r < list_h && r < line + h {
                 if row.curve == usize::MAX {
                     // Definition rows focus (j/k parity); the placeholder
                     // row stays inert.
                     return row.def_idx.map(SidebarHit::Def);
+                }
+                let li = r - line;
+                if let Some(param) = li.checked_sub(h - row.tracks.len()) {
+                    let first = self.curves[row.curve].params.len() - row.tracks.len();
+                    return Some(SidebarHit::Parameter(
+                        row.curve,
+                        first + param,
+                        row.tracks[param],
+                    ));
                 }
                 // Swatch column: the dot/marker one cell past the indent,
                 // on the curve's first row only.
@@ -3504,8 +3573,11 @@ impl App {
                 });
             }
             line += h;
+            if line >= list_h {
+                break;
+            }
         }
-        None
+        (r == line.min(list_h)).then_some(SidebarHit::Add)
     }
 
     /// M5: begin adding a new expression (the `i` key and the sidebar's
@@ -4179,6 +4251,10 @@ fn display_expr(s: &str) -> String {
 /// bar, and the help modal. Every region comes from [`App::layout`], so the
 /// app fills the entire terminal at any resolution.
 pub fn render(app: &mut App, frame: &mut Frame) {
+    if app.last_area != frame.area() {
+        app.cancel_drag();
+        app.sidebar_start = None;
+    }
     app.last_area = frame.area();
     let layout = app.layout();
     // M5: equal-aspect mode rescales the y span to match the x span before
@@ -4392,11 +4468,12 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 /// One sidebar row: a definition (`defsw` != '\0', `curve == usize::MAX`)
-/// or a curve. Expressions render inline, so a curve occupies one terminal
-/// row; `lines` holds exactly the rows it occupies.
+/// or a curve with its expression, statistics and slider lines.
 struct SidebarRow {
     curve: usize,
     lines: Vec<String>,
+    // One entry per parameter, including labels too narrow to draw a track.
+    tracks: Vec<Option<(u16, u16, u16)>>,
     /// Definition swatch: '\0' for curve rows, 'ƒ' for function defs,
     /// '=' for variable defs.
     defsw: char,
@@ -4419,6 +4496,7 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
     for (name, rhs) in app.user_vars.iter() {
         def_rows += 1;
         rows.push(SidebarRow {
+            tracks: Vec::new(),
             curve: usize::MAX,
             lines: vec![format!("{name} = {}", display_expr(rhs))],
             defsw: '=',
@@ -4428,6 +4506,7 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
     for (name, (param, rhs)) in app.user_funcs.iter() {
         def_rows += 1;
         rows.push(SidebarRow {
+            tracks: Vec::new(),
             curve: usize::MAX,
             lines: vec![format!("{name}({param}) = {}", display_expr(rhs))],
             defsw: 'ƒ',
@@ -4436,12 +4515,15 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
     }
     if n == 0 && def_rows == 0 {
         rows.push(SidebarRow {
+            tracks: Vec::new(),
             curve: usize::MAX,
             lines: vec![" (no expressions yet)".to_string()],
             defsw: '\0',
             def_idx: None,
         });
     }
+    let sidebar = app.layout().sidebar;
+    let available = usize::from(sidebar.width.saturating_sub(6));
     for (i, curve) in app.curves.iter().enumerate() {
         // Paper-style compact display: fractions stack, big operators stay
         // on one line. Constant-valued expressions (definite integrals,
@@ -4475,27 +4557,54 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
                 }
             }
         }
-        // Part C: inline slider bars — one compact 9-char track per curve
-        // parameter over its configured range (default [-10, 10]), so
-        // values read at a glance.
-        for name in &curve.params {
+        // Keep a text cue for focus, then fit the track to the remaining cells.
+        let mut tracks = Vec::with_capacity(curve.params.len());
+        // Keep the active parameter visible even if this curve alone
+        // occupies more than the available height.
+        let first_param = if i == selected && app.def_sel.is_none() {
+            app.param_idx
+                .saturating_add(1)
+                .min(curve.params.len())
+                .saturating_sub(list_h.saturating_sub(lines.len()).max(1))
+        } else {
+            0
+        };
+        for name in curve.params.iter().skip(first_param) {
             let val = *app.params.get(name).unwrap_or(&1.0);
-            let (lo, hi, _) = app
-                .param_bounds
-                .get(name)
-                .copied()
-                .unwrap_or((-10.0, 10.0, 0.1));
-            let span = if hi > lo { hi - lo } else { 1.0 };
-            let frac = ((val - lo) / span).clamp(0.0, 1.0);
-            let pos = (frac * 8.0).round() as usize;
-            let track: String = (0..9).map(|k| if k == pos { '●' } else { '─' }).collect();
-            let active = app.animation.is_some()
-                && i == selected
-                && app.active_param().is_some_and(|(n, _)| n == name.as_str());
-            let prefix = if active { '▶' } else { ' ' };
-            lines.push(format!("{prefix}{name}={} {track}", fmt_num(val)));
+            let (lo, hi, _) = app.slider_limits(name);
+            let active = i == selected && app.active_param().is_some_and(|(n, _)| n == name);
+            let prefix = if active {
+                if app.animation.is_some() {
+                    '▶'
+                } else {
+                    '>'
+                }
+            } else {
+                ' '
+            };
+            let mut label = format!("{prefix}{name}={val}");
+            // Reserve space for signed decimals to keep the handle under the pointer.
+            let label_width = label
+                .chars()
+                .count()
+                .max(7.min(available.saturating_sub(4)));
+            let width = available.saturating_sub(label_width + 1).min(9);
+            if width >= 2 {
+                let frac = ((val - lo) / (hi - lo)).clamp(0.0, 1.0);
+                let pos = (frac * (width - 1) as f64).round() as usize;
+                let left = sidebar.x + 5 + label_width as u16;
+                tracks.push(Some((left, left + width as u16 - 1, left + pos as u16)));
+                label = format!("{label:<label_width$} ");
+                for k in 0..width {
+                    label.push(if k == pos { '●' } else { '─' });
+                }
+            } else {
+                tracks.push(None);
+            }
+            lines.push(label);
         }
         rows.push(SidebarRow {
+            tracks,
             curve: i,
             lines,
             defsw: '\0',
@@ -4510,7 +4619,13 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
     let start = if total <= list_h {
         0
     } else {
-        let sel = rows.iter().position(|r| r.curve == selected).unwrap_or(0);
+        let sel = rows
+            .iter()
+            .position(|r| match app.def_sel {
+                Some(d) => r.def_idx == Some(d),
+                None => r.curve == selected,
+            })
+            .unwrap_or(0);
         let sel_off: usize = heights[..sel].iter().sum();
         if sel_off + heights[sel] <= list_h {
             0
@@ -4525,6 +4640,10 @@ fn sidebar_window(app: &App, list_h: usize) -> (Vec<SidebarRow>, usize) {
             s
         }
     };
+    let start = app
+        .sidebar_start
+        .unwrap_or(start)
+        .min(rows.len().saturating_sub(1));
     (rows, start)
 }
 
@@ -4541,7 +4660,8 @@ fn inline_input_spans(
 ) -> Vec<Span<'static>> {
     let chars: Vec<char> = buffer.chars().collect();
     let caret = caret.min(chars.len());
-    let head: String = chars[..caret].iter().collect();
+    let start = caret.saturating_sub(avail.saturating_sub(1));
+    let head: String = chars[start..caret].iter().collect();
     let (at, rest): (String, String) = if caret < chars.len() {
         (
             chars[caret].to_string(),
@@ -4550,11 +4670,9 @@ fn inline_input_spans(
     } else {
         (" ".to_string(), String::new())
     };
-    let head_t = truncate_chars(&head, avail);
-    let head_len = head_t.chars().count();
-    let rest_t = truncate_chars(&rest, avail.saturating_sub(head_len + 1));
+    let rest_t = truncate_chars(&rest, avail.saturating_sub(caret - start + 1));
     vec![
-        Span::styled(head_t, style),
+        Span::styled(head, style),
         Span::styled(at, style.add_modifier(Modifier::REVERSED)),
         Span::styled(rest_t, style),
     ]
@@ -4669,7 +4787,7 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
         let is_sel = row.curve != usize::MAX && row.curve == selected;
         // Definition rows carry their own focus (j/k) — same highlight.
         let def_focused = row.def_idx.is_some() && row.def_idx == app.def_sel;
-        let is_sel = is_sel || def_focused;
+        let is_sel = (is_sel && app.def_sel.is_none()) || def_focused;
         // Selection highlight: full-row bg when opaque; in transparent mode
         // select() is None and bold text carries the selection instead.
         let sel_bg = app.theme.select().unwrap_or(Color::Reset);
@@ -4726,14 +4844,15 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             // below the colored formula; hidden curves dim them. The
             // selected curve's active parameter line pops in the accent.
             let line_style = if li > 0 {
-                let n_params = curve.map(|c| c.params.len()).unwrap_or(0);
+                let n_params = row.tracks.len();
                 let slider_start = row.lines.len().saturating_sub(n_params);
                 let active_param_line = is_sel
                     && n_params > 0
                     && li >= slider_start
                     && curve.is_some_and(|c| {
-                        app.active_param()
-                            .is_some_and(|(n, _)| n == c.params[li - slider_start].as_str())
+                        app.active_param().is_some_and(|(n, _)| {
+                            n == c.params[c.params.len() - n_params + li - slider_start].as_str()
+                        })
                     });
                 if row.curve == usize::MAX || curve.is_some_and(|c| !c.visible) {
                     Style::default().fg(DIM_TEXT)
@@ -4749,13 +4868,13 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             if li == 0 && inline_edit {
                 // Live input line: prompt + text with a reverse-video
                 // caret cell (focus stays in the sidebar).
-                let avail = max_w.saturating_sub(2);
+                let avail = usize::from(inner.width).saturating_sub(5);
                 let mut spans = vec![Span::styled(format!(" {swatch} "), swatch_style)];
                 spans.push(Span::styled("❯ ", text_style));
                 spans.extend(inline_input_spans(text, app.input_caret, avail, text_style));
                 if is_sel {
-                    let pad = inner.width.saturating_sub(5 + text.chars().count() as u16);
-                    spans.push(Span::styled(" ".repeat(pad as usize), base));
+                    let pad = avail.saturating_sub(text.chars().count() + 1);
+                    spans.push(Span::styled(" ".repeat(pad), base));
                 }
                 lines.push(Line::from(spans));
                 continue;
@@ -4777,7 +4896,7 @@ fn render_sidebar(app: &App, frame: &mut Frame, area: Rect) {
     if app.input_mode && app.editing.is_none() {
         // Inline add: the add row becomes the live input line, so new
         // expressions get the same in-sidebar editing treatment.
-        let avail = usize::from(inner.width).saturating_sub(3);
+        let avail = usize::from(inner.width).saturating_sub(5);
         let style = Style::default().fg(ACCENT_COLOR);
         let mut spans = vec![Span::styled("   ", Style::default())];
         spans.push(Span::styled("❯ ", style));
@@ -7794,15 +7913,17 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
                 .fg(ACCENT_COLOR)
                 .add_modifier(Modifier::BOLD),
         )];
+        // Reserve three cells for the prompt and one for the caret.
+        let start = caret.saturating_sub(usize::from(area.width.saturating_sub(4)));
         // Left of the caret: split out the error character when it sits
         // before the caret.
         match err_char {
-            Some(ec) if ec < caret => {
-                spans.push(Span::styled(display_chars(&buf, 0, ec), text_style));
+            Some(ec) if ec >= start && ec < caret => {
+                spans.push(Span::styled(display_chars(&buf, start, ec), text_style));
                 spans.push(Span::styled(chars[ec].to_string(), err_style));
                 spans.push(Span::styled(display_chars(&buf, ec + 1, caret), text_style));
             }
-            _ => spans.push(Span::styled(display_chars(&buf, 0, caret), text_style)),
+            _ => spans.push(Span::styled(display_chars(&buf, start, caret), text_style)),
         }
         spans.push(Span::styled("▏", caret_style));
         // Right of the caret: split out the error character when it sits
@@ -7823,7 +7944,11 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             )),
             None => spans.push(Span::styled(
-                "  Enter commits · arrows edit · Esc cancels",
+                if app.input_buffer.is_empty() && app.active_param().is_some() {
+                    "  Esc adjusts sliders · [] step · ,. select"
+                } else {
+                    "  Enter commits · arrows edit · Esc cancels"
+                },
                 Style::default().fg(DIM_TEXT),
             )),
         }
@@ -7860,6 +7985,33 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
             );
             return;
         }
+        if app.table_visible {
+            frame.render_widget(
+                Paragraph::new(" Tab column · PgUp/PgDn rows · [] step · 0 reset · t close")
+                    .style(bar),
+                area,
+            );
+            return;
+        }
+        if let Some((name, value)) = app.active_param() {
+            let hints = if area.width < 54 {
+                "  [] step  ,. select  a play"
+            } else {
+                "  [ ] adjust · , . switch · a animate · h help"
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!(" {name} = {value}"),
+                        Style::default().fg(ACCENT_COLOR),
+                    ),
+                    Span::styled(hints, Style::default().fg(LABEL_COLOR)),
+                ]))
+                .style(bar),
+                area,
+            );
+            return;
+        }
         // Key hints: keycaps in the accent color, descriptions dim.
         let keys = [
             ("i", "add"),
@@ -7884,27 +8036,32 @@ fn render_status(app: &App, frame: &mut Frame, area: Rect) {
             ));
             hint_len += key.chars().count() + 1 + action.chars().count();
         }
-        // Right chip: the active slider parameter when the selection has
-        // one (M4 — the actionable info wins over the mouse hint), else the
-        // mouse hint. Only when there is room (never wrap the bar).
-        let (right, right_style) = match app.active_param() {
-            Some((name, value)) => (format!(" {name} = {} ", fmt_num(value)), ACCENT_COLOR),
-            None => (" hover trace · wheel zoom ".to_string(), DIM_TEXT),
-        };
+        let right = " hover trace · wheel zoom ";
         let right_len = right.chars().count();
         if area.width as usize >= hint_len + right_len + 4 {
             let pad = area.width as usize - hint_len - right_len;
             spans.push(Span::raw(" ".repeat(pad)));
-            spans.push(Span::styled(right, Style::default().fg(right_style)));
+            spans.push(Span::styled(right, Style::default().fg(DIM_TEXT)));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
     }
 }
 
-/// Help overlay: dimmed backdrop with a centered rounded card (tuicord-style
-/// modal), clamped so it always fits the terminal. In transparent mode the
-/// backdrop is skipped and the card stays solid so the plot can't bleed
-/// through its text.
+const X_W: u16 = 9;
+const COL_W: u16 = 11;
+
+fn table_area(plot: Rect, count: usize) -> Option<(Rect, usize)> {
+    if plot.width < X_W + COL_W + 5 || plot.height < 6 || count == 0 {
+        return None;
+    }
+    let cap = usize::from((plot.width - X_W - 4) / (COL_W + 1)).min(count);
+    let width = X_W + cap as u16 * (COL_W + 1) + 4;
+    Some((
+        Rect::new(plot.right() - width, plot.y, width, plot.height),
+        cap,
+    ))
+}
+
 /// Format one table cell: compact scientific notation for extremes,
 /// "-" for undefined/non-function values.
 fn table_cell(v: f64) -> String {
@@ -7924,31 +8081,21 @@ fn table_cell(v: f64) -> String {
 /// Curves that are not functions of x (polar, parametric, implicit, ...)
 /// show "-" in their column.
 fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
-    if plot.width < 24 || plot.height < 6 {
-        return;
-    }
-    const X_W: u16 = 9;
-    const COL_W: u16 = 11;
     let visible: Vec<&Curve> = app.curves.iter().filter(|c| c.visible).collect();
-    if visible.is_empty() {
+    let Some((area, cap)) = table_area(plot, visible.len()) else {
         return;
-    }
-    // Cap columns to what fits beside the x column.
-    let cap = ((plot.width.saturating_sub(X_W + 6)) / (COL_W + 1)).max(1) as usize;
-    let cols: Vec<&Curve> = visible.into_iter().take(cap).collect();
-    let width = X_W + cols.len() as u16 * (COL_W + 1) + 4;
-    let area = Rect::new(
-        plot.x + plot.width.saturating_sub(width),
-        plot.y,
-        width,
-        plot.height,
-    );
+    };
+    // Tab reveals columns beyond the right edge of a narrow panel.
+    let selected = app.table_col % (visible.len() + 1);
+    let start = selected.saturating_sub(cap);
+    let cols: Vec<&Curve> = visible.into_iter().skip(start).take(cap).collect();
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER_COLOR))
         .style(Style::default().bg(app.theme.card()))
         .title(Line::from(" table (t) ").centered());
     let inner = block.inner(area);
+    frame.render_widget(Clear, area);
     frame.render_widget(block, area);
     if inner.is_empty() {
         return;
@@ -7956,7 +8103,7 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
 
     // Header: x + one colored column per curve. The active column (Tab
     // cycles it) renders bold.
-    let active_col = app.table_col % (cols.len() + 1);
+    let active_col = selected - start;
     let mut spans = vec![Span::styled(
         format!("{:>w$}", "x", w = X_W as usize),
         if active_col == 0 {
@@ -7985,7 +8132,7 @@ fn render_table(app: &App, frame: &mut Frame, plot: Rect) {
     // float noise of zero snap to 0.
     let vp = &app.viewport;
     let step = app.table_step.unwrap_or_else(|| grid_step(vp.x_span()));
-    let mut x = (vp.x_min / step).ceil() * step;
+    let mut x = ((vp.x_min / step).ceil() + f64::from(app.table_offset)) * step;
     for _ in 1..inner.height {
         // Snap values within float noise of zero.
         let x_disp = if x.abs() < step * 1e-9 { 0.0 } else { x };
@@ -8071,16 +8218,8 @@ fn render_library(app: &App, frame: &mut Frame) {
         frame.render_widget(Block::new().style(Style::default().bg(BACKDROP_BG)), area);
     }
     let matches = app.library_matches();
-    // Card height tracks the match count (capped by the terminal); the
-    // entry window scrolls so the selection always stays visible.
-    let width = area.width.min(64);
-    let height = area.height.min((matches.len() + 7) as u16).max(8);
-    let card = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 3,
-        width,
-        height,
-    );
+    let (card, entries) = app.library_window(matches.len());
+    frame.render_widget(Clear, card);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(BORDER_COLOR))
@@ -8111,12 +8250,9 @@ fn render_library(app: &App, frame: &mut Frame) {
             Style::default().fg(TEXT_COLOR),
         )));
     } else {
-        // Rows available for entries (query + spacing + footer + borders).
-        let rows = (height as usize).saturating_sub(7);
-        let start = app.library_sel.saturating_sub(rows.saturating_sub(1));
-        let end = (start + rows).min(matches.len());
-        for (i, (cat, expr)) in matches[start..end].iter().enumerate() {
-            let selected = start + i == app.library_sel;
+        for index in entries {
+            let (cat, expr) = matches[index];
+            let selected = index == app.library_sel;
             let style = if selected {
                 Style::default()
                     .fg(TEXT_COLOR)
@@ -8138,7 +8274,7 @@ fn render_library(app: &App, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(lines).block(block), card);
 }
 
-fn render_help(app: &App, frame: &mut Frame) {
+fn render_help(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     // Backdrop dims everything behind the modal so it pops (skipped in
     // transparent mode — the terminal background is already behind it).
@@ -8193,8 +8329,8 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  q / Esc quit"),
         Line::from(""),
         section(" Mouse"),
-        item("  hover traces · click pins/selects · wheel zooms"),
-        item("  drag pans · sidebar clicks select · re-click edits"),
+        item("  wheel scrolls panels · wheel on graph zooms"),
+        item("  drag slider to adjust · drag plot to pan"),
         item("  click ● toggles visibility · drag ┃ resizes panels"),
         Line::from(""),
         section(" Expressions"),
@@ -8225,8 +8361,8 @@ fn render_help(app: &App, frame: &mut Frame) {
         item("  [1, 2, 7]   data list · y~<model> fits the list"),
         item("  y=ax^2      single letters are sliders"),
         item("  [ ] nudge by step · a animate · , . switch param"),
-        item("  t value table (right panel)"),
-        item("  0 resets table step to auto"),
+        item("  t table · Tab column · PgUp/PgDn scroll rows"),
+        item("  [ ] change step · 0 resets table step · Esc close"),
         item("  ◇ root · ◆ intersection · ▴/▼ extrema (auto-marked)"),
         Line::from(""),
         section(" Commands"),
@@ -8253,7 +8389,9 @@ fn render_help(app: &App, frame: &mut Frame) {
     // Up/Down/k/j/PageUp/PageDown instead of clipping the tail.
     let inner_h = card.height.saturating_sub(2) as usize;
     let max_scroll = text.len().saturating_sub(inner_h) as u16;
-    let scroll = app.help_scroll.min(max_scroll);
+    app.help_max = max_scroll;
+    app.help_scroll = app.help_scroll.min(max_scroll);
+    let scroll = app.help_scroll;
     let mut block = block;
     if max_scroll > 0 {
         block = block.title_bottom(
@@ -8658,6 +8796,9 @@ pub fn load_session(app: &mut App, path: &std::path::Path) -> Result<(), String>
     // One undo snapshot spans the whole load — undo restores the pre-load
     // document; the per-curve rebuild is not individually undoable.
     app.push_snapshot(rollback);
+    app.cancel_drag();
+    app.animation = None;
+    app.def_sel = None;
     app.selected = selected.min(app.curves.len().saturating_sub(1));
     app.param_idx = 0;
     app.trace = None;
