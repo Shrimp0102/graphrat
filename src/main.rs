@@ -9,7 +9,7 @@
 //!   graphrat -V | --version  show version
 
 use std::error::Error;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::{
     crossterm::{
@@ -53,7 +53,9 @@ KEYS (inside the TUI):
     i add expression       e edit selected      v hide/show curve
     d delete               Tab cycle selection  g reset view
     arrows pan             +/- zoom             h help
-    q / Esc quit           mouse: hover traces a curve, wheel zooms
+    [ ] step slider        , . switch slider    a animate
+    q quit                 Esc close panel      t table
+    mouse: drag sliders or pan the plot, wheel scrolls panels or zooms the plot
 
 EXAMPLES:\n    graphrat \"tan(x)\"\n    graphrat --opaque \"x^2 - 4\" \"sqrt(x)\" \"2^x\"\n    graphrat \"d/dx sin(x)\" \"int(x^2, x, 0, x)\" \"sum(k=1..5, k*x)\"\n    graphrat --export-svg plot.svg \"x^2\" \"sin(x)\"\n    graphrat --export-png plot.png --csv data.csv\n";
 
@@ -212,6 +214,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut graphrat::App) -> Result<(), Bo
     // affects it changed (input, animation step, resize) — an idle app burns
     // no CPU on repeated identical frames.
     let mut dirty = true;
+    let mut next_tick = None;
+    let period = Duration::from_millis(50);
     loop {
         // Decay the recent-input counter: the render triggered by an event
         // (and the frames right after it) runs at coarse precision, so
@@ -225,18 +229,26 @@ fn run(terminal: &mut DefaultTerminal, app: &mut graphrat::App) -> Result<(), Bo
         if prev_hot > 0 && app.input_hot == 0 {
             dirty = true;
         }
+        // Mouse movement and key repeats must not accelerate slider animation.
+        if app.animation.is_some() {
+            let now = Instant::now();
+            let deadline = next_tick.get_or_insert(now + period);
+            if now >= *deadline {
+                app.advance_animation();
+                *deadline = now + period;
+                dirty = true;
+            }
+        } else {
+            next_tick = None;
+        }
         if dirty {
             terminal.draw(|frame| graphrat::render(app, frame))?;
             dirty = false;
         }
-        // Slider animation (`a`): advance once per tick; poll faster while
-        // animating (~20 fps) than the idle 250 ms heartbeat.
-        if app.animation.is_some() {
-            app.advance_animation();
-            dirty = true;
-        }
-        let tick_ms = if app.animation.is_some() { 50 } else { 250 };
-        if event::poll(Duration::from_millis(tick_ms))? {
+        let timeout = next_tick.map_or(Duration::from_millis(250), |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        if event::poll(timeout)? {
             let mut ev = event::read()?;
             // Coalesce bursts of mouse movement: drain immediately-queued
             // Moved events so rapid cursor travel only renders the latest
