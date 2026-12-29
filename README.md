@@ -1,12 +1,73 @@
 # graphrat
 
-An extremely lightweight Desmos-style graphing calculator for the terminal.
-Expression list on the left, graph on the right, instant pan/zoom,
-hover-to-trace — as a single static binary with no runtime dependencies.
-No web app, no Electron, no node_modules: just Rust and a terminal.
+A graphing calculator for your terminal. Enter equations on the left and watch the graph change on the right.
 
-> Status: M0–M6 complete, plus the Desmos-parity stretch (visual math,
-> definitions, regression, surfaces, macros).
+## Build and run
+
+### 1. Install Rust once
+
+Rust includes **Cargo**, which downloads and builds Graphrat for you. If `cargo --version` already works, skip to step 2.
+
+| Your system | How to get ready |
+| --- | --- |
+| Windows | Run the [Rust installer](https://rust-lang.org/tools/install/). Choose the defaults and install the Visual Studio C++ build tools if prompted. Open **PowerShell** from Start. |
+| macOS | Open **Terminal** using Spotlight. Run `xcode-select --install` and finish the installer if it opens. Then [install Rust](https://rust-lang.org/tools/install/). |
+| Ubuntu or Debian | Open **Terminal**. Run `sudo apt update` followed by `sudo apt install build-essential curl`. Then [install Rust](https://rust-lang.org/tools/install/). |
+| Other Linux | Install GCC or Clang with your package manager, then [install Rust](https://rust-lang.org/tools/install/). |
+
+Reopen your terminal and run `cargo --version`. A version number means you're ready.
+
+### 2. Build Graphrat
+
+Paste this command into PowerShell or Terminal and press Enter. It builds the latest code on `main` from any folder. If you downloaded a ZIP, [use your local copy instead](#build-from-a-zip-or-local-copy).
+
+```sh
+cargo install --locked --git https://github.com/Shrimp0102/graphrat
+```
+
+The first build needs an internet connection and can take a few minutes. Wait for `Installed package` and the command prompt to return.
+
+### 3. Start graphing
+
+```sh
+graphrat
+```
+
+You should see **sin(x)** on the left and a wave on the right.
+
+1. Press `i`, type `a*x+b`, then press **Enter** and **Esc**. A straight line appears.
+2. Drag the `b` slider left or right, or press `.` then `]` to move the line up.
+3. Press `h` for help, **Esc** to close it and `q` to quit.
+
+**Next time, just type `graphrat`.** To open with your own curves, try `graphrat "x^2" "sin(x)"`.
+
+### Build from a ZIP or local copy
+
+Once Rust is installed, you can run a downloaded copy or a branch with local changes.
+
+1. If you need a copy, choose the branch you want on GitHub, then **Code → Download ZIP**. Extract the ZIP using **Extract All** on Windows or your usual archive tool.
+2. Find the folder containing **Cargo.toml** and **src**. In the terminal, type `cd` followed by a space, drag that folder into the terminal and press Enter.
+3. Run the following command in that folder each time you want to start Graphrat.
+
+```sh
+cargo run --locked
+```
+
+To supply your own equations, use `cargo run --locked -- "x^2" "sin(x)"`. To install this copy for use from any folder, run `cargo install --locked --path .` once.
+
+<details>
+<summary>Having trouble starting?</summary>
+
+| What you see | What to try |
+| --- | --- |
+| `cargo` or `graphrat` isn't recognized | Reopen your terminal. Check `cargo --version` and confirm step 2 finished successfully. |
+| Missing linker, `cc` or `link.exe` | Install the build tools for your system in step 1, then retry the build. |
+| `could not find Cargo.toml` | Run `dir` in PowerShell or `ls` on macOS/Linux. Open the extracted folder that lists `Cargo.toml`. |
+| Shortcuts type letters into the editor | Press Esc to finish editing, then try the shortcut again. Ctrl+C exits from any mode. |
+
+</details>
+
+[Controls](#keys-and-mouse) · [Example equations](#curve-types) · [Demos](#demos)
 
 ## Features
 
@@ -131,11 +192,7 @@ drifting the phase of the second term.
 
 ## Keys and mouse
 
-**Try a slider.** Press `i`, type `a*x+b`, and press Enter. You can keep
-typing more expressions or press Esc to work with the new curve. Drag the
-handle on the `b` row, or press `.` to select `b` and use `[` and `]` for
-precise steps. The `>` marker identifies the active parameter. Press `a`
-to start or stop animation. A drag or an animation run takes one undo.
+The `>` marker identifies the active slider. Each drag or animation run takes one undo.
 
 | Input | Action |
 |---|---|
@@ -204,25 +261,12 @@ Okabe–Ito palette. `markers = "ascii"` replaces the analysis glyphs
 (◇ ◆ ● ○ ▴ ▾) with plain ASCII for terminals that can't render them.
 `--config <path>` points at an alternate config file.
 
-## Build and run
+## Tests and demo exports
 
-Requires a stable Rust toolchain.
+These commands are optional. Run them in the folder containing `Cargo.toml`.
 
-```sh
-cargo run                          # start the TUI (demo curve)
-cargo run -- "x^2" "sin(x)"       # start with your own expressions
-cargo test                         # core logic + headless render tests
-cargo run --example animate -- gif all demos   # regenerate the demo GIFs
-```
-
-After `cargo install --path .`, the binary is just `graphrat`:
-
-```sh
-graphrat                     # demo curve
-graphrat "tan(x)"            # one expression
-graphrat "x^2 - 4" "sqrt(x)" # several, plotted together
-graphrat -h                  # help
-```
+- `cargo test --locked` runs the test suite.
+- `cargo run --locked --example animate -- gif all demos` regenerates the demo GIFs.
 
 ## License
 
